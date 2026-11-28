@@ -14,12 +14,16 @@ import {
 } from 'lucide-react'
 
 interface TurnoEncuestaItem {
-  turno_id: number
+  item_id?: number
+  turno_id: number | string
+  flujo_tipo?: 'geclisa' | 'quirofano_d1' | 'quirofano_d30'
   profesional: string
   sede: string
   servicio: string
   fecha: string
   horario: string
+  ojo?: string
+  quirofano?: string
   ya_abierto: boolean
   surveymonkey_url: string
 }
@@ -70,6 +74,7 @@ export default function EncuestaPuenteClient({ token }: { token: string }) {
   }, [token])
 
   const handleOpenSurvey = (turno: TurnoEncuestaItem) => {
+    const itemKey = turno.item_id ?? turno.turno_id
     // Registro no bloqueante same-origin para no demorar ni impedir la apertura de SurveyMonkey
     const clickUrl = `/api/encuestas-publico/${encodeURIComponent(token)}/click`
     try {
@@ -77,7 +82,10 @@ export default function EncuestaPuenteClient({ token }: { token: string }) {
         method: 'POST',
         keepalive: true,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ turno_id: turno.turno_id }),
+        body: JSON.stringify({
+          item_id: turno.item_id,
+          turno_id: typeof turno.turno_id === 'number' ? turno.turno_id : undefined,
+        }),
       }).catch(() => {})
     } catch {
       // Ignorar errores de telemetría para priorizar la respuesta del paciente
@@ -88,7 +96,7 @@ export default function EncuestaPuenteClient({ token }: { token: string }) {
         ? {
             ...prev,
             turnos: prev.turnos.map((t) =>
-              t.turno_id === turno.turno_id ? { ...t, ya_abierto: true } : t
+              (t.item_id ?? t.turno_id) === itemKey ? { ...t, ya_abierto: true } : t
             ),
           }
         : prev
@@ -149,13 +157,28 @@ export default function EncuestaPuenteClient({ token }: { token: string }) {
         <div className="space-y-4">
           {data.turnos.map((turno) => (
             <div
-              key={turno.turno_id}
+              key={turno.item_id ?? turno.turno_id}
               className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4"
             >
               <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-slate-900 font-semibold">
-                  <UserCheck className="w-5 h-5 text-blue-600 shrink-0" />
-                  <span>{turno.profesional}</span>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2.5 text-slate-900 font-semibold">
+                    <UserCheck className="w-5 h-5 text-blue-600 shrink-0" />
+                    <span>{turno.profesional}</span>
+                  </div>
+                  {(turno.flujo_tipo === 'quirofano_d1' || turno.flujo_tipo === 'quirofano_d30') && (
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                        turno.flujo_tipo === 'quirofano_d30'
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                      }`}
+                    >
+                      {turno.flujo_tipo === 'quirofano_d30'
+                        ? 'Seguimiento de resultados (30 días)'
+                        : 'Experiencia en Quirófano'}
+                    </span>
+                  )}
                 </div>
                 {turno.ya_abierto && (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 shrink-0">
@@ -168,7 +191,10 @@ export default function EncuestaPuenteClient({ token }: { token: string }) {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-sm text-slate-600">
                 <div className="flex items-center gap-2">
                   <Stethoscope className="w-4 h-4 text-slate-400 shrink-0" />
-                  <span>{turno.servicio}</span>
+                  <span>
+                    {turno.servicio}
+                    {turno.ojo ? ` · ${turno.ojo}` : ''}
+                  </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <Building2 className="w-4 h-4 text-slate-400 shrink-0" />

@@ -27,12 +27,15 @@ interface EncuestasConfig {
   motivo_pausa: string | null
   template_name: string
   template_language: string
+  template_name_quirofano_d30: string
+  template_language_quirofano_d30: string
   hora_envio_art: string
   hora_fin_envio_art: string
   ttl_dias_enlace: number
   surveymonkey_url: string
   surveymonkey_url_estudios: string
-  surveymonkey_url_cirugias: string
+  surveymonkey_url_quirofano_d1: string
+  surveymonkey_url_quirofano_d30: string
   surveymonkey_url_asesoramiento: string
   jitter_min_seg: number
   jitter_max_seg: number
@@ -90,6 +93,7 @@ export default function EncuestasAdminPage() {
   const [lineHealth, setLineHealth] = useState<LineHealth | null>(null)
   const [ultimoLote, setUltimoLote] = useState<any>(null)
   const [templateStatus, setTemplateStatus] = useState<TemplateStatus | null>(null)
+  const [templateStatusD30, setTemplateStatusD30] = useState<TemplateStatus | null>(null)
 
   const [mapeos, setMapeos] = useState<MapeoItem[]>([])
   const [filtroTipoMapeo, setFiltroTipoMapeo] = useState<string>('')
@@ -100,6 +104,7 @@ export default function EncuestasAdminPage() {
   const [nuevoOptOutTel, setNuevoOptOutTel] = useState('')
 
   const [fechaLote, setFechaLote] = useState('')
+  const [alcanceLote, setAlcanceLote] = useState<'todos' | 'geclisa' | 'quirofano_d1' | 'quirofano_d30'>('todos')
   const [dryRunResult, setDryRunResult] = useState<any>(null)
 
   const loadConfigAndHealth = useCallback(async () => {
@@ -110,6 +115,7 @@ export default function EncuestasAdminPage() {
     setLineHealth(json.line_health)
     setUltimoLote(json.ultimo_lote)
     setTemplateStatus(json.template_status || null)
+    setTemplateStatusD30(json.template_status_d30 || null)
   }, [])
 
   const loadMapeos = useCallback(async (tipo?: string) => {
@@ -206,6 +212,26 @@ export default function EncuestasAdminPage() {
     }
   }
 
+  const handleCreateMetaTemplateD30 = async () => {
+    if (!canEdit) return
+    try {
+      setTemplateBusy(true)
+      setFeedback(null)
+      const res = await apiFetch('/api/encuestas/plantilla-d30/crear', { method: 'POST' })
+      const json = await res.json()
+      if (!res.ok) throw new Error(json.detail || 'No se pudo crear la plantilla D+30 en Meta.')
+      await loadConfigAndHealth()
+      setFeedback({
+        type: 'ok',
+        text: 'Plantilla Quirófano D+30 enviada a Meta para revisión. Sincronizando estado...',
+      })
+    } catch (err: any) {
+      setFeedback({ type: 'err', text: err?.message || 'Error creando plantilla D+30 en Meta.' })
+    } finally {
+      setTemplateBusy(false)
+    }
+  }
+
   const handleSyncMetaTemplate = async () => {
     if (!canEdit) return
     try {
@@ -260,6 +286,7 @@ export default function EncuestasAdminPage() {
           dry_run: dryRun,
           despachar_ahora: despacharAhora,
           guardar_mapeos: dryRun,
+          alcance: alcanceLote,
         }),
       })
       const json = await res.json()
@@ -527,6 +554,41 @@ export default function EncuestasAdminPage() {
             )}
           </div>
 
+          <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-medium text-slate-800 dark:text-slate-200">
+                  Plantilla Quirófano D+30 en Meta:
+                </span>
+                <code className="text-xs px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-900 dark:text-slate-100">
+                  {templateStatusD30?.name || config.template_name_quirofano_d30 || 'encuesta_resultados_cirugia_30d_v1'}
+                </code>
+                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-full border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300">
+                  {templateStatusD30?.exists ? (templateStatusD30.status || 'SIN ESTADO').toUpperCase() : 'No registrada en Meta'}
+                </span>
+                {templateStatusD30?.category && (
+                  <span className="text-xs px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300">
+                    Categoría: {templateStatusD30.category}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                4 variables (nombre, práctica, cirujano, fecha) con categoría UTILITY para seguimiento post-operatorio a los 30 días.
+              </p>
+            </div>
+            {canEdit && !templateStatusD30?.exists && (
+              <button
+                type="button"
+                disabled={templateBusy}
+                onClick={handleCreateMetaTemplateD30}
+                className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {templateBusy ? 'Enviando...' : 'Crear plantilla D+30 en Meta'}
+              </button>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
             <label className="space-y-1">
               <span className="font-medium text-slate-700 dark:text-slate-300">URL SurveyMonkey — Consultas</span>
@@ -551,12 +613,23 @@ export default function EncuestasAdminPage() {
               />
             </label>
             <label className="space-y-1">
-              <span className="font-medium text-slate-700 dark:text-slate-300">URL SurveyMonkey — Cirugías</span>
+              <span className="font-medium text-slate-700 dark:text-slate-300">URL SurveyMonkey — Quirófano D+1</span>
               <input
                 type="url"
                 disabled={!canEdit}
-                value={config.surveymonkey_url_cirugias || ''}
-                onChange={(e) => setConfig({ ...config, surveymonkey_url_cirugias: e.target.value })}
+                value={config.surveymonkey_url_quirofano_d1 || ''}
+                onChange={(e) => setConfig({ ...config, surveymonkey_url_quirofano_d1: e.target.value })}
+                placeholder="https://es.surveymonkey.com/r/... (dejar vacío para no enviar)"
+                className={INPUT_CLASS}
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="font-medium text-slate-700 dark:text-slate-300">URL SurveyMonkey — Quirófano D+30</span>
+              <input
+                type="url"
+                disabled={!canEdit}
+                value={config.surveymonkey_url_quirofano_d30 || ''}
+                onChange={(e) => setConfig({ ...config, surveymonkey_url_quirofano_d30: e.target.value })}
                 placeholder="https://es.surveymonkey.com/r/... (dejar vacío para no enviar)"
                 className={INPUT_CLASS}
               />
@@ -573,7 +646,7 @@ export default function EncuestasAdminPage() {
               />
             </label>
             <p className="text-xs text-slate-500 dark:text-slate-400 md:col-span-2">
-              Cada unidad de negocio envía su propio enlace. Si una unidad no tiene URL cargada, sus turnos se omiten de forma segura.
+              Cada unidad de negocio y flujo quirúrgico envía su propio enlace. El servicio Geclisa CIRUGIA (125) queda bloqueado; los envíos de quirófano se gestionan desde Programación Quirúrgica y Nomencladores.
             </p>
             <label className="space-y-1">
               <span className="font-medium text-slate-700 dark:text-slate-300">Plantilla Meta</span>
@@ -592,6 +665,26 @@ export default function EncuestasAdminPage() {
                 disabled={!canEdit}
                 value={config.template_language}
                 onChange={(e) => setConfig({ ...config, template_language: e.target.value })}
+                className={INPUT_CLASS}
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="font-medium text-slate-700 dark:text-slate-300">Plantilla Meta Quirófano D+30</span>
+              <input
+                type="text"
+                disabled={!canEdit}
+                value={config.template_name_quirofano_d30 || ''}
+                onChange={(e) => setConfig({ ...config, template_name_quirofano_d30: e.target.value })}
+                className={INPUT_CLASS}
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="font-medium text-slate-700 dark:text-slate-300">Idioma plantilla D+30</span>
+              <input
+                type="text"
+                disabled={!canEdit}
+                value={config.template_language_quirofano_d30 || 'es_AR'}
+                onChange={(e) => setConfig({ ...config, template_language_quirofano_d30: e.target.value })}
                 className={INPUT_CLASS}
               />
             </label>
@@ -790,6 +883,19 @@ export default function EncuestasAdminPage() {
                 className="block rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
               />
             </label>
+            <label className="space-y-1 text-sm">
+              <span className="font-medium text-slate-700 dark:text-slate-300">Alcance del lote</span>
+              <select
+                value={alcanceLote}
+                onChange={(e) => setAlcanceLote(e.target.value as any)}
+                className="block rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 px-3 py-2"
+              >
+                <option value="todos">Todos los flujos</option>
+                <option value="geclisa">Solo Geclisa (consultas / estudios / asesor.)</option>
+                <option value="quirofano_d1">Solo Quirófano D+1</option>
+                <option value="quirofano_d30">Solo Quirófano D+30</option>
+              </select>
+            </label>
             {canExecute && (
               <>
                 <button
@@ -864,7 +970,9 @@ export default function EncuestasAdminPage() {
               <table className="w-full text-xs text-left text-slate-900 dark:text-slate-100">
                 <thead className="text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                   <tr>
-                    <th className="py-2 pr-3">Fecha</th>
+                    <th className="py-2 pr-3">Fecha atención</th>
+                    <th className="py-2 pr-3">Fecha envío</th>
+                    <th className="py-2 pr-3">Flujo</th>
                     <th className="py-2 pr-3">Teléfono</th>
                     <th className="py-2 pr-3">Cola</th>
                     <th className="py-2 pr-3">WA Status</th>
@@ -875,6 +983,12 @@ export default function EncuestasAdminPage() {
                   {envios.map((e) => (
                     <tr key={e.id}>
                       <td className="py-2 pr-3">{e.fecha_atencion}</td>
+                      <td className="py-2 pr-3">{e.fecha_envio_programada || e.fecha_atencion}</td>
+                      <td className="py-2 pr-3">
+                        <span className="inline-block px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                          {e.tipo_plantilla === 'quirofano_d30' ? 'Qx D+30' : 'Estándar'}
+                        </span>
+                      </td>
                       <td className="py-2 pr-3">{e.telefono_e164}</td>
                       <td className="py-2 pr-3">{e.estado_cola}</td>
                       <td className="py-2 pr-3">{e.wa_status || '-'}</td>

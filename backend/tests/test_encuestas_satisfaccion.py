@@ -85,6 +85,14 @@ class _FakeQuery:
         self._filters.append(("gte", col, val))
         return self
 
+    def lte(self, col, val):
+        self._filters.append(("lte", col, val))
+        return self
+
+    def neq(self, col, val):
+        self._filters.append(("neq", col, val))
+        return self
+
     def in_(self, col, vals):
         self._filters.append(("in", col, list(vals)))
         return self
@@ -108,6 +116,10 @@ class _FakeQuery:
             if op == "eq" and str(rv) != str(val):
                 return False
             if op == "gte" and (rv is None or str(rv) < str(val)):
+                return False
+            if op == "lte" and (rv is None or str(rv) > str(val)):
+                return False
+            if op == "neq" and str(rv) == str(val):
                 return False
             if op == "in" and rv not in val:
                 return False
@@ -198,6 +210,10 @@ class FakeSupabase:
             "encuestas_envios_turnos": [],
             "encuestas_opt_out": [],
             "estudios_oftalmo": [],
+            "encuestas_practicas_codigo_config": [],
+            "turnos_quirofano": [],
+            "pacientes": [],
+            "quirofanos": [],
             "usuarios_perfil": [],
             "rol_permisos": [],
             "whatsapp_templates": [],
@@ -232,15 +248,29 @@ class FakeSupabase:
 
         if fn_name == "crear_envio_encuesta_con_turnos":
             fecha = params["p_fecha_atencion"]
+            fecha_prog = params.get("p_fecha_envio_programada") or fecha
+            tipo_plantilla = params.get("p_tipo_plantilla") or "estandar"
+            template_params = params.get("p_template_params") or {}
             tel = params["p_telefono_e164"]
             envios = self.tables["encuestas_envios"]
-            existing = next((e for e in envios if e["fecha_atencion"] == fecha and e["telefono_e164"] == tel), None)
+            existing = next(
+                (
+                    e
+                    for e in envios
+                    if (e.get("fecha_envio_programada") or e.get("fecha_atencion")) == fecha_prog
+                    and e["telefono_e164"] == tel
+                ),
+                None,
+            )
             if existing is None:
                 eid = f"uuid-{self.next_id()}"
                 existing = {
                     "id": eid,
                     "token": params["p_token"],
                     "fecha_atencion": fecha,
+                    "fecha_envio_programada": fecha_prog,
+                    "tipo_plantilla": tipo_plantilla,
+                    "template_params": template_params,
                     "telefono_e164": tel,
                     "estado_cola": "pendiente",
                     "intentos": 0,
@@ -255,14 +285,30 @@ class FakeSupabase:
                 }
                 envios.append(existing)
             else:
+                if (existing.get("tipo_plantilla") or "estandar") != tipo_plantilla:
+                    raise RuntimeError("conflicto de tipo_plantilla en misma fecha_envio_programada")
                 eid = existing["id"]
 
             turnos_tbl = self.tables["encuestas_envios_turnos"]
             for t in params["p_turnos"]:
-                if not any(x["turno_id"] == t["turno_id"] for x in turnos_tbl):
+                origen = t.get("origen") or "geclisa"
+                flujo = t.get("flujo_tipo") or "geclisa"
+                dup = False
+                if origen == "geclisa" and t.get("turno_id") is not None:
+                    dup = any(x.get("origen", "geclisa") == "geclisa" and x.get("turno_id") == t["turno_id"] for x in turnos_tbl)
+                elif origen == "quirofano" and t.get("turno_quirofano_id") is not None:
+                    dup = any(
+                        x.get("origen") == "quirofano"
+                        and x.get("turno_quirofano_id") == t["turno_quirofano_id"]
+                        and x.get("flujo_tipo") == flujo
+                        for x in turnos_tbl
+                    )
+                if not dup:
                     row_t = dict(t)
                     row_t["id"] = self.next_id()
                     row_t["envio_id"] = eid
+                    row_t["origen"] = origen
+                    row_t["flujo_tipo"] = flujo
                     row_t["click_count"] = 0
                     row_t["clicked_at"] = None
                     turnos_tbl.append(row_t)
@@ -280,14 +326,18 @@ class FakeSupabase:
 
         if fn_name == "registrar_clic_encuesta_turno":
             token = params["p_token"]
-            turno_id = params["p_turno_id"]
+            item_id = params.get("p_item_id")
+            turno_id = params.get("p_turno_id")
             env = next((e for e in self.tables["encuestas_envios"] if e["token"] == token), None)
             if env is None:
                 return SimpleNamespace(data=[{"ok": False, "estado": "no_encontrado", "click_count": 0}])
             exp_dt = datetime.fromisoformat(str(env["expires_at"]).replace("Z", "+00:00"))
             if exp_dt <= datetime.now(timezone.utc):
                 return SimpleNamespace(data=[{"ok": False, "estado": "expirado", "click_count": 0}])
-            tr = next((t for t in self.tables["encuestas_envios_turnos"] if t["envio_id"] == env["id"] and t["turno_id"] == turno_id), None)
+            if item_id is not None:
+                tr = next((t for t in self.tables["encuestas_envios_turnos"] if t["envio_id"] == env["id"] and t["id"] == item_id), None)
+            else:
+                tr = next((t for t in self.tables["encuestas_envios_turnos"] if t["envio_id"] == env["id"] and t.get("turno_id") == turno_id), None)
             if tr is None:
                 return SimpleNamespace(data=[{"ok": False, "estado": "turno_invalido", "click_count": 0}])
             tr["click_count"] = int(tr.get("click_count") or 0) + 1
@@ -533,17 +583,18 @@ def test_endpoints_publicos_y_rbac():
     fake_db = FakeSupabase()
     fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url"] = "https://es.surveymonkey.com/r/CLINICA?source=wa"
     fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url_estudios"] = "https://es.surveymonkey.com/r/ESTUDIOS"
-    fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url_cirugias"] = "https://es.surveymonkey.com/r/CIRUGIAS"
+    fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url_quirofano_d1"] = "https://es.surveymonkey.com/r/QXD1"
+    fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url_quirofano_d30"] = "https://es.surveymonkey.com/r/QXD30"
     fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url_asesoramiento"] = "https://es.surveymonkey.com/r/ASESORAMIENTO"
     fake_db.tables["encuestas_envios"] = [
         {"id": "e1", "token": "tok-valido", "fecha_atencion": "2026-11-26", "telefono_e164": "5492615550000", "estado_cola": "enviado", "expires_at": "2099-01-01T00:00:00+00:00"},
         {"id": "e2", "token": "tok-exp", "fecha_atencion": "2026-11-01", "telefono_e164": "5492615550001", "estado_cola": "enviado", "expires_at": "2020-01-01T00:00:00+00:00"},
     ]
     fake_db.tables["encuestas_envios_turnos"] = [
-        {"id": 1, "envio_id": "e1", "turno_id": 777, "ficha_id": 999, "unidad_negocio": "consultas", "servicio_id": 10, "servicio_nombre": "Consultas", "sede_canonica": "Mitre 540", "profesional_canonico": "Dr. Bonanno", "fecha_turno": "2026-11-26", "horario_turno": "09:30", "click_count": 0},
-        {"id": 2, "envio_id": "e1", "turno_id": 778, "ficha_id": 999, "unidad_negocio": "estudios", "servicio_id": 124, "servicio_nombre": "Estudios Varios", "sede_canonica": "Mitre 540", "profesional_canonico": "Técnico", "fecha_turno": "2026-11-26", "horario_turno": "10:15", "click_count": 0},
-        {"id": 3, "envio_id": "e1", "turno_id": 779, "ficha_id": 999, "unidad_negocio": "cirugias", "servicio_id": 125, "servicio_nombre": "Cirugía", "sede_canonica": "Mitre 540", "profesional_canonico": "Dr. Gras", "fecha_turno": "2026-11-26", "horario_turno": "11:00", "click_count": 0},
-        {"id": 4, "envio_id": "e1", "turno_id": 780, "ficha_id": 999, "unidad_negocio": "asesoramiento", "servicio_id": 130, "servicio_nombre": "Asesoramiento", "sede_canonica": "Mitre 540", "profesional_canonico": "ASESORAMIENTO", "fecha_turno": "2026-11-26", "horario_turno": "11:30", "click_count": 0},
+        {"id": 1, "envio_id": "e1", "origen": "geclisa", "flujo_tipo": "geclisa", "turno_id": 777, "ficha_id": 999, "unidad_negocio": "consultas", "servicio_id": 10, "servicio_nombre": "Consultas", "sede_canonica": "Mitre 540", "profesional_canonico": "Dr. Bonanno", "fecha_turno": "2026-11-26", "horario_turno": "09:30", "click_count": 0},
+        {"id": 2, "envio_id": "e1", "origen": "geclisa", "flujo_tipo": "geclisa", "turno_id": 778, "ficha_id": 999, "unidad_negocio": "estudios", "servicio_id": 124, "servicio_nombre": "Estudios Varios", "sede_canonica": "Mitre 540", "profesional_canonico": "Técnico", "fecha_turno": "2026-11-26", "horario_turno": "10:15", "click_count": 0},
+        {"id": 3, "envio_id": "e1", "origen": "quirofano", "flujo_tipo": "quirofano_d1", "turno_id": None, "turno_quirofano_id": "qx-uuid-1", "ficha_id": None, "unidad_negocio": "cirugias", "servicio_id": None, "servicio_nombre": "FACO + LIO", "sede_canonica": "Mitre 540", "profesional_canonico": "Dr. Gras", "fecha_turno": "2026-11-26", "horario_turno": "11:00", "metadata_quirurgica": {"ojo": "OD", "quirofano": "Quirófano 1", "practica_nombre": "FACO + LIO"}, "click_count": 0},
+        {"id": 4, "envio_id": "e1", "origen": "geclisa", "flujo_tipo": "geclisa", "turno_id": 780, "ficha_id": 999, "unidad_negocio": "asesoramiento", "servicio_id": 130, "servicio_nombre": "Asesoramiento", "sede_canonica": "Mitre 540", "profesional_canonico": "ASESORAMIENTO", "fecha_turno": "2026-11-26", "horario_turno": "11:30", "click_count": 0},
     ]
     fake_db.tables["usuarios_perfil"] = [
         {"id": "user-sin-permiso", "nombre_completo": "Recep", "email": "r@test.com", "activo": True, "rol_id": "rol-recep", "roles": {"codigo": "recepcion", "nombre": "Recepción"}},
@@ -565,11 +616,16 @@ def test_endpoints_publicos_y_rbac():
         assert "turno_id=777" in t_out["surveymonkey_url"]
         assert "source=wa" in t_out["surveymonkey_url"]
         assert body["turnos"][1]["surveymonkey_url"].startswith("https://es.surveymonkey.com/r/ESTUDIOS?")
-        assert body["turnos"][2]["surveymonkey_url"].startswith("https://es.surveymonkey.com/r/CIRUGIAS?")
+        assert body["turnos"][2]["surveymonkey_url"].startswith("https://es.surveymonkey.com/r/QXD1?")
+        assert "turno_id=qx-uuid-1" in body["turnos"][2]["surveymonkey_url"]
+        assert "ojo=OD" in body["turnos"][2]["surveymonkey_url"]
         assert body["turnos"][3]["surveymonkey_url"].startswith("https://es.surveymonkey.com/r/ASESORAMIENTO?")
 
         r_click = client.post("/api/encuestas-publico/tok-valido/click", json={"turno_id": 777})
         assert r_click.status_code == 200 and r_click.json()["click_count"] == 1
+
+        r_click_qx = client.post("/api/encuestas-publico/tok-valido/click", json={"item_id": 3})
+        assert r_click_qx.status_code == 200 and r_click_qx.json()["click_count"] == 1
 
         r_bad_turno = client.post("/api/encuestas-publico/tok-valido/click", json={"turno_id": 99999})
         assert r_bad_turno.status_code == 404
@@ -591,3 +647,160 @@ def test_endpoints_publicos_y_rbac():
         tok_admin = _make_jwt(sub="user-admin", role="authenticated")
         r_admin = client.get("/api/encuestas/envios", headers={"Authorization": f"Bearer {tok_admin}"})
         assert r_admin.status_code == 200
+
+
+# 10. Bloqueo permanente de servicio Geclisa 125 (CIRUGIA)
+def test_geclisa_125_cirugia_bloqueado_permanentemente():
+    fake_db = FakeSupabase()
+    fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url"] = "https://es.surveymonkey.com/r/CONSULTAS"
+    fake_db.tables["encuestas_mapeo_geclisa"] = [
+        {"id": 1, "tipo_entidad": "servicio", "geclisa_id": "125", "geclisa_nombre_raw": "CIRUGIA", "unidad_negocio": "cirugias", "nombre_canonico": "Cirugía", "incluir_en_envio": True},
+        {"id": 2, "tipo_entidad": "servicio", "geclisa_id": "10", "geclisa_nombre_raw": "CONSULTAS", "unidad_negocio": "consultas", "nombre_canonico": "Consultas", "incluir_en_envio": True},
+        {"id": 3, "tipo_entidad": "sede", "geclisa_id": "1", "geclisa_nombre_raw": "Mitre", "unidad_negocio": "consultas", "nombre_canonico": "Mitre 540", "incluir_en_envio": True},
+        {"id": 4, "tipo_entidad": "prestador", "geclisa_id": "5", "geclisa_nombre_raw": "Dr. Gras", "unidad_negocio": "consultas", "nombre_canonico": "Dr. Gras", "incluir_en_envio": True},
+        {"id": 5, "tipo_entidad": "prestador", "geclisa_id": "6", "geclisa_nombre_raw": "Dra. Perez", "unidad_negocio": "consultas", "nombre_canonico": "Dra. Perez", "incluir_en_envio": True},
+    ]
+
+    agenda_mock = [
+        {"turno_id": 1001, "ficha_id": 10, "asistio": True, "cancelado": False, "servicio_id": 125, "servicio_raw": "CIRUGIA", "ubicacion_id_raw": 1, "ubicacion_raw": "Mitre", "consultorio_raw": "Mitre", "prestador_id": 5, "prestador_nombre": "Dr. Gras", "telefono": "2615551111", "celular_raw": "2615551111", "hora": "09:00"},
+        {"turno_id": 1002, "ficha_id": 11, "asistio": True, "cancelado": False, "servicio_id": 10, "servicio_raw": "CONSULTAS", "ubicacion_id_raw": 1, "ubicacion_raw": "Mitre", "consultorio_raw": "Mitre", "prestador_id": 6, "prestador_nombre": "Dra. Perez", "telefono": "2615552222", "celular_raw": "2615552222", "hora": "09:30"},
+    ]
+
+    with patch.object(enc_svc, "supabase", fake_db), \
+         patch("app.db.supabase", fake_db), \
+         patch.object(GeclisaClient, "obtener_agenda_global", return_value=agenda_mock), \
+         patch.object(GeclisaClient, "obtener_ficha_completa", return_value={"celular": "2615552222", "telefono_fijo": None}):
+        res = asyncio.run(enc_svc.generar_lote_encuestas_para_fecha(date(2026, 11, 26), dry_run=False))
+        assert res["omitidos_mapeo_excluido"] == 1
+        assert res["validos"] == 1
+        assert len(fake_db.tables["encuestas_envios_turnos"]) == 1
+        assert fake_db.tables["encuestas_envios_turnos"][0]["turno_id"] == 1002
+
+
+# 11. Quirófano D+1 y D+30: recolección, bilateral escalonada por asesoria_id, exclusión, código y diferimiento D+31
+def test_quirofano_d1_y_d30_recoleccion_bilateral_exclusion_y_diferimiento():
+    fake_db = FakeSupabase()
+    fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url_quirofano_d1"] = "https://es.surveymonkey.com/r/QXD1"
+    fake_db.tables["configuracion_sistema"][0]["valor"]["surveymonkey_url_quirofano_d30"] = "https://es.surveymonkey.com/r/QXD30"
+    fake_db.tables["encuestas_practicas_codigo_config"] = [
+        {"practica_codigo": "FACO", "habilitar_d1": True, "habilitar_d30": True},
+        {"practica_codigo": "INJ", "habilitar_d1": False, "habilitar_d30": False},
+    ]
+    fake_db.tables["quirofanos"] = [{"id": "q-1", "nombre": "Quirófano 1", "sede": "Mitre 540"}]
+    fake_db.tables["pacientes"] = [
+        {"id": "p-1", "nombre": "Juan", "apellido": "Perez", "telefono": "2615551001", "telefono_fijo": None},
+        {"id": "p-2", "nombre": "Maria", "apellido": "Lopez", "telefono": "2615551002", "telefono_fijo": None},
+        {"id": "p-3", "nombre": "Carlos", "apellido": "Gomez", "telefono": "2615551003", "telefono_fijo": None},
+        {"id": "p-4", "nombre": "Ana", "apellido": "Ruiz", "telefono": "2615551004", "telefono_fijo": None},
+    ]
+    fake_db.tables["encuestas_opt_out"] = [{"id": 1, "telefono_e164": "5492615551004", "origen": "manual"}]
+    fake_db.tables["turnos_quirofano"] = [
+        # D+1 elegible (ayer = 2026-11-27)
+        {"id": "qx-d1-ok", "paciente_id": "p-1", "quirofano_id": "q-1", "asesoria_id": None, "fecha_cirugia": "2026-11-27", "hora_inicio": "09:00", "estado": "operado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OD", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+        # D+1 excluido manualmente
+        {"id": "qx-d1-excl", "paciente_id": "p-2", "quirofano_id": "q-1", "asesoria_id": None, "fecha_cirugia": "2026-11-27", "hora_inicio": "10:00", "estado": "operado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OI", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": True},
+        # D+1 código no habilitado
+        {"id": "qx-d1-nocod", "paciente_id": "p-3", "quirofano_id": "q-1", "asesoria_id": None, "fecha_cirugia": "2026-11-27", "hora_inicio": "11:00", "estado": "operado", "practica_codigo": "INJ", "practica_nombre": "Inyección", "ojo": "OD", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+        # D+30 bilateral escalonada (asesoria a-1): ojo 1 hace 35 días, ojo 2 hace 30 días -> toma MAX = 2026-10-29
+        {"id": "qx-d30-bil1", "paciente_id": "p-2", "quirofano_id": "q-1", "asesoria_id": "a-1", "fecha_cirugia": "2026-10-24", "hora_inicio": "08:00", "estado": "operado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OD", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+        {"id": "qx-d30-bil2", "paciente_id": "p-2", "quirofano_id": "q-1", "asesoria_id": "a-1", "fecha_cirugia": "2026-10-29", "hora_inicio": "08:30", "estado": "operado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OI", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+        # D+30 bilateral con segundo ojo aún programado -> debe esperar (a-2)
+        {"id": "qx-d30-wait1", "paciente_id": "p-3", "quirofano_id": "q-1", "asesoria_id": "a-2", "fecha_cirugia": "2026-10-29", "hora_inicio": "09:00", "estado": "operado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OD", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+        {"id": "qx-d30-wait2", "paciente_id": "p-3", "quirofano_id": "q-1", "asesoria_id": "a-2", "fecha_cirugia": "2026-12-05", "hora_inicio": "09:00", "estado": "programado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OI", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+        # D+30 con opt-out (p-4)
+        {"id": "qx-d30-opt", "paciente_id": "p-4", "quirofano_id": "q-1", "asesoria_id": None, "fecha_cirugia": "2026-10-29", "hora_inicio": "10:00", "estado": "operado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OD", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+        # D+30 mismo teléfono que qx-d1-ok (p-1) -> debe diferirse a hoy+1 (2026-11-29)
+        {"id": "qx-d30-def", "paciente_id": "p-1", "quirofano_id": "q-1", "asesoria_id": None, "fecha_cirugia": "2026-10-29", "hora_inicio": "11:00", "estado": "operado", "practica_codigo": "FACO", "practica_nombre": "Facoemulsificación", "ojo": "OI", "cirujano_nombre": "Dr. Gras", "excluir_encuesta": False},
+    ]
+
+    hoy = date(2026, 11, 28)
+    with patch.object(enc_svc, "supabase", fake_db):
+        res_d1 = asyncio.run(enc_svc.recolectar_quirofano_d1(fecha_ref=hoy, dry_run=False))
+        assert res_d1["envios_creados"] == 1
+        assert res_d1["omitidos_excluidos"] == 1
+        assert res_d1["omitidos_practica_no_habilitada"] == 1
+
+        res_d30 = asyncio.run(enc_svc.recolectar_quirofano_d30(fecha_ref=hoy, dry_run=False))
+        # p-2 (bilateral a-1) se encola hoy (2026-11-28), p-1 se difiere a D+31 (2026-11-29), p-3 espera, p-4 opt-out
+        assert res_d30["envios_creados"] == 1
+        assert res_d30["diferidos_colision_d1"] == 1
+        assert res_d30["omitidos_opt_out"] == 1
+        assert res_d30["omitidos_expediente_pendiente"] == 2
+
+        # Al día siguiente (D+31 = 2026-11-29), p-1 se recolecta sin colisión
+        res_d30_manana = asyncio.run(enc_svc.recolectar_quirofano_d30(fecha_ref=date(2026, 11, 29), dry_run=False))
+        assert res_d30_manana["envios_creados"] == 1
+
+        env_p1_d30 = next(
+            e for e in fake_db.tables["encuestas_envios"]
+            if e["telefono_e164"] == "5492615551001" and e["tipo_plantilla"] == "quirofano_d30"
+        )
+        assert env_p1_d30["fecha_envio_programada"] == "2026-11-29"
+        assert env_p1_d30["template_params"] == ["Juan", "Facoemulsificación", "Dr. Gras", "29/10/2026"]
+
+
+# 12. Despacho Meta D+30 (4 variables) y RBAC dual en /practicas-codigo y /quirofano/{id}/exclusion
+def test_despacho_d30_cuatro_variables_meta_y_rbac_dual():
+    fake_db = FakeSupabase()
+    fake_db.tables["configuracion_sistema"][0]["valor"]["activo"] = True
+    fake_db.tables["configuracion_sistema"][0]["valor"]["jitter_min_seg"] = 0.0
+    fake_db.tables["configuracion_sistema"][0]["valor"]["jitter_max_seg"] = 0.0
+    fake_db.tables["encuestas_envios"] = [
+        {
+            "id": "env-d30-1",
+            "token": "tok-d30-1",
+            "fecha_atencion": "2026-10-29",
+            "fecha_envio_programada": "2026-11-28",
+            "tipo_plantilla": "quirofano_d30",
+            "template_params": ["Juan", "Facoemulsificación", "Dr. Gras", "29/10/2026"],
+            "telefono_e164": "5492615551001",
+            "estado_cola": "pendiente",
+            "intentos": 0,
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        }
+    ]
+    fake_db.tables["turnos_quirofano"] = [{"id": "qx-1", "excluir_encuesta": False}]
+    fake_db.tables["usuarios_perfil"] = [
+        {"id": "user-qx", "nombre_completo": "Coord Qx", "email": "qx@test.com", "activo": True, "rol_id": "rol-qx", "roles": {"codigo": "coordinador_qx", "nombre": "Coord Qx"}},
+        {"id": "user-nom", "nombre_completo": "Admin Nom", "email": "nom@test.com", "activo": True, "rol_id": "rol-nom", "roles": {"codigo": "config_nom", "nombre": "Config Nom"}},
+    ]
+    fake_db.tables["rol_permisos"] = [
+        {"rol_id": "rol-qx", "modulo_codigo": "programacion-quirurgica", "accion": "editar", "permitido": True},
+        {"rol_id": "rol-nom", "modulo_codigo": "ajustes", "accion": "editar", "permitido": True},
+    ]
+
+    mock_client = MagicMock()
+    mock_client.get_phone_number_details = AsyncMock(return_value={"quality_rating": "GREEN", "messaging_limit_tier": "TIER_1K"})
+    mock_client.send_template = AsyncMock(return_value={"wamid": "wamid.d30.1"})
+    mock_client.close = AsyncMock()
+
+    with patch.object(enc_svc, "supabase", fake_db), \
+         patch("app.db.supabase", fake_db), \
+         patch.object(enc_svc, "get_whatsapp_estudios_credentials", return_value=("est_id", "tok")), \
+         patch.object(enc_svc, "WhatsAppCloudClient", return_value=mock_client):
+        res = asyncio.run(enc_svc.despachar_cola_encuestas())
+        assert res["despachados"] == 1
+        call_kwargs = mock_client.send_template.call_args.kwargs
+        assert call_kwargs["template_name"] == "encuesta_resultados_cirugia_30d_v1"
+        body_params = call_kwargs["components"][0]["parameters"]
+        assert [p["text"] for p in body_params] == ["Juan", "Facoemulsificación", "Dr. Gras", "29/10/2026"]
+        assert call_kwargs["components"][1]["parameters"][0]["text"] == "tok-d30-1"
+
+        # RBAC dual: coordinador_qx puede excluir turno; config_nom puede editar practicas-codigo
+        tok_qx = _make_jwt(sub="user-qx", role="authenticated")
+        r_excl = client.post(
+            "/api/encuestas/quirofano/qx-1/exclusion",
+            headers={"Authorization": f"Bearer {tok_qx}"},
+            json={"excluir_encuesta": True, "motivo": "Complicación post-op"},
+        )
+        assert r_excl.status_code == 200
+        assert fake_db.tables["turnos_quirofano"][0]["excluir_encuesta"] is True
+
+        tok_nom = _make_jwt(sub="user-nom", role="authenticated")
+        r_cod = client.put(
+            "/api/encuestas/practicas-codigo",
+            headers={"Authorization": f"Bearer {tok_nom}"},
+            json={"practica_codigo": "FACO", "habilitar_d1": True, "habilitar_d30": False},
+        )
+        assert r_cod.status_code == 200
+        assert fake_db.tables["encuestas_practicas_codigo_config"][0]["habilitar_d1"] is True

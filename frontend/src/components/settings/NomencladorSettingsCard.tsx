@@ -31,9 +31,10 @@ import {
   Sparkles,
   PlusCircle
 } from 'lucide-react'
-import { BACKEND_URL as API_BASE_URL } from '@/lib/api'
+import { apiFetch, BACKEND_URL as API_BASE_URL } from '@/lib/api'
 import { RichConsentEditor } from './RichConsentEditor'
 import RichMarkdownEditor from '../shared/RichMarkdownEditor'
+import { EncuestaPracticaToggles } from './EncuestaPracticaToggles'
 
 interface ModeloLioFamilia {
   id: string
@@ -337,6 +338,10 @@ export default function NomencladorSettingsCard() {
   })
 
   const [feedback, setFeedback] = useState<{ tipo: 'success' | 'error'; texto: string } | null>(null)
+  const [encuestasPracticasMap, setEncuestasPracticasMap] = useState<
+    Record<string, { habilitar_d1: boolean; habilitar_d30: boolean }>
+  >({})
+  const [encuestasSavingCodigo, setEncuestasSavingCodigo] = useState<string | null>(null)
 
   useEffect(() => {
     // Cargar plantillas de indicaciones Geclisa y CRM para selector
@@ -387,7 +392,59 @@ export default function NomencladorSettingsCard() {
     loadTiposGeclisa()
     loadCatalogoCrm()
     loadBibliotecas()
+    loadEncuestasPracticas()
   }, [])
+
+  const loadEncuestasPracticas = async () => {
+    try {
+      const res = await apiFetch('/api/encuestas/practicas-codigo')
+      if (!res.ok) return
+      const data = await res.json()
+      const nextMap: Record<string, { habilitar_d1: boolean; habilitar_d30: boolean }> = {}
+      for (const item of data.items || []) {
+        if (item.practica_codigo) {
+          nextMap[item.practica_codigo] = {
+            habilitar_d1: Boolean(item.habilitar_d1),
+            habilitar_d30: Boolean(item.habilitar_d30),
+          }
+        }
+      }
+      setEncuestasPracticasMap(nextMap)
+    } catch (err) {
+      console.error('Error cargando config encuestas por código:', err)
+    }
+  }
+
+  const handleToggleEncuestaPractica = async (
+    codigo: string,
+    nextD1: boolean,
+    nextD30: boolean
+  ) => {
+    const prev = encuestasPracticasMap[codigo] || { habilitar_d1: false, habilitar_d30: false }
+    const updated = { habilitar_d1: nextD1, habilitar_d30: nextD30 }
+    setEncuestasPracticasMap((m) => ({ ...m, [codigo]: updated }))
+    setEncuestasSavingCodigo(codigo)
+    try {
+      const res = await apiFetch('/api/encuestas/practicas-codigo', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          practica_codigo: codigo,
+          habilitar_d1: updated.habilitar_d1,
+          habilitar_d30: updated.habilitar_d30,
+        }),
+      })
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        throw new Error(errData.detail || 'Error al guardar toggle de encuesta')
+      }
+    } catch (err: any) {
+      setEncuestasPracticasMap((m) => ({ ...m, [codigo]: prev }))
+      setFeedback({ tipo: 'error', texto: err?.message || 'Error guardando configuración de encuesta.' })
+    } finally {
+      setEncuestasSavingCodigo(null)
+    }
+  }
 
   const loadTiposGeclisa = async () => {
     try {
@@ -1887,6 +1944,13 @@ export default function NomencladorSettingsCard() {
                                     : 'Esf/Tór'}
                                 </span>
                               ) : null}
+                              <EncuestaPracticaToggles
+                                codigo={p.codigo}
+                                habilitarD1={Boolean(encuestasPracticasMap[p.codigo]?.habilitar_d1)}
+                                habilitarD30={Boolean(encuestasPracticasMap[p.codigo]?.habilitar_d30)}
+                                disabled={encuestasSavingCodigo === p.codigo}
+                                onToggle={handleToggleEncuestaPractica}
+                              />
                             </div>
                           </td>
                           <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-slate-100">

@@ -287,11 +287,10 @@ def verificar_permiso_usuario(
         logger.warning(f"Error verificando permiso ({modulo_codigo}:{accion_codigo}) para {auth_user_id}: {e}")
         return False
 
-def require_module_permission(modulo_codigo: str, accion_codigo: str):
+def require_any_module_permission(checks: list[tuple[str, str]]):
     """
-    Dependencia FastAPI reutilizable para validar autorización RBAC por módulo y acción.
-    Rechaza tokens anónimos ('anon') o sin 'sub', verifica usuario activo en `usuarios_perfil`,
-    permite acceso directo a roles 'admin' / 'superadmin', y valida `rol_permisos` por módulo/acción.
+    Dependencia FastAPI reutilizable para validar autorización RBAC si el usuario posee
+    al menos uno de los pares `(modulo_codigo, accion_codigo)` indicados.
     """
     def _verify_permission(request: Request) -> str:
         user_state = getattr(request.state, "user", None) or {}
@@ -333,29 +332,39 @@ def require_module_permission(modulo_codigo: str, accion_codigo: str):
             if not rol_id:
                 raise HTTPException(status_code=403, detail="Tu usuario no tiene un rol asignado.")
 
-            perm_q = (
-                supabase.table("rol_permisos")
-                .select("accion, permitido")
-                .eq("rol_id", str(rol_id))
-                .eq("modulo_codigo", modulo_codigo)
-                .eq("accion", accion_codigo)
-                .eq("permitido", True)
-                .limit(1)
-                .execute()
-            )
-            if not perm_q.data:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"Tu rol no posee el permiso '{modulo_codigo}:{accion_codigo}'."
+            for mod, acc in checks:
+                perm_q = (
+                    supabase.table("rol_permisos")
+                    .select("accion, permitido")
+                    .eq("rol_id", str(rol_id))
+                    .eq("modulo_codigo", mod)
+                    .eq("accion", acc)
+                    .eq("permitido", True)
+                    .limit(1)
+                    .execute()
                 )
-            return actor_name
+                if perm_q.data:
+                    return actor_name
+
+            perms_str = " o ".join(f"'{m}:{a}'" for m, a in checks)
+            raise HTTPException(
+                status_code=403,
+                detail=f"Tu rol no posee el permiso {perms_str}."
+            )
         except HTTPException:
             raise
         except Exception as e:
-            logger.warning(f"Error validando RBAC ({modulo_codigo}:{accion_codigo}) para {uid}: {e}")
+            logger.warning(f"Error validando RBAC ({checks}) para {uid}: {e}")
             raise HTTPException(status_code=500, detail="Error verificando permisos de acceso.")
 
     return _verify_permission
+
+
+def require_module_permission(modulo_codigo: str, accion_codigo: str):
+    """
+    Dependencia FastAPI reutilizable para validar autorización RBAC por módulo y acción.
+    """
+    return require_any_module_permission([(modulo_codigo, accion_codigo)])
 
 
 async def verify_webhook_secret(request: Request) -> bool:

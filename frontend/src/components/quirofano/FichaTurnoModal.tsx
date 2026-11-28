@@ -48,7 +48,9 @@ import ModalCartelesPechoA4 from '@/components/quirofano/modal/ModalCartelesPech
 import ModalSuspenderReprogramarTurno from '@/components/quirofano/ModalSuspenderReprogramarTurno'
 import { Printer } from 'lucide-react'
 import { useAuth } from '@/context/AuthContext'
+import { usePermissions } from '@/hooks/usePermissions'
 import { formatDateArg } from '@/lib/dateUtils'
+import { ExclusionEncuestaToggle } from '@/components/quirofano/ExclusionEncuestaToggle'
 
 interface FichaTurnoModalProps {
   turno?: any
@@ -84,6 +86,7 @@ export default function FichaTurnoModal({
   onSaved
 }: FichaTurnoModalProps) {
   const { user } = useAuth()
+  const { isAdmin, can } = usePermissions()
   const currentUserName = user?.user_metadata?.nombre_completo || user?.user_metadata?.full_name || user?.email?.split("@")[0] || null
   const esEdicion = !!turno?.id
 
@@ -2484,6 +2487,15 @@ export default function FichaTurnoModal({
               />
             </div>
           </div>
+
+          {esEdicion && turno?.id && (
+            <ExclusionEncuestaToggle
+              turnoId={turno.id}
+              initialExcluded={Boolean(turno?.excluir_encuesta)}
+              initialMotivo={turno?.excluir_encuesta_motivo}
+              canEdit={isAdmin || can('programacion-quirurgica', 'editar') || can('encuestas', 'editar')}
+            />
+          )}
 
           {/* ESTADO DE PREPARACIÓN MÉDICA Y CONSENTIMIENTO INFORMADO (NOMENCLADOR) */}
           {esEdicion && (

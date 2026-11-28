@@ -13,7 +13,7 @@ import re
 import secrets
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
-from app.auth import require_module_permission
+from app.auth import require_any_module_permission, require_module_permission
 from app.db import supabase
 from app.services.geclisa_client import GeclisaClient
 from app.services.logger_service import log_event
@@ -47,13 +47,16 @@ DEFAULT_ENCUESTAS_CONFIG: Dict[str, Any] = {
     "motivo_pausa": None,
     "template_name": "encuesta_satisfaccion_consulta_v1",
     "template_language": "es_AR",
+    "template_name_quirofano_d30": "encuesta_resultados_cirugia_30d_v1",
+    "template_language_quirofano_d30": "es_AR",
     "hora_envio_art": "10:30",
     "hora_fin_envio_art": "20:00",
     "ttl_dias_enlace": 14,
     "surveymonkey_url": "",
     "surveymonkey_url_estudios": "",
-    "surveymonkey_url_cirugias": "",
     "surveymonkey_url_asesoramiento": "",
+    "surveymonkey_url_quirofano_d1": "",
+    "surveymonkey_url_quirofano_d30": "",
     "jitter_min_seg": 1.5,
     "jitter_max_seg": 4.0,
     "batch_size": 25,
@@ -93,13 +96,16 @@ class EncuestasConfigPayload(BaseModel):
     motivo_pausa: Optional[str] = None
     template_name: str = Field(min_length=1, max_length=128)
     template_language: str = Field(min_length=2, max_length=20)
+    template_name_quirofano_d30: str = Field(default="encuesta_resultados_cirugia_30d_v1", min_length=1, max_length=128)
+    template_language_quirofano_d30: str = Field(default="es_AR", min_length=2, max_length=20)
     hora_envio_art: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     hora_fin_envio_art: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     ttl_dias_enlace: int = Field(ge=1, le=90)
     surveymonkey_url: str = ""
     surveymonkey_url_estudios: str = ""
-    surveymonkey_url_cirugias: str = ""
     surveymonkey_url_asesoramiento: str = ""
+    surveymonkey_url_quirofano_d1: str = ""
+    surveymonkey_url_quirofano_d30: str = ""
     jitter_min_seg: float = Field(ge=0.0, le=30.0)
     jitter_max_seg: float = Field(ge=0.0, le=60.0)
     batch_size: int = Field(ge=1, le=200)
@@ -115,8 +121,9 @@ class EncuestasConfigPayload(BaseModel):
         for field_name in (
             "surveymonkey_url",
             "surveymonkey_url_estudios",
-            "surveymonkey_url_cirugias",
             "surveymonkey_url_asesoramiento",
+            "surveymonkey_url_quirofano_d1",
+            "surveymonkey_url_quirofano_d30",
         ):
             url_clean = (getattr(self, field_name) or "").strip()
             if url_clean and not url_clean.startswith(("http://", "https://")):
@@ -149,10 +156,29 @@ class EjecutarLotePayload(BaseModel):
     dry_run: bool = True
     despachar_ahora: bool = False
     guardar_mapeos: bool = False
+    alcance: Literal["todos", "geclisa", "quirofano_d1", "quirofano_d30"] = "todos"
 
 
 class ClickTurnoPayload(BaseModel):
-    turno_id: int
+    item_id: Optional[int] = None
+    turno_id: Optional[int] = None
+
+    @model_validator(mode="after")
+    def validate_ids(self) -> "ClickTurnoPayload":
+        if self.item_id is None and self.turno_id is None:
+            raise ValueError("Se requiere item_id o turno_id.")
+        return self
+
+
+class PracticaCodigoConfigPayload(BaseModel):
+    practica_codigo: str = Field(min_length=1, max_length=60)
+    habilitar_d1: bool = False
+    habilitar_d30: bool = False
+
+
+class QuirofanoExclusionPayload(BaseModel):
+    excluir_encuesta: bool
+    motivo: Optional[str] = Field(default=None, max_length=300)
 
 
 # ============================================================================
@@ -245,34 +271,85 @@ def calcular_fecha_objetivo_encuestas(now_art: Optional[datetime] = None) -> Opt
     return (ref - timedelta(days=1)).date()
 
 
-def _resolver_url_por_unidad(cfg: Dict[str, Any], unidad_negocio: Optional[str]) -> str:
-    """Devuelve la URL base de SurveyMonkey configurada para la unidad de negocio del turno."""
+def _resolver_url_por_unidad(
+    cfg: Dict[str, Any],
+    unidad_negocio: Optional[str],
+    flujo_tipo: Optional[str] = None,
+) -> str:
+    """Devuelve la URL base de SurveyMonkey configurada para el flujo o unidad de negocio del turno."""
+    flujo = str(flujo_tipo or "").strip().lower()
+    if flujo == "quirofano_d1":
+        return str(cfg.get("surveymonkey_url_quirofano_d1") or "").strip()
+    if flujo == "quirofano_d30":
+        return str(cfg.get("surveymonkey_url_quirofano_d30") or "").strip()
+
     unidad = str(unidad_negocio or "consultas").strip().lower()
     if unidad == "consultas":
         return str(cfg.get("surveymonkey_url") or "").strip()
     if unidad == "estudios":
         return str(cfg.get("surveymonkey_url_estudios") or "").strip()
-    if unidad == "cirugias":
-        return str(cfg.get("surveymonkey_url_cirugias") or "").strip()
     if unidad == "asesoramiento":
         return str(cfg.get("surveymonkey_url_asesoramiento") or "").strip()
+    if unidad == "cirugias":
+        return str(cfg.get("surveymonkey_url_quirofano_d1") or "").strip()
     return ""
+
+
+def _sanitizar_var_meta(texto: str, max_len: int = 60, normalize_caps: bool = False) -> str:
+    limpio = re.sub(r"[\r\n\t]+", " ", str(texto or ""))
+    limpio = re.sub(r"\s+", " ", limpio).strip()
+    if not limpio:
+        return ""
+    if normalize_caps and limpio.isupper():
+        limpio = limpio[0].upper() + limpio[1:].lower()
+    if len(limpio) <= max_len:
+        return limpio
+    recorte = limpio[: max_len - 1].rsplit(" ", 1)[0].strip()
+    return (recorte or limpio[: max_len - 1].strip()) + "…"
+
+
+def _formatear_ojo_legible(ojo_raw: Optional[str]) -> str:
+    val = str(ojo_raw or "").strip().upper()
+    if val == "OD":
+        return "Ojo derecho"
+    if val == "OI":
+        return "Ojo izquierdo"
+    if val in ("AO", "AMBOS", "BILATERAL"):
+        return "Ambos ojos"
+    return str(ojo_raw or "").strip()
 
 
 def build_surveymonkey_url(base_url: str, turno: Dict[str, Any]) -> str:
     """Construye la URL final hacia SurveyMonkey preservando query params existentes."""
     parsed = urlparse(base_url.strip())
     existing_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    existing_params.update(
-        {
-            "turno_id": str(turno["turno_id"]),
-            "sede": str(turno["sede_canonica"]),
-            "profesional": str(turno["profesional_canonico"]),
-            "servicio": str(turno["servicio_nombre"]),
-            "fecha": str(turno["fecha_turno"]),
-            "horario": str(turno["horario_turno"]),
-        }
-    )
+    flujo = str(turno.get("flujo_tipo") or "").strip().lower()
+    if turno.get("origen") == "quirofano" or flujo in ("quirofano_d1", "quirofano_d30"):
+        meta_qx = turno.get("metadata_quirurgica") or {}
+        if not isinstance(meta_qx, dict):
+            meta_qx = {}
+        existing_params.update(
+            {
+                "turno_id": str(turno.get("turno_quirofano_id") or turno.get("turno_id") or ""),
+                "cirujano": str(turno.get("profesional_canonico") or ""),
+                "practica": str(turno.get("servicio_nombre") or ""),
+                "ojo": str(meta_qx.get("ojo") or ""),
+                "quirofano": str(meta_qx.get("quirofano") or turno.get("sede_canonica") or ""),
+                "fecha_cirugia": str(meta_qx.get("fecha_cirugia") or turno.get("fecha_turno") or ""),
+                "sede": str(turno.get("sede_canonica") or ""),
+            }
+        )
+    else:
+        existing_params.update(
+            {
+                "turno_id": str(turno.get("turno_id") or ""),
+                "sede": str(turno["sede_canonica"]),
+                "profesional": str(turno["profesional_canonico"]),
+                "servicio": str(turno["servicio_nombre"]),
+                "fecha": str(turno["fecha_turno"]),
+                "horario": str(turno["horario_turno"]),
+            }
+        )
     new_query = urlencode(existing_params)
     return urlunparse(parsed._replace(query=new_query))
 
@@ -426,6 +503,10 @@ async def generar_lote_encuestas_para_fecha(
         if serv_id is None or not serv_raw:
             resumen["omitidos_sin_servicio"] += 1
             continue
+        if str(serv_id) == "125":
+            # CIRUGIA (125) de Geclisa queda permanentemente excluida; cirugías se extraen de turnos_quirofano
+            resumen["omitidos_mapeo_excluido"] += 1
+            continue
 
         sede_key, sede_raw = _resolver_clave_sede(t)
         if not sede_key:
@@ -544,6 +625,7 @@ async def generar_lote_encuestas_para_fecha(
     ttl_dias = int(cfg.get("ttl_dias_enlace") or 14)
     expires_at_iso = (datetime.now(timezone.utc) + timedelta(days=ttl_dias)).isoformat()
 
+    hoy_art_iso = datetime.now(ART_TZ).date().isoformat()
     creados = 0
     for tel_e164, turnos_list in agrupados.items():
         token = secrets.token_urlsafe(18)
@@ -555,6 +637,9 @@ async def generar_lote_encuestas_para_fecha(
                 "p_telefono_e164": tel_e164,
                 "p_expires_at": expires_at_iso,
                 "p_turnos": turnos_list,
+                "p_fecha_envio_programada": hoy_art_iso,
+                "p_tipo_plantilla": "generica",
+                "p_template_params": None,
             },
         ).execute()
         if rpc_res.data:
@@ -583,6 +668,440 @@ async def generar_lote_encuestas_para_fecha(
 # ============================================================================
 # Fase 2: Despacho gradual, reserva de cupo y control de calidad
 # ============================================================================
+
+def _cargar_practicas_codigo_config() -> Dict[str, Dict[str, Any]]:
+    db = _require_db()
+    try:
+        res = db.table("encuestas_practicas_codigo_config").select("*").execute()
+        return {
+            str(r["practica_codigo"]).strip(): r
+            for r in (res.data or [])
+            if r.get("practica_codigo")
+        }
+    except Exception:
+        return {}
+
+
+def _cargar_contexto_turnos_quirofano(
+    turnos_qx: List[Dict[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+    """Carga pacientes y quirófanos en lote para una lista de turnos quirúrgicos."""
+    db = _require_db()
+    pac_ids = list({str(t["paciente_id"]) for t in turnos_qx if t.get("paciente_id")})
+    qx_ids = list({str(t["quirofano_id"]) for t in turnos_qx if t.get("quirofano_id")})
+
+    pacientes_map: Dict[str, Dict[str, Any]] = {}
+    if pac_ids:
+        for i in range(0, len(pac_ids), 100):
+            chunk = pac_ids[i : i + 100]
+            p_res = (
+                db.table("pacientes")
+                .select("id, nombre, telefono, telefono_fijo")
+                .in_("id", chunk)
+                .execute()
+            )
+            for p in p_res.data or []:
+                pacientes_map[str(p["id"])] = p
+
+    quirofanos_map: Dict[str, str] = {}
+    if qx_ids:
+        q_res = db.table("quirofanos").select("id, nombre").in_("id", qx_ids).execute()
+        for q in q_res.data or []:
+            quirofanos_map[str(q["id"])] = str(q.get("nombre") or "Quirófano").strip()
+
+    return pacientes_map, quirofanos_map
+
+
+async def recolectar_quirofano_d1(
+    fecha_ref: Optional[date] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Recolecta cirugías operadas en `public.turnos_quirofano` dentro de la ventana D+1..D+3
+    que aún no tengan envío `quirofano_d1` y agrupa por (fecha_envio_programada = hoy, telefono_e164).
+    """
+    db = _require_db()
+    hoy = fecha_ref or datetime.now(ART_TZ).date()
+    desde = (hoy - timedelta(days=3)).isoformat()
+    hasta = (hoy - timedelta(days=1)).isoformat()
+    hoy_iso = hoy.isoformat()
+
+    cfg = load_encuestas_config()
+    url_d1 = _resolver_url_por_unidad(cfg, "cirugias", flujo_tipo="quirofano_d1")
+
+    resumen: Dict[str, Any] = {
+        "flujo": "quirofano_d1",
+        "fecha_referencia": hoy_iso,
+        "ventana": f"{desde}..{hasta}",
+        "dry_run": dry_run,
+        "total_operados": 0,
+        "omitidos_excluidos": 0,
+        "omitidos_sin_url_unidad": 0,
+        "omitidos_practica_no_habilitada": 0,
+        "omitidos_ya_enviados": 0,
+        "omitidos_telefono_invalido": 0,
+        "omitidos_opt_out": 0,
+        "validos": 0,
+        "envios_agrupados": 0,
+        "envios_creados": 0,
+    }
+
+    qx_res = (
+        db.table("turnos_quirofano")
+        .select(
+            "id, asesoria_id, paciente_id, quirofano_id, fecha_cirugia, hora_inicio, "
+            "ojo, cirujano_nombre, practica_codigo, practica_nombre, estado, excluir_encuesta"
+        )
+        .eq("estado", "operado")
+        .gte("fecha_cirugia", desde)
+        .lte("fecha_cirugia", hasta)
+        .execute()
+    )
+    turnos_qx = qx_res.data or []
+    resumen["total_operados"] = len(turnos_qx)
+    if not turnos_qx:
+        return resumen
+
+    if not url_d1:
+        resumen["omitidos_sin_url_unidad"] = len(turnos_qx)
+        return resumen
+
+    practicas_cfg = _cargar_practicas_codigo_config()
+    opt_outs = _cargar_opt_outs()
+    pacientes_map, quirofanos_map = _cargar_contexto_turnos_quirofano(turnos_qx)
+
+    qx_ids = [str(t["id"]) for t in turnos_qx]
+    ya_enviados: set[str] = set()
+    for i in range(0, len(qx_ids), 100):
+        e_res = (
+            db.table("encuestas_envios_turnos")
+            .select("turno_quirofano_id")
+            .eq("flujo_tipo", "quirofano_d1")
+            .in_("turno_quirofano_id", qx_ids[i : i + 100])
+            .execute()
+        )
+        for r in e_res.data or []:
+            if r.get("turno_quirofano_id"):
+                ya_enviados.add(str(r["turno_quirofano_id"]))
+
+    agrupados: Dict[str, List[Dict[str, Any]]] = {}
+    for t in turnos_qx:
+        if t.get("excluir_encuesta"):
+            resumen["omitidos_excluidos"] += 1
+            continue
+        tid = str(t["id"])
+        if tid in ya_enviados:
+            resumen["omitidos_ya_enviados"] += 1
+            continue
+        pcod = str(t.get("practica_codigo") or "").strip()
+        pcfg = practicas_cfg.get(pcod)
+        if not pcod or not pcfg or not pcfg.get("habilitar_d1"):
+            resumen["omitidos_practica_no_habilitada"] += 1
+            continue
+
+        pac = pacientes_map.get(str(t.get("paciente_id") or "")) or {}
+        tel_norm, _ = normalizar_telefono_argentina_movil(
+            raw_phone=pac.get("telefono_fijo") or pac.get("telefono"),
+            celular_preferido=pac.get("telefono"),
+        )
+        if not tel_norm:
+            resumen["omitidos_telefono_invalido"] += 1
+            continue
+        if tel_norm in opt_outs:
+            resumen["omitidos_opt_out"] += 1
+            continue
+
+        qx_nombre = quirofanos_map.get(str(t.get("quirofano_id") or "")) or "Quirófano"
+        fecha_cx = str(t.get("fecha_cirugia") or hoy_iso)
+        hora_cx = str(t.get("hora_inicio") or "00:00")[:5]
+        resumen["validos"] += 1
+        agrupados.setdefault(tel_norm, []).append(
+            {
+                "origen": "quirofano",
+                "flujo_tipo": "quirofano_d1",
+                "turno_quirofano_id": tid,
+                "unidad_negocio": "cirugias",
+                "servicio_id": None,
+                "servicio_nombre": str(t.get("practica_nombre") or "Cirugía"),
+                "sede_canonica": qx_nombre,
+                "profesional_canonico": str(t.get("cirujano_nombre") or "Equipo Quirúrgico"),
+                "fecha_turno": fecha_cx,
+                "horario_turno": hora_cx,
+                "metadata_quirurgica": {
+                    "ojo": str(t.get("ojo") or ""),
+                    "quirofano": qx_nombre,
+                    "practica_codigo": pcod,
+                    "asesoria_id": str(t["asesoria_id"]) if t.get("asesoria_id") else None,
+                    "fecha_cirugia": fecha_cx,
+                },
+            }
+        )
+
+    resumen["envios_agrupados"] = len(agrupados)
+    if dry_run or not agrupados:
+        return resumen
+
+    ttl_dias = int(cfg.get("ttl_dias_enlace") or 14)
+    expires_at_iso = (datetime.now(timezone.utc) + timedelta(days=ttl_dias)).isoformat()
+    creados = 0
+    for tel_e164, turnos_list in agrupados.items():
+        token = secrets.token_urlsafe(18)
+        fecha_at = turnos_list[0]["fecha_turno"]
+        rpc_res = db.rpc(
+            "crear_envio_encuesta_con_turnos",
+            {
+                "p_token": token,
+                "p_fecha_atencion": fecha_at,
+                "p_telefono_e164": tel_e164,
+                "p_expires_at": expires_at_iso,
+                "p_turnos": turnos_list,
+                "p_fecha_envio_programada": hoy_iso,
+                "p_tipo_plantilla": "generica",
+                "p_template_params": None,
+            },
+        ).execute()
+        if rpc_res.data:
+            creados += 1
+
+    resumen["envios_creados"] = creados
+    return resumen
+
+
+async def recolectar_quirofano_d30(
+    fecha_ref: Optional[date] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Recolecta cirugías operadas en `public.turnos_quirofano` dentro de la ventana D+30..D+48
+    (30 días desde la última cirugía operada del expediente `asesoria_id`, con rescate ante cancelaciones
+    y diferimiento automático a D+31 si el teléfono ya tiene un envío en `fecha_envio_programada = hoy`).
+    """
+    db = _require_db()
+    hoy = fecha_ref or datetime.now(ART_TZ).date()
+    desde = (hoy - timedelta(days=48)).isoformat()
+    hasta = (hoy - timedelta(days=30)).isoformat()
+    hoy_iso = hoy.isoformat()
+
+    cfg = load_encuestas_config()
+    url_d30 = _resolver_url_por_unidad(cfg, "cirugias", flujo_tipo="quirofano_d30")
+
+    resumen: Dict[str, Any] = {
+        "flujo": "quirofano_d30",
+        "fecha_referencia": hoy_iso,
+        "ventana": f"{desde}..{hasta}",
+        "dry_run": dry_run,
+        "total_operados": 0,
+        "omitidos_excluidos": 0,
+        "omitidos_sin_url_unidad": 0,
+        "omitidos_practica_no_habilitada": 0,
+        "omitidos_expediente_pendiente": 0,
+        "omitidos_ya_enviados": 0,
+        "omitidos_telefono_invalido": 0,
+        "omitidos_opt_out": 0,
+        "diferidos_colision_d1": 0,
+        "validos": 0,
+        "envios_agrupados": 0,
+        "envios_creados": 0,
+    }
+
+    qx_res = (
+        db.table("turnos_quirofano")
+        .select(
+            "id, asesoria_id, paciente_id, quirofano_id, fecha_cirugia, hora_inicio, "
+            "ojo, cirujano_nombre, practica_codigo, practica_nombre, estado, excluir_encuesta"
+        )
+        .eq("estado", "operado")
+        .gte("fecha_cirugia", desde)
+        .lte("fecha_cirugia", hasta)
+        .execute()
+    )
+    turnos_qx = qx_res.data or []
+    resumen["total_operados"] = len(turnos_qx)
+    if not turnos_qx:
+        return resumen
+
+    if not url_d30:
+        resumen["omitidos_sin_url_unidad"] = len(turnos_qx)
+        return resumen
+
+    practicas_cfg = _cargar_practicas_codigo_config()
+    opt_outs = _cargar_opt_outs()
+    pacientes_map, quirofanos_map = _cargar_contexto_turnos_quirofano(turnos_qx)
+
+    # Verificar expedientes (`asesoria_id`) vinculados para validar última cirugía y ausencia de futuros
+    asesoria_ids = list({str(t["asesoria_id"]) for t in turnos_qx if t.get("asesoria_id")})
+    exp_turnos_map: Dict[str, List[Dict[str, Any]]] = {}
+    if asesoria_ids:
+        for i in range(0, len(asesoria_ids), 100):
+            a_res = (
+                db.table("turnos_quirofano")
+                .select("id, asesoria_id, fecha_cirugia, estado, excluir_encuesta")
+                .in_("asesoria_id", asesoria_ids[i : i + 100])
+                .execute()
+            )
+            for r in a_res.data or []:
+                aid = str(r.get("asesoria_id") or "")
+                if aid:
+                    exp_turnos_map.setdefault(aid, []).append(r)
+
+    qx_ids = [str(t["id"]) for t in turnos_qx]
+    ya_enviados_turno: set[str] = set()
+    for i in range(0, len(qx_ids), 100):
+        e_res = (
+            db.table("encuestas_envios_turnos")
+            .select("turno_quirofano_id")
+            .eq("flujo_tipo", "quirofano_d30")
+            .in_("turno_quirofano_id", qx_ids[i : i + 100])
+            .execute()
+        )
+        for r in e_res.data or []:
+            if r.get("turno_quirofano_id"):
+                ya_enviados_turno.add(str(r["turno_quirofano_id"]))
+
+    ya_enviados_asesoria: set[str] = set()
+    if asesoria_ids:
+        d30_res = (
+            db.table("encuestas_envios_turnos")
+            .select("metadata_quirurgica")
+            .eq("flujo_tipo", "quirofano_d30")
+            .execute()
+        )
+        for r in d30_res.data or []:
+            mq = r.get("metadata_quirurgica") or {}
+            if isinstance(mq, dict) and mq.get("asesoria_id"):
+                ya_enviados_asesoria.add(str(mq["asesoria_id"]))
+
+    # Detectar teléfonos ya ocupados hoy (`fecha_envio_programada = hoy`) para diferir a D+31
+    ocupados_hoy_res = (
+        db.table("encuestas_envios")
+        .select("telefono_e164")
+        .eq("fecha_envio_programada", hoy_iso)
+        .execute()
+    )
+    telefonos_ocupados_hoy = {
+        str(r["telefono_e164"]).strip()
+        for r in (ocupados_hoy_res.data or [])
+        if r.get("telefono_e164")
+    }
+
+    agrupados: Dict[str, List[Dict[str, Any]]] = {}
+    template_params_por_tel: Dict[str, List[str]] = {}
+    for t in turnos_qx:
+        if t.get("excluir_encuesta"):
+            resumen["omitidos_excluidos"] += 1
+            continue
+        tid = str(t["id"])
+        aid = str(t["asesoria_id"]) if t.get("asesoria_id") else None
+        if tid in ya_enviados_turno or (aid and aid in ya_enviados_asesoria):
+            resumen["omitidos_ya_enviados"] += 1
+            continue
+
+        pcod = str(t.get("practica_codigo") or "").strip()
+        pcfg = practicas_cfg.get(pcod)
+        if not pcod or not pcfg or not pcfg.get("habilitar_d30"):
+            resumen["omitidos_practica_no_habilitada"] += 1
+            continue
+
+        if aid:
+            exp_rows = exp_turnos_map.get(aid, [])
+            tiene_futuro = any(
+                str(r.get("estado") or "") in ("programado", "en_espera")
+                and str(r.get("fecha_cirugia") or "") >= hoy_iso
+                for r in exp_rows
+            )
+            if tiene_futuro:
+                resumen["omitidos_expediente_pendiente"] += 1
+                continue
+            fechas_operadas = [
+                str(r.get("fecha_cirugia") or "")
+                for r in exp_rows
+                if str(r.get("estado") or "") == "operado" and not r.get("excluir_encuesta")
+            ]
+            if fechas_operadas and str(t.get("fecha_cirugia") or "") < max(fechas_operadas):
+                resumen["omitidos_expediente_pendiente"] += 1
+                continue
+
+        pac = pacientes_map.get(str(t.get("paciente_id") or "")) or {}
+        tel_norm, _ = normalizar_telefono_argentina_movil(
+            raw_phone=pac.get("telefono_fijo") or pac.get("telefono"),
+            celular_preferido=pac.get("telefono"),
+        )
+        if not tel_norm:
+            resumen["omitidos_telefono_invalido"] += 1
+            continue
+        if tel_norm in opt_outs:
+            resumen["omitidos_opt_out"] += 1
+            continue
+        if tel_norm in telefonos_ocupados_hoy:
+            resumen["diferidos_colision_d1"] += 1
+            continue
+
+        qx_nombre = quirofanos_map.get(str(t.get("quirofano_id") or "")) or "Quirófano"
+        fecha_cx = str(t.get("fecha_cirugia") or hoy_iso)
+        hora_cx = str(t.get("hora_inicio") or "00:00")[:5]
+        try:
+            fecha_fmt = datetime.strptime(fecha_cx, "%Y-%m-%d").strftime("%d/%m/%Y")
+        except ValueError:
+            fecha_fmt = fecha_cx
+
+        nombre_raw = str(pac.get("nombre") or "").strip()
+        nombre_pila = _sanitizar_var_meta(nombre_raw.split()[0], max_len=30) if nombre_raw else "paciente"
+        practica_txt = _sanitizar_var_meta(str(t.get("practica_nombre") or "cirugía"), max_len=60, normalize_caps=True)
+        cirujano_txt = _sanitizar_var_meta(str(t.get("cirujano_nombre") or "nuestro equipo"), max_len=50, normalize_caps=True)
+
+        resumen["validos"] += 1
+        agrupados.setdefault(tel_norm, []).append(
+            {
+                "origen": "quirofano",
+                "flujo_tipo": "quirofano_d30",
+                "turno_quirofano_id": tid,
+                "unidad_negocio": "cirugias",
+                "servicio_id": None,
+                "servicio_nombre": str(t.get("practica_nombre") or "Cirugía"),
+                "sede_canonica": qx_nombre,
+                "profesional_canonico": str(t.get("cirujano_nombre") or "Equipo Quirúrgico"),
+                "fecha_turno": fecha_cx,
+                "horario_turno": hora_cx,
+                "metadata_quirurgica": {
+                    "ojo": str(t.get("ojo") or ""),
+                    "quirofano": qx_nombre,
+                    "practica_codigo": pcod,
+                    "asesoria_id": aid,
+                    "fecha_cirugia": fecha_cx,
+                },
+            }
+        )
+        template_params_por_tel[tel_norm] = [nombre_pila, practica_txt, cirujano_txt, fecha_fmt]
+
+    resumen["envios_agrupados"] = len(agrupados)
+    if dry_run or not agrupados:
+        return resumen
+
+    ttl_dias = int(cfg.get("ttl_dias_enlace") or 14)
+    expires_at_iso = (datetime.now(timezone.utc) + timedelta(days=ttl_dias)).isoformat()
+    creados = 0
+    for tel_e164, turnos_list in agrupados.items():
+        token = secrets.token_urlsafe(18)
+        fecha_at = turnos_list[0]["fecha_turno"]
+        rpc_res = db.rpc(
+            "crear_envio_encuesta_con_turnos",
+            {
+                "p_token": token,
+                "p_fecha_atencion": fecha_at,
+                "p_telefono_e164": tel_e164,
+                "p_expires_at": expires_at_iso,
+                "p_turnos": turnos_list,
+                "p_fecha_envio_programada": hoy_iso,
+                "p_tipo_plantilla": "quirofano_d30",
+                "p_template_params": template_params_por_tel.get(tel_e164),
+            },
+        ).execute()
+        if rpc_res.data:
+            creados += 1
+
+    resumen["envios_creados"] = creados
+    return resumen
+
 
 def _contar_envios_24h(tabla: str, col_fecha: str) -> int:
     if not supabase:
@@ -616,27 +1135,44 @@ def _calcular_cupo_disponible(cfg: Dict[str, Any], tier: Optional[str]) -> int:
     return min(margen_tier, margen_config)
 
 
-def _construir_componentes_plantilla(token: str) -> List[Dict[str, Any]]:
+def _construir_componentes_plantilla(
+    token: str,
+    tipo_plantilla: str = "generica",
+    template_params: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     """
-    Formato Meta Graph API para plantilla `UTILITY` de encuestas:
-      - 0 variables en BODY
-      - Botón índice "0": URL dinámica con suffix `token`
-      - Botón índice "1": QUICK_REPLY con payload `encuesta_opt_out`
+    Formato Meta Graph API para plantillas de encuestas:
+      - `generica`: 0 variables en BODY + Botón 0 URL (`token`) + Botón 1 QUICK_REPLY (`encuesta_opt_out`)
+      - `quirofano_d30`: 4 variables en BODY (`nombre_pila`, `practica`, `cirujano`, `fecha_cirugia`) + botones
     """
-    return [
-        {
-            "type": "button",
-            "sub_type": "url",
-            "index": "0",
-            "parameters": [{"type": "text", "text": token}],
-        },
-        {
-            "type": "button",
-            "sub_type": "quick_reply",
-            "index": "1",
-            "parameters": [{"type": "payload", "payload": "encuesta_opt_out"}],
-        },
-    ]
+    components: List[Dict[str, Any]] = []
+    if tipo_plantilla == "quirofano_d30" and template_params and len(template_params) >= 4:
+        components.append(
+            {
+                "type": "body",
+                "parameters": [
+                    {"type": "text", "text": str(p)}
+                    for p in template_params[:4]
+                ],
+            }
+        )
+    components.extend(
+        [
+            {
+                "type": "button",
+                "sub_type": "url",
+                "index": "0",
+                "parameters": [{"type": "text", "text": token}],
+            },
+            {
+                "type": "button",
+                "sub_type": "quick_reply",
+                "index": "1",
+                "parameters": [{"type": "payload", "payload": "encuesta_opt_out"}],
+            },
+        ]
+    )
+    return components
 
 
 def _es_error_permanente_meta(exc: Exception) -> Tuple[bool, Optional[int], str]:
@@ -712,8 +1248,10 @@ async def despachar_cola_encuestas() -> Dict[str, Any]:
             if not lote:
                 break
 
-            template_name = str(cfg.get("template_name") or "encuesta_satisfaccion_consulta_v1")
-            template_lang = str(cfg.get("template_language") or "es_AR")
+            template_name_gen = str(cfg.get("template_name") or "encuesta_satisfaccion_consulta_v1")
+            template_lang_gen = str(cfg.get("template_language") or "es_AR")
+            template_name_d30 = str(cfg.get("template_name_quirofano_d30") or "encuesta_resultados_cirugia_30d_v1")
+            template_lang_d30 = str(cfg.get("template_language_quirofano_d30") or "es_AR")
             jitter_min = float(cfg.get("jitter_min_seg") or 1.5)
             jitter_max = max(jitter_min, float(cfg.get("jitter_max_seg") or 4.0))
 
@@ -723,13 +1261,21 @@ async def despachar_cola_encuestas() -> Dict[str, Any]:
                 tel = item["telefono_e164"]
                 token = item["token"]
                 intentos_prev = int(item.get("intentos") or 0)
+                tipo_plt = str(item.get("tipo_plantilla") or "generica")
+                plt_params = item.get("template_params")
+                tpl_name = template_name_d30 if tipo_plt == "quirofano_d30" else template_name_gen
+                tpl_lang = template_lang_d30 if tipo_plt == "quirofano_d30" else template_lang_gen
 
                 try:
                     res = await wa_client.send_template(
                         to_phone=tel,
-                        template_name=template_name,
-                        language_code=template_lang,
-                        components=_construir_componentes_plantilla(token),
+                        template_name=tpl_name,
+                        language_code=tpl_lang,
+                        components=_construir_componentes_plantilla(
+                            token=token,
+                            tipo_plantilla=tipo_plt,
+                            template_params=plt_params if isinstance(plt_params, list) else None,
+                        ),
                     )
                     wamid = res.get("wamid")
                     db.table("encuestas_envios").update(
@@ -801,7 +1347,15 @@ async def cron_encuestas_satisfaccion() -> None:
                         try:
                             await generar_lote_encuestas_para_fecha(dry_run=False, forzar=False)
                         except Exception as f1_err:
-                            logger.error(f"[CronEncuestas] Error en Fase 1: {f1_err}")
+                            logger.error(f"[CronEncuestas] Error en Fase 1 Geclisa: {f1_err}")
+                        try:
+                            await recolectar_quirofano_d1(dry_run=False)
+                        except Exception as qx1_err:
+                            logger.error(f"[CronEncuestas] Error en Fase 1 Quirófano D+1: {qx1_err}")
+                        try:
+                            await recolectar_quirofano_d30(dry_run=False)
+                        except Exception as qx30_err:
+                            logger.error(f"[CronEncuestas] Error en Fase 1 Quirófano D+30: {qx30_err}")
                     if cfg.get("activo") and not cfg.get("pausado_por_calidad"):
                         await despachar_cola_encuestas()
         except Exception as exc:
@@ -958,7 +1512,11 @@ def obtener_encuesta_publica(token: str):
     cfg = load_encuestas_config()
     turnos_res = (
         db.table("encuestas_envios_turnos")
-        .select("turno_id, unidad_negocio, profesional_canonico, sede_canonica, servicio_nombre, fecha_turno, horario_turno, click_count")
+        .select(
+            "id, origen, flujo_tipo, turno_id, turno_quirofano_id, unidad_negocio, "
+            "profesional_canonico, sede_canonica, servicio_nombre, fecha_turno, horario_turno, "
+            "click_count, metadata_quirurgica"
+        )
         .eq("envio_id", envio["id"])
         .order("horario_turno")
         .execute()
@@ -967,12 +1525,20 @@ def obtener_encuesta_publica(token: str):
     turnos_rows = turnos_res.data or []
     turnos_out = []
     for t in turnos_rows:
-        base_url = _resolver_url_por_unidad(cfg, t.get("unidad_negocio"))
+        flujo = t.get("flujo_tipo")
+        base_url = _resolver_url_por_unidad(cfg, t.get("unidad_negocio"), flujo_tipo=flujo)
         if not base_url:
             continue
+        meta_qx = t.get("metadata_quirurgica") or {}
+        if not isinstance(meta_qx, dict):
+            meta_qx = {}
         turnos_out.append(
             {
-                "turno_id": t["turno_id"],
+                "item_id": t["id"],
+                "turno_id": t.get("turno_id") or t.get("turno_quirofano_id"),
+                "flujo_tipo": flujo or "post_atencion",
+                "ojo": _formatear_ojo_legible(meta_qx.get("ojo")),
+                "quirofano": meta_qx.get("quirofano") or t["sede_canonica"],
                 "profesional": t["profesional_canonico"],
                 "sede": t["sede_canonica"],
                 "servicio": t["servicio_nombre"],
@@ -1001,7 +1567,11 @@ def registrar_clic_encuesta_publica(token: str, payload: ClickTurnoPayload):
     db = _require_db()
     rpc_res = db.rpc(
         "registrar_clic_encuesta_turno",
-        {"p_token": token, "p_turno_id": payload.turno_id},
+        {
+            "p_token": token,
+            "p_item_id": payload.item_id,
+            "p_turno_id": payload.turno_id,
+        },
     ).execute()
     rows = rpc_res.data or []
     row = rows[0] if isinstance(rows, list) and rows else (rows if isinstance(rows, dict) else {})
@@ -1021,6 +1591,31 @@ def registrar_clic_encuesta_publica(token: str, payload: ClickTurnoPayload):
 # ============================================================================
 # Endpoints Administrativos (RBAC por acción)
 # ============================================================================
+
+def _obtener_estado_plantilla_meta(db: Any, name: str, default_lang: str) -> Dict[str, Any]:
+    template_row: Optional[Dict[str, Any]] = None
+    try:
+        tpl_res = (
+            db.table("whatsapp_templates")
+            .select("name, status, category, language, updated_at")
+            .eq("name", name)
+            .limit(1)
+            .execute()
+        )
+        if tpl_res.data:
+            template_row = tpl_res.data[0]
+    except Exception as exc:
+        logger.warning(f"[EncuestasConfig] Error consultando whatsapp_templates ({name}): {exc}")
+
+    return {
+        "exists": template_row is not None,
+        "name": name,
+        "status": template_row.get("status") if template_row else None,
+        "category": template_row.get("category") if template_row else None,
+        "language": template_row.get("language") if template_row else default_lang,
+        "updated_at": template_row.get("updated_at") if template_row else None,
+    }
+
 
 @encuestas_satisfaccion_router.get("/api/encuestas/config")
 async def get_encuestas_config_admin(
@@ -1059,35 +1654,133 @@ async def get_encuestas_config_admin(
     )
     ultimo_lote = lote_res.data[0] if lote_res.data else None
 
-    template_row: Optional[Dict[str, Any]] = None
-    try:
-        tpl_res = (
-            db.table("whatsapp_templates")
-            .select("name, status, category, language, updated_at")
-            .eq("name", cfg["template_name"])
-            .limit(1)
-            .execute()
-        )
-        if tpl_res.data:
-            template_row = tpl_res.data[0]
-    except Exception as exc:
-        logger.warning(f"[EncuestasConfig] Error consultando whatsapp_templates: {exc}")
-
-    template_status = {
-        "exists": template_row is not None,
-        "name": cfg["template_name"],
-        "status": template_row.get("status") if template_row else None,
-        "category": template_row.get("category") if template_row else None,
-        "language": template_row.get("language") if template_row else cfg["template_language"],
-        "updated_at": template_row.get("updated_at") if template_row else None,
-    }
+    template_status = _obtener_estado_plantilla_meta(db, cfg["template_name"], cfg["template_language"])
+    template_status_d30 = _obtener_estado_plantilla_meta(
+        db,
+        cfg.get("template_name_quirofano_d30") or "encuesta_resultados_cirugia_30d_v1",
+        cfg.get("template_language_quirofano_d30") or "es_AR",
+    )
 
     return {
         "config": cfg,
         "line_health": line_health,
         "ultimo_lote": ultimo_lote,
         "template_status": template_status,
+        "template_status_d30": template_status_d30,
     }
+
+
+@encuestas_satisfaccion_router.post("/api/encuestas/plantilla-d30/crear")
+async def crear_plantilla_d30_encuesta_meta(
+    _actor: str = Depends(require_module_permission("encuestas", "editar")),
+):
+    from app.services.whatsapp_cloud.templates import (
+        TemplateButton,
+        TemplateCreateRequest,
+        create_template,
+    )
+
+    cfg = load_encuestas_config()
+    frontend_base = (os.getenv("FRONTEND_URL") or "https://crm-agentico-nube.vercel.app").strip().rstrip("/")
+    req = TemplateCreateRequest(
+        name=cfg.get("template_name_quirofano_d30") or "encuesta_resultados_cirugia_30d_v1",
+        category="UTILITY",
+        language=cfg.get("template_language_quirofano_d30") or "es_AR",
+        header_type="NONE",
+        body_text=(
+            "Hola {{1}}. A 30 días de tu {{2}} realizada por {{3}} el {{4}}, "
+            "nos gustaría conocer cómo te sentís con los resultados de tu cirugía."
+        ),
+        sample_values=[
+            "Juan",
+            "Facoemulsificación con implante LIO",
+            "Dr. Hernán Gras",
+            "28/10/2026",
+        ],
+        variable_mappings={
+            "1": "nombre_pila",
+            "2": "practica_nombre",
+            "3": "cirujano_nombre",
+            "4": "fecha_cirugia",
+        },
+        buttons=[
+            TemplateButton(
+                type="URL",
+                text="Responder encuesta",
+                url=f"{frontend_base}/e/{{{{1}}}}",
+                example=[f"{frontend_base}/e/demo_token_123"],
+            ),
+            TemplateButton(
+                type="QUICK_REPLY",
+                text="No recibir encuestas",
+            ),
+        ],
+    )
+    res = await create_template(req)
+    return {"ok": True, "result": res}
+
+
+@encuestas_satisfaccion_router.get("/api/encuestas/practicas-codigo")
+def list_practicas_codigo_config(
+    _actor: str = Depends(require_any_module_permission([("ajustes", "ver"), ("encuestas", "ver")])),
+):
+    mapa = _cargar_practicas_codigo_config()
+    items = {
+        cod: {
+            "habilitar_d1": bool(row.get("habilitar_d1")),
+            "habilitar_d30": bool(row.get("habilitar_d30")),
+        }
+        for cod, row in mapa.items()
+    }
+    return {"items": items}
+
+
+@encuestas_satisfaccion_router.put("/api/encuestas/practicas-codigo")
+def upsert_practica_codigo_config(
+    payload: PracticaCodigoConfigPayload,
+    _actor: str = Depends(require_any_module_permission([("ajustes", "editar"), ("encuestas", "editar")])),
+):
+    db = _require_db()
+    cod = payload.practica_codigo.strip()
+    rec = {
+        "practica_codigo": cod,
+        "habilitar_d1": payload.habilitar_d1,
+        "habilitar_d30": payload.habilitar_d30,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    res = (
+        db.table("encuestas_practicas_codigo_config")
+        .upsert(rec, on_conflict="practica_codigo")
+        .execute()
+    )
+    return {"item": res.data[0] if res.data else rec}
+
+
+@encuestas_satisfaccion_router.post("/api/encuestas/quirofano/{turno_id}/exclusion")
+def set_quirofano_turno_exclusion(
+    turno_id: str,
+    payload: QuirofanoExclusionPayload,
+    _actor: str = Depends(require_any_module_permission([("programacion-quirurgica", "editar"), ("encuestas", "editar")])),
+):
+    db = _require_db()
+    motivo = (payload.motivo or "").strip() or None
+    if not payload.excluir_encuesta:
+        motivo = None
+    res = (
+        db.table("turnos_quirofano")
+        .update(
+            {
+                "excluir_encuesta": payload.excluir_encuesta,
+                "excluir_encuesta_motivo": motivo,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        .eq("id", turno_id)
+        .execute()
+    )
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Turno de quirófano no encontrado.")
+    return {"ok": True, "item": res.data[0]}
 
 
 @encuestas_satisfaccion_router.post("/api/encuestas/plantilla/crear")
@@ -1356,12 +2049,30 @@ async def ejecutar_lote_manual(
                 detail="No es posible despachar ahora porque el módulo está inactivo o pausado por calidad.",
             )
 
-    resumen = await generar_lote_encuestas_para_fecha(
-        fecha_objetivo=payload.fecha,
-        dry_run=payload.dry_run,
-        forzar=not payload.dry_run,
-        guardar_mapeos=payload.guardar_mapeos,
-    )
+    resumen: Dict[str, Any] = {"alcance": payload.alcance}
+    if payload.alcance in ("todos", "geclisa"):
+        res_gec = await generar_lote_encuestas_para_fecha(
+            fecha_objetivo=payload.fecha,
+            dry_run=payload.dry_run,
+            forzar=not payload.dry_run,
+            guardar_mapeos=payload.guardar_mapeos,
+        )
+        if payload.alcance == "geclisa":
+            resumen = res_gec
+        else:
+            resumen["geclisa"] = res_gec
+    if payload.alcance in ("todos", "quirofano_d1"):
+        res_qx1 = await recolectar_quirofano_d1(fecha_ref=payload.fecha, dry_run=payload.dry_run)
+        if payload.alcance == "quirofano_d1":
+            resumen = res_qx1
+        else:
+            resumen["quirofano_d1"] = res_qx1
+    if payload.alcance in ("todos", "quirofano_d30"):
+        res_qx30 = await recolectar_quirofano_d30(fecha_ref=payload.fecha, dry_run=payload.dry_run)
+        if payload.alcance == "quirofano_d30":
+            resumen = res_qx30
+        else:
+            resumen["quirofano_d30"] = res_qx30
 
     despacho_iniciado = False
     if not payload.dry_run and payload.despachar_ahora:
