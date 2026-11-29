@@ -107,3 +107,6 @@
 | 05 | `91f85bc` — Paginación `limit`/`offset` en `/api/conversaciones` y `/api/presupuestos` + filtro `.in_("paciente_id", ...)` en `patient_conversations` | Filas por consulta en listados | Sin límite (tabla completa) | Acotado por defecto a `100` (máx `500`) | Verificado con `py_compile` |
 | 24 | `7ee847d` — Columnas explícitas en historial de `agent.py` | Payload consulta `mensajes` IA | `SELECT *` (todas las columnas) | `emisor, contenido, metadata_json, created_at` | Verificado con `py_compile` |
 | 08 | `91fb149` — Eliminar loop N+1 en verificación RBAC (`auth.py`) | Consultas a `rol_permisos` por request | Hasta `N` queries secuenciales | **1 sola query** con `.in_()` | Verificado con `py_compile` |
+| 11 | `7cd5c83` — Eliminar `clsx` y `tailwind-merge` sin uso | `frontend/package.json` | 2 dependencias sin uso | Eliminadas (`npm uninstall`) |
+| 15 / 02 | `3d464b2` — `fetchPriority="high"` + `width/height` en logos LCP de consentimiento; `loading="lazy"` + `decoding="async"` en listas de campañas y firmas | Imágenes `<img>` | Sin prioridad LCP ni `loading="lazy"` | Logos LCP priorizados; listas bajo pliegue lazy |
+| 30 | `WebVitalsReporter` (`next/web-vitals`) | Medición real LCP/INP/CLS | Sin instrumentación RUM | Alertas en consola al superar umbral + `window.__CRM_WEB_VITALS__` |
