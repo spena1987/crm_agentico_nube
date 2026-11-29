@@ -672,15 +672,17 @@ def es_conversacion_activa(c: dict) -> bool:
         return True
     return False
 
-def obtener_conversaciones(incluir_archivadas: bool = True):
+def obtener_conversaciones(incluir_archivadas: bool = True, limit: int = 100, offset: int = 0):
     """
-    Retorna la lista de todas las conversaciones con los datos de sus pacientes asociados,
+    Retorna la lista paginada de conversaciones con los datos de sus pacientes asociados,
     el operador asignado (usuarios_perfil), el estado de gestión del ciclo de vida
     y el conteo de mensajes no leídos (unread_count).
     Excluye conversaciones vacías generadas automáticamente sin interacción de WhatsApp.
     """
     if not supabase:
         return []
+    safe_limit = max(1, min(int(limit or 100), 500))
+    safe_offset = max(0, int(offset or 0))
     try:
         try:
             query = supabase.table("conversaciones").select(
@@ -688,7 +690,7 @@ def obtener_conversaciones(incluir_archivadas: bool = True):
             )
             if not incluir_archivadas:
                 query = query.eq("archivada", False)
-            response = query.order("ultimo_mensaje_at", desc=True).execute()
+            response = query.order("ultimo_mensaje_at", desc=True).range(safe_offset, safe_offset + safe_limit - 1).execute()
             convs = response.data or []
         except Exception as sel_err:
             logger.warning(f"Fallback a campos base en conversaciones: {sel_err}")
@@ -697,7 +699,7 @@ def obtener_conversaciones(incluir_archivadas: bool = True):
             )
             if not incluir_archivadas:
                 query = query.eq("archivada", False)
-            response = query.order("ultimo_mensaje_at", desc=True).execute()
+            response = query.order("ultimo_mensaje_at", desc=True).range(safe_offset, safe_offset + safe_limit - 1).execute()
             convs = response.data or []
 
         # Filtrar conversaciones fantasma sin interacción real
@@ -715,12 +717,16 @@ def obtener_conversaciones(incluir_archivadas: bool = True):
             except Exception as u_err:
                 logger.warning(f"Error consultando usuarios_perfil para conversaciones: {u_err}")
 
-        # Enriquecer con estado oficial de la Ventana de 24h de Meta desde patient_conversations
+        # Enriquecer con estado oficial de la Ventana de 24h de Meta desde patient_conversations (solo pacientes de la página)
         pc_map = {}
         try:
-            from datetime import datetime, timezone
-            pc_res = supabase.table("patient_conversations").select("paciente_id, window_expires_at, session_status, last_inbound_at, wa_chat_id").execute()
-            if pc_res.data:
+            paciente_ids = list({str(c.get("paciente_id")) for c in convs if c.get("paciente_id")})
+            if paciente_ids:
+                from datetime import datetime, timezone
+                pc_res = supabase.table("patient_conversations").select("paciente_id, window_expires_at, session_status, last_inbound_at, wa_chat_id").in_("paciente_id", paciente_ids).execute()
+            else:
+                pc_res = None
+            if pc_res and pc_res.data:
                 now_utc = datetime.now(timezone.utc)
                 for pc in pc_res.data:
                     p_id = pc.get("paciente_id")

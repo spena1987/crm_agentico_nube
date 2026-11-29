@@ -1132,11 +1132,15 @@ async def receive_incoming_whatsapp_message(
 
 
 @app.get("/api/conversaciones")
-def get_conversaciones_api(incluir_archivadas: bool = True):
+def get_conversaciones_api(
+    incluir_archivadas: bool = True,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
     """
-    Retorna la lista de todas las conversaciones activas con sus pacientes asociados.
+    Retorna la lista paginada de conversaciones activas con sus pacientes asociados.
     """
-    return obtener_conversaciones(incluir_archivadas=incluir_archivadas)
+    return obtener_conversaciones(incluir_archivadas=incluir_archivadas, limit=limit, offset=offset)
 
 @app.get("/api/conversaciones/metricas")
 def get_conversaciones_metricas_api(usuario_id: Optional[str] = Query(None)):
@@ -5669,9 +5673,12 @@ def conciliar_estados_presupuestos_api():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/presupuestos")
-def listar_todos_presupuestos_api():
+def listar_todos_presupuestos_api(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
     """
-    Retorna la lista completa de presupuestos con totales discriminados en ARS y USD,
+    Retorna la lista paginada de presupuestos con totales discriminados en ARS y USD,
     datos del paciente e ítems asociados.
     """
     try:
@@ -5680,6 +5687,7 @@ def listar_todos_presupuestos_api():
         resp = supabase.table("presupuestos")\
             .select("id, paciente_id, asesoria_id, estado, total, total_ars, total_usd, pdf_url, created_at, pacientes(id, nombre, telefono, dni), items_presupuesto(id, cantidad, precio_unitario, subtotal, moneda, en_convenio, codigo, nombre_prestacion, servicios_precios(id, codigo, nombre_prestacion))")\
             .order("created_at", desc=True)\
+            .range(offset, offset + limit - 1)\
             .execute()
         return {"success": True, "presupuestos": resp.data or []}
     except Exception as e:
