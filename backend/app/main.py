@@ -505,6 +505,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Response-Time-Ms"],
 )
 
 # Middleware de Seguridad: Exige Bearer Token Supabase en todas las rutas /api/*
@@ -512,6 +513,27 @@ app.add_middleware(AuthSecurityMiddleware)
 
 # Compresión Gzip para respuestas >= 1 KB (reduce payload JSON en listados)
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+_PERF_SLOW_REQUEST_MS = float(os.getenv("PERF_SLOW_REQUEST_MS", "500"))
+_perf_logger = logging.getLogger("perf_tracer")
+
+
+@app.middleware("http")
+async def perf_timing_middleware(request: Request, call_next):
+    """Mide latencia por petición, expone X-Response-Time-Ms y alerta sobre peticiones lentas."""
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    response.headers["X-Response-Time-Ms"] = f"{elapsed_ms:.1f}"
+    if elapsed_ms >= _PERF_SLOW_REQUEST_MS:
+        _perf_logger.warning(
+            "[PERF_SLOW] %s %s status=%d duration_ms=%.1f",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+    return response
 
 # Integración Nativa Meta WhatsApp Cloud API (Graph API v21+)
 from app.services.whatsapp_cloud import whatsapp_cloud_router
