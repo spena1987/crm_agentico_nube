@@ -338,7 +338,7 @@ def procesar_mensaje_agente(
         historial_data = []
         if supabase and conversacion_id:
             try:
-                resp = supabase.table("mensajes").select("*").eq("conversacion_id", conversacion_id).order("created_at", desc=True).limit(10).execute()
+                resp = supabase.table("mensajes").select("emisor, contenido, metadata_json, created_at").eq("conversacion_id", conversacion_id).order("created_at", desc=True).limit(10).execute()
                 if resp.data:
                     historial_data = list(reversed(resp.data))
             except Exception as he:
