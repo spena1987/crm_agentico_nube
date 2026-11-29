@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional, Union, Tuple
 from fastapi import FastAPI, HTTPException, Body, UploadFile, File, Form, BackgroundTasks, Query, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -508,6 +509,9 @@ app.add_middleware(
 
 # Middleware de Seguridad: Exige Bearer Token Supabase en todas las rutas /api/*
 app.add_middleware(AuthSecurityMiddleware)
+
+# Compresión Gzip para respuestas >= 1 KB (reduce payload JSON en listados)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 # Integración Nativa Meta WhatsApp Cloud API (Graph API v21+)
 from app.services.whatsapp_cloud import whatsapp_cloud_router
