@@ -1793,7 +1793,7 @@ export default function OpticaCampanasPage() {
                             }`}
                           >
                             <div className="h-16 rounded-lg bg-slate-200 dark:bg-slate-700 overflow-hidden mb-1.5 flex items-center justify-center">
-                              <img src={pl.url_imagen} alt={pl.titulo} className="h-full w-full object-cover" />
+                              <img src={pl.url_imagen} alt={pl.titulo} loading="lazy" decoding="async" className="h-full w-full object-cover" />
                             </div>
                             <p className="text-[11px] font-bold truncate text-[var(--foreground)]">{pl.titulo}</p>
                             <span className="text-[9px] text-[var(--secondary)]">{pl.categoria || 'VOUCHER'}</span>
