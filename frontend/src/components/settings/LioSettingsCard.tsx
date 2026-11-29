@@ -30,8 +30,9 @@ import {
   X,
   EyeOff
 } from 'lucide-react'
+import dynamic from 'next/dynamic'
 import { BACKEND_URL } from '@/lib/api'
-import AlconCatalogModal from './AlconCatalogModal'
+const AlconCatalogModal = dynamic(() => import('./AlconCatalogModal'), { ssr: false })
 import { procesarLecturaCodigo, extraerGtinDeEntrada } from '@/lib/gs1Parser'
 
 // Tipos de datos
