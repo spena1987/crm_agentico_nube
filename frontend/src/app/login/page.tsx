@@ -59,17 +59,6 @@ function LoginForm() {
     }
   }
 
-  if (loading) {
-    return (
-      <div className="min-h-screen w-full flex items-center justify-center bg-[var(--background)]">
-        <div className="flex flex-col items-center gap-3">
-          <Loader2 size={36} className="text-blue-600 animate-spin" />
-          <p className="text-sm font-medium text-[var(--secondary)]">Cargando sesión segura...</p>
-        </div>
-      </div>
-    )
-  }
-
   const isEmailInput = identifier.includes('@')
 
   return (

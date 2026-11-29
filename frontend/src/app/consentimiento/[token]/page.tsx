@@ -319,6 +319,10 @@ export default function ConsentimientoPublicoPage() {
               <img 
                 src={datos.clinica.logo_url.startsWith('http') ? datos.clinica.logo_url : `${BACKEND_URL}${datos.clinica.logo_url}`} 
                 alt="Logo Institucional" 
+                width={160}
+                height={40}
+                fetchPriority="high"
+                decoding="async"
                 className="h-10 max-w-[160px] object-contain"
               />
             </div>
@@ -494,6 +498,10 @@ export default function ConsentimientoPublicoPage() {
               <img 
                 src={datos.clinica.logo_url.startsWith('http') ? datos.clinica.logo_url : `${BACKEND_URL}${datos.clinica.logo_url}`} 
                 alt="Logo Institucional" 
+                width={180}
+                height={44}
+                fetchPriority="high"
+                decoding="async"
                 className="h-11 max-w-[180px] object-contain bg-white/95 px-2 py-1 rounded-xl shadow"
               />
             </div>

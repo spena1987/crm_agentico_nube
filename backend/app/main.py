@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Any, Optional, Union, Tuple
 from fastapi import FastAPI, HTTPException, Body, UploadFile, File, Form, BackgroundTasks, Query, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
@@ -504,10 +505,35 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Response-Time-Ms"],
 )
 
 # Middleware de Seguridad: Exige Bearer Token Supabase en todas las rutas /api/*
 app.add_middleware(AuthSecurityMiddleware)
+
+# Compresión Gzip para respuestas >= 1 KB (reduce payload JSON en listados)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+_PERF_SLOW_REQUEST_MS = float(os.getenv("PERF_SLOW_REQUEST_MS", "500"))
+_perf_logger = logging.getLogger("perf_tracer")
+
+
+@app.middleware("http")
+async def perf_timing_middleware(request: Request, call_next):
+    """Mide latencia por petición, expone X-Response-Time-Ms y alerta sobre peticiones lentas."""
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    response.headers["X-Response-Time-Ms"] = f"{elapsed_ms:.1f}"
+    if elapsed_ms >= _PERF_SLOW_REQUEST_MS:
+        _perf_logger.warning(
+            "[PERF_SLOW] %s %s status=%d duration_ms=%.1f",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+        )
+    return response
 
 # Integración Nativa Meta WhatsApp Cloud API (Graph API v21+)
 from app.services.whatsapp_cloud import whatsapp_cloud_router
@@ -1106,11 +1132,15 @@ async def receive_incoming_whatsapp_message(
 
 
 @app.get("/api/conversaciones")
-def get_conversaciones_api(incluir_archivadas: bool = True):
+def get_conversaciones_api(
+    incluir_archivadas: bool = True,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
     """
-    Retorna la lista de todas las conversaciones activas con sus pacientes asociados.
+    Retorna la lista paginada de conversaciones activas con sus pacientes asociados.
     """
-    return obtener_conversaciones(incluir_archivadas=incluir_archivadas)
+    return obtener_conversaciones(incluir_archivadas=incluir_archivadas, limit=limit, offset=offset)
 
 @app.get("/api/conversaciones/metricas")
 def get_conversaciones_metricas_api(usuario_id: Optional[str] = Query(None)):
@@ -5643,9 +5673,12 @@ def conciliar_estados_presupuestos_api():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/presupuestos")
-def listar_todos_presupuestos_api():
+def listar_todos_presupuestos_api(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
     """
-    Retorna la lista completa de presupuestos con totales discriminados en ARS y USD,
+    Retorna la lista paginada de presupuestos con totales discriminados en ARS y USD,
     datos del paciente e ítems asociados.
     """
     try:
@@ -5654,6 +5687,7 @@ def listar_todos_presupuestos_api():
         resp = supabase.table("presupuestos")\
             .select("id, paciente_id, asesoria_id, estado, total, total_ars, total_usd, pdf_url, created_at, pacientes(id, nombre, telefono, dni), items_presupuesto(id, cantidad, precio_unitario, subtotal, moneda, en_convenio, codigo, nombre_prestacion, servicios_precios(id, codigo, nombre_prestacion))")\
             .order("created_at", desc=True)\
+            .range(offset, offset + limit - 1)\
             .execute()
         return {"success": True, "presupuestos": resp.data or []}
     except Exception as e:

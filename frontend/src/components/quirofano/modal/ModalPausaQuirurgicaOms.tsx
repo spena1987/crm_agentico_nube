@@ -25,8 +25,9 @@ import {
   Keyboard
 } from 'lucide-react'
 import { BACKEND_URL, apiFetch } from '@/lib/api'
+import dynamic from 'next/dynamic'
 import { parseGs1Code, Gs1ParsedData } from '@/lib/gs1Parser'
-import ModalEscanearCamara from '@/components/quirofano/ModalEscanearCamara'
+const ModalEscanearCamara = dynamic(() => import('@/components/quirofano/ModalEscanearCamara'), { ssr: false })
 import { useSmartScannerEngine } from '@/hooks/useSmartScannerEngine'
 import { reproducirBeepExito, reproducirBeepAlerta } from '@/lib/audioFeedback'
 

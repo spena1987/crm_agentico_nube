@@ -53,6 +53,9 @@ export default function PresupuestosPage() {
 
   const [presupuestos, setPresupuestos] = useState<Presupuesto[]>([])
   const [loading, setLoading] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [hasMore, setHasMore] = useState(true)
+  const PAGE_SIZE = 100
   const [conciliando, setConciliando] = useState(false)
   const [mensajeConciliacion, setMensajeConciliacion] = useState<string | null>(null)
 
@@ -65,9 +68,13 @@ export default function PresupuestosPage() {
   const [isVisorModalOpen, setIsVisorModalOpen] = useState(false)
   const [isParetoModalOpen, setIsParetoModalOpen] = useState(false)
 
-  const fetchPresupuestos = async () => {
+  const fetchPresupuestos = async (offset = 0, append = false) => {
     try {
-      setLoading(true)
+      if (append) {
+        setLoadingMore(true)
+      } else {
+        setLoading(true)
+      }
       const { data, error } = await supabase
         .from('presupuestos')
         .select(`
@@ -94,13 +101,24 @@ export default function PresupuestosPage() {
           )
         `)
         .order('created_at', { ascending: false })
+        .range(offset, offset + PAGE_SIZE - 1)
 
       if (error) throw error
-      setPresupuestos(data as unknown as Presupuesto[])
+      const rows = (data as unknown as Presupuesto[]) || []
+      setHasMore(rows.length === PAGE_SIZE)
+      if (append) {
+        setPresupuestos((prev) => {
+          const ids = new Set(prev.map((p) => p.id))
+          return [...prev, ...rows.filter((r) => !ids.has(r.id))]
+        })
+      } else {
+        setPresupuestos(rows)
+      }
     } catch (err) {
       console.error('Error cargando listado presupuestos:', err)
     } finally {
       setLoading(false)
+      setLoadingMore(false)
     }
   }
 
@@ -271,7 +289,7 @@ export default function PresupuestosPage() {
           </button>
           <button 
             type="button"
-            onClick={fetchPresupuestos}
+            onClick={() => fetchPresupuestos()}
             className="px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl text-[var(--secondary)] hover:text-blue-600 transition-colors flex items-center gap-1.5 text-xs font-bold border border-[var(--border)]"
             title="Recargar listado"
           >
@@ -308,7 +326,7 @@ export default function PresupuestosPage() {
               </button>
               <button 
                 type="button"
-                onClick={fetchPresupuestos}
+                onClick={() => fetchPresupuestos()}
                 className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg text-[var(--secondary)] hover:text-blue-600 transition-colors flex items-center gap-1 text-xs font-bold"
                 title="Recargar listado"
               >
@@ -481,6 +499,18 @@ export default function PresupuestosPage() {
                   })}
                 </tbody>
               </table>
+              {hasMore && (
+                <div className="p-4 flex justify-center border-t border-[var(--border)]">
+                  <button
+                    type="button"
+                    onClick={() => fetchPresupuestos(presupuestos.length, true)}
+                    disabled={loadingMore}
+                    className="px-5 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-[var(--foreground)] border border-[var(--border)] transition disabled:opacity-50"
+                  >
+                    {loadingMore ? 'Cargando más...' : 'Cargar más presupuestos'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

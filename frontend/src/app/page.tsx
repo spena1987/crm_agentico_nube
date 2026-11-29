@@ -27,12 +27,14 @@ import {
   FileDown
 } from 'lucide-react'
 import Link from 'next/link'
+import dynamic from 'next/dynamic'
 
 import DashboardHeaderControls, { RangoFiltro } from '@/components/dashboard/DashboardHeaderControls'
-import TabResumenEjecutivo from '@/components/dashboard/TabResumenEjecutivo'
-import TabProductividadUsuarios from '@/components/dashboard/TabProductividadUsuarios'
-import TabRendimientoModulos from '@/components/dashboard/TabRendimientoModulos'
-import ReportePdfExportModal from '@/components/dashboard/ReportePdfExportModal'
+
+const TabResumenEjecutivo = dynamic(() => import('@/components/dashboard/TabResumenEjecutivo'), { ssr: false })
+const TabProductividadUsuarios = dynamic(() => import('@/components/dashboard/TabProductividadUsuarios'), { ssr: false })
+const TabRendimientoModulos = dynamic(() => import('@/components/dashboard/TabRendimientoModulos'), { ssr: false })
+const ReportePdfExportModal = dynamic(() => import('@/components/dashboard/ReportePdfExportModal'), { ssr: false })
 
 interface CasoFinanciero {
   id: string

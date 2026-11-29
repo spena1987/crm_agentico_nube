@@ -938,7 +938,7 @@ export default function PrestadoresSettingsCard() {
                   {p.firma_url ? (
                     <div className="flex items-center gap-2">
                       <div className="w-16 h-8 bg-white dark:bg-slate-900 rounded-lg border border-[var(--border)] flex items-center justify-center p-0.5 overflow-hidden shadow-inner">
-                        <img src={p.firma_url} alt="Firma" className="max-h-full max-w-full object-contain" />
+                        <img src={p.firma_url} alt="Firma" loading="lazy" decoding="async" className="max-h-full max-w-full object-contain" />
                       </div>
                       <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                         <CheckCircle2 size={12} />

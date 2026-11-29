@@ -189,6 +189,9 @@ export default function ChatInbox() {
   const [nuevoMensaje, setNuevoMensaje] = useState('')
   const [cargandoMensajes, setCargandoMensajes] = useState(false)
   const [cargandoConversaciones, setCargandoConversaciones] = useState(true)
+  const [hasMoreConversaciones, setHasMoreConversaciones] = useState(true)
+  const [cargandoMasConversaciones, setCargandoMasConversaciones] = useState(false)
+  const loadedLimitRef = useRef(100)
   const [waStatus, setWaStatus] = useState<WAStatus | null>(null)
   
   // Triaging y Filtros Multi-Operador
@@ -596,11 +599,14 @@ export default function ChatInbox() {
       let convs: Conversacion[] = []
       
       try {
-        const res = await apiFetch('/api/conversaciones', { cache: 'no-store' })
+        const res = await apiFetch(`/api/conversaciones?limit=${loadedLimitRef.current}&offset=0`, { cache: 'no-store' })
         if (res.ok) {
           const apiData = await res.json()
-          if (Array.isArray(apiData) && apiData.length > 0) {
+          if (Array.isArray(apiData)) {
             convs = apiData
+            if (apiData.length === 0) {
+              setHasMoreConversaciones(false)
+            }
           }
         }
       } catch (e) {}
@@ -623,6 +629,7 @@ export default function ChatInbox() {
           `)
           .not('ultimo_mensaje', 'is', null)
           .order('ultimo_mensaje_at', { ascending: false, nullsFirst: false })
+          .range(0, loadedLimitRef.current - 1)
         
         if (!error && data) {
           convs = (data as unknown as Conversacion[]) || []
@@ -710,6 +717,36 @@ export default function ChatInbox() {
       console.error('Error cargando conversaciones:', err)
     } finally {
       setCargandoConversaciones(false)
+    }
+  }
+
+  const cargarMasConversaciones = async () => {
+    if (cargandoMasConversaciones || !hasMoreConversaciones) return
+    try {
+      setCargandoMasConversaciones(true)
+      const nextOffset = loadedLimitRef.current
+      const pageSize = 100
+      const res = await apiFetch(`/api/conversaciones?limit=${pageSize}&offset=${nextOffset}`, { cache: 'no-store' })
+      if (!res.ok) return
+      const apiData = await res.json()
+      if (!Array.isArray(apiData) || apiData.length === 0) {
+        setHasMoreConversaciones(false)
+        return
+      }
+      loadedLimitRef.current = nextOffset + pageSize
+      setConversaciones((prev) => {
+        const existingIds = new Set(prev.map((c) => c.id))
+        const nuevos = (apiData as Conversacion[]).filter((c) => !existingIds.has(c.id))
+        if (nuevos.length === 0) {
+          setHasMoreConversaciones(false)
+          return prev
+        }
+        return [...prev, ...nuevos]
+      })
+    } catch (err) {
+      console.error('Error cargando más conversaciones:', err)
+    } finally {
+      setCargandoMasConversaciones(false)
     }
   }
 
@@ -2576,6 +2613,25 @@ export default function ChatInbox() {
                 </div>
               )
             })
+          )}
+          {!cargandoConversaciones && hasMoreConversaciones && filteredConversaciones.length > 0 && (
+            <div className="p-3 flex justify-center border-t border-slate-800/60">
+              <button
+                type="button"
+                onClick={cargarMasConversaciones}
+                disabled={cargandoMasConversaciones}
+                className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700/70 transition flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {cargandoMasConversaciones ? (
+                  <>
+                    <RefreshCw size={13} className="animate-spin" />
+                    <span>Cargando más...</span>
+                  </>
+                ) : (
+                  <span>Cargar más conversaciones</span>
+                )}
+              </button>
+            </div>
           )}
         </div>
       </div>
