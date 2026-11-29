@@ -2,6 +2,7 @@ import type { Metadata } from 'next'
 import { Outfit, Plus_Jakarta_Sans } from 'next/font/google'
 import { AuthProvider } from '@/context/AuthContext'
 import AppLayoutWrapper from '@/components/AppLayoutWrapper'
+import WebVitalsReporter from '@/components/common/WebVitalsReporter'
 import './globals.css'
 
 const plusJakartaSans = Plus_Jakarta_Sans({
@@ -31,6 +32,7 @@ export default function RootLayout({
   return (
     <html lang="es" className={`${plusJakartaSans.variable} ${outfit.variable}`}>
       <body>
+        <WebVitalsReporter />
         <AuthProvider>
           <AppLayoutWrapper>{children}</AppLayoutWrapper>
         </AuthProvider>
