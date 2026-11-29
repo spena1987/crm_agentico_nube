@@ -332,18 +332,23 @@ def require_any_module_permission(checks: list[tuple[str, str]]):
             if not rol_id:
                 raise HTTPException(status_code=403, detail="Tu usuario no tiene un rol asignado.")
 
-            for mod, acc in checks:
+            if checks:
+                mods = list({m for m, _ in checks})
+                accs = list({a for _, a in checks})
+                checks_set = set(checks)
                 perm_q = (
                     supabase.table("rol_permisos")
-                    .select("accion, permitido")
+                    .select("modulo_codigo, accion, permitido")
                     .eq("rol_id", str(rol_id))
-                    .eq("modulo_codigo", mod)
-                    .eq("accion", acc)
+                    .in_("modulo_codigo", mods)
+                    .in_("accion", accs)
                     .eq("permitido", True)
-                    .limit(1)
                     .execute()
                 )
-                if perm_q.data:
+                if any(
+                    (row.get("modulo_codigo"), row.get("accion")) in checks_set
+                    for row in (perm_q.data or [])
+                ):
                     return actor_name
 
             perms_str = " o ".join(f"'{m}:{a}'" for m, a in checks)
