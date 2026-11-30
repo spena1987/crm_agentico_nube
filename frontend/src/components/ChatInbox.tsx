@@ -3890,14 +3890,14 @@ export default function ChatInbox() {
       )}
 
       {/* MODAL SELECTOR DE PLANTILLAS HOMOLOGADAS DE META (VENTANA 24H) */}
-      {showTemplateModal && currentPaciente && (
+      {showTemplateModal && (
         <ModalSelectorPlantillasMeta
           isOpen={showTemplateModal}
           onClose={() => setShowTemplateModal(false)}
-          pacienteNombre={currentPaciente.nombre}
-          pacienteTelefono={selectedConv?.wa_chat_id || currentPaciente.telefono}
-          telefonoAlternativo={selectedConv?.wa_chat_id && currentPaciente.telefono && selectedConv.wa_chat_id !== currentPaciente.telefono ? currentPaciente.telefono : undefined}
-          pacienteId={currentPaciente.id}
+          pacienteNombre={currentPaciente?.nombre || 'Paciente'}
+          pacienteTelefono={selectedConv?.wa_chat_id || currentPaciente?.telefono || ''}
+          telefonoAlternativo={selectedConv?.wa_chat_id && currentPaciente?.telefono && selectedConv.wa_chat_id !== currentPaciente.telefono ? currentPaciente.telefono : undefined}
+          pacienteId={currentPaciente?.id}
           conversacionId={selectedConvId}
           isWindowOpen={!metaWindow.isExpired}
           onInsertText={(text) => {

@@ -139,9 +139,29 @@ export default function ModalSelectorPlantillasMeta({
   const [copiadoTexto, setCopiadoTexto] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
+  const userEditedRef = React.useRef<boolean>(false)
+
+  const getDraftKey = (tplName?: string) =>
+    tplName ? `crm_tpl_draft:${conversacionId || pacienteId || 'global'}:${tplName}` : ''
+
+  const saveDraftValues = (tplName: string | undefined, vals: string[]) => {
+    const key = getDraftKey(tplName)
+    if (!key) return
+    try {
+      sessionStorage.setItem(key, JSON.stringify(vals))
+    } catch (_) {}
+  }
+
+  const clearDraftValues = (tplName?: string) => {
+    const key = getDraftKey(tplName)
+    if (!key) return
+    try {
+      sessionStorage.removeItem(key)
+    } catch (_) {}
+  }
 
   useEffect(() => {
-    if (pacienteTelefono) {
+    if (pacienteTelefono && !userEditedRef.current) {
       setTargetPhone(pacienteTelefono)
     }
   }, [pacienteTelefono])
@@ -206,6 +226,7 @@ export default function ModalSelectorPlantillasMeta({
 
   useEffect(() => {
     if (isOpen) {
+      userEditedRef.current = false
       setErrorMsg(null)
       setSuccessMsg(null)
       setCopiadoTexto(false)
@@ -317,11 +338,27 @@ export default function ModalSelectorPlantillasMeta({
         return ''
       })
 
+      if (userEditedRef.current) return
+
+      const draftKey = getDraftKey(selectedTemplate.name)
+      if (draftKey) {
+        try {
+          const rawDraft = sessionStorage.getItem(draftKey)
+          if (rawDraft) {
+            const parsed = JSON.parse(rawDraft)
+            if (Array.isArray(parsed) && parsed.length === currentVarIndexes.length) {
+              setParamValues(parsed)
+              return
+            }
+          }
+        } catch (_) {}
+      }
+
       setParamValues(filled)
     }
 
     autoFillParams()
-  }, [selectedTemplate, pacienteId, pacienteNombre])
+  }, [selectedTemplate?.id, selectedTemplate?.name, pacienteId])
 
   if (!isOpen) return null
 
@@ -471,6 +508,8 @@ export default function ModalSelectorPlantillasMeta({
         }
       }
 
+      clearDraftValues(selectedTemplate.name)
+      userEditedRef.current = false
       setSuccessMsg('¡Plantilla oficial enviada con éxito a través de Meta Cloud API!')
       if (onEnviadoExitoso) onEnviadoExitoso()
 
@@ -768,9 +807,11 @@ export default function ModalSelectorPlantillasMeta({
                               maxLength={500}
                               value={paramValues[idx] || ''}
                               onChange={(e) => {
+                                userEditedRef.current = true
                                 const newVals = [...paramValues]
                                 newVals[idx] = e.target.value
                                 setParamValues(newVals)
+                                saveDraftValues(selectedTemplate?.name, newVals)
                               }}
                               className="w-full bg-[#0b1324] border border-slate-700/80 rounded-lg px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-hidden focus:ring-1 focus:ring-blue-500 resize-none leading-relaxed"
                               placeholder="Escriba aquí la indicación puntual, aclaración de estudios, turno o respuesta médica..."
@@ -784,9 +825,11 @@ export default function ModalSelectorPlantillasMeta({
                             type="text"
                             value={paramValues[idx] || ''}
                             onChange={(e) => {
+                              userEditedRef.current = true
                               const newVals = [...paramValues]
                               newVals[idx] = e.target.value
                               setParamValues(newVals)
+                              saveDraftValues(selectedTemplate?.name, newVals)
                             }}
                             className="w-full bg-[#0b1324] border border-slate-700/80 rounded-lg px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                             placeholder={`Valor para {{${varNum}}}...`}
