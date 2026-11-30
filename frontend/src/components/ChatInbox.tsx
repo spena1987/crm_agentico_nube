@@ -189,9 +189,17 @@ export default function ChatInbox() {
   const [nuevoMensaje, setNuevoMensaje] = useState('')
   const [cargandoMensajes, setCargandoMensajes] = useState(false)
   const [cargandoConversaciones, setCargandoConversaciones] = useState(true)
-  const [hasMoreConversaciones, setHasMoreConversaciones] = useState(true)
-  const [cargandoMasConversaciones, setCargandoMasConversaciones] = useState(false)
-  const loadedLimitRef = useRef(100)
+  const [hasMoreArchivadas, setHasMoreArchivadas] = useState(true)
+  const [cargandoMasArchivadas, setCargandoMasArchivadas] = useState(false)
+  const archivedLimitRef = useRef(100)
+  const [metricasGlobales, setMetricasGlobales] = useState<{
+    mis_chats: number
+    mis_no_leidos: number
+    sin_asignar: number
+    total_activas: number
+    bot_activos: number
+    archivados: number
+  } | null>(null)
   const [waStatus, setWaStatus] = useState<WAStatus | null>(null)
   
   // Triaging y Filtros Multi-Operador
@@ -599,14 +607,37 @@ export default function ChatInbox() {
       let convs: Conversacion[] = []
       
       try {
-        const res = await apiFetch(`/api/conversaciones?limit=${loadedLimitRef.current}&offset=0`, { cache: 'no-store' })
-        if (res.ok) {
-          const apiData = await res.json()
-          if (Array.isArray(apiData)) {
-            convs = apiData
-            if (apiData.length === 0) {
-              setHasMoreConversaciones(false)
+        const metricsUrl = currentUserId
+          ? `/api/conversaciones/metricas?usuario_id=${encodeURIComponent(currentUserId)}`
+          : '/api/conversaciones/metricas'
+        const [resActivas, resArchivadas, resMetricas] = await Promise.all([
+          apiFetch('/api/conversaciones?incluir_archivadas=false&limit=1000&offset=0', { cache: 'no-store' }),
+          apiFetch(`/api/conversaciones?solo_archivadas=true&limit=${archivedLimitRef.current}&offset=0`, { cache: 'no-store' }),
+          apiFetch(metricsUrl, { cache: 'no-store' }).catch(() => null),
+        ])
+
+        const activas: Conversacion[] = resActivas.ok ? ((await resActivas.json()) || []) : []
+        const archivadas: Conversacion[] = resArchivadas.ok ? ((await resArchivadas.json()) || []) : []
+
+        if (Array.isArray(activas) || Array.isArray(archivadas)) {
+          const seen = new Set<string>()
+          const merged: Conversacion[] = []
+          for (const c of [...(Array.isArray(activas) ? activas : []), ...(Array.isArray(archivadas) ? archivadas : [])]) {
+            if (c?.id && !seen.has(c.id)) {
+              seen.add(c.id)
+              merged.push(c)
             }
+          }
+          convs = merged
+          if (resArchivadas.ok && Array.isArray(archivadas)) {
+            setHasMoreArchivadas(archivadas.length >= archivedLimitRef.current)
+          }
+        }
+
+        if (resMetricas && resMetricas.ok) {
+          const mData = await resMetricas.json()
+          if (mData && typeof mData.total_activas === 'number') {
+            setMetricasGlobales(mData)
           }
         }
       } catch (e) {}
@@ -629,7 +660,7 @@ export default function ChatInbox() {
           `)
           .not('ultimo_mensaje', 'is', null)
           .order('ultimo_mensaje_at', { ascending: false, nullsFirst: false })
-          .range(0, loadedLimitRef.current - 1)
+          .range(0, 999)
         
         if (!error && data) {
           convs = (data as unknown as Conversacion[]) || []
@@ -720,33 +751,36 @@ export default function ChatInbox() {
     }
   }
 
-  const cargarMasConversaciones = async () => {
-    if (cargandoMasConversaciones || !hasMoreConversaciones) return
+  const cargarMasArchivadas = async () => {
+    if (cargandoMasArchivadas || !hasMoreArchivadas) return
     try {
-      setCargandoMasConversaciones(true)
-      const nextOffset = loadedLimitRef.current
+      setCargandoMasArchivadas(true)
+      const nextOffset = archivedLimitRef.current
       const pageSize = 100
-      const res = await apiFetch(`/api/conversaciones?limit=${pageSize}&offset=${nextOffset}`, { cache: 'no-store' })
+      const res = await apiFetch(`/api/conversaciones?solo_archivadas=true&limit=${pageSize}&offset=${nextOffset}`, { cache: 'no-store' })
       if (!res.ok) return
       const apiData = await res.json()
       if (!Array.isArray(apiData) || apiData.length === 0) {
-        setHasMoreConversaciones(false)
+        setHasMoreArchivadas(false)
         return
       }
-      loadedLimitRef.current = nextOffset + pageSize
+      archivedLimitRef.current = nextOffset + pageSize
+      if (apiData.length < pageSize) {
+        setHasMoreArchivadas(false)
+      }
       setConversaciones((prev) => {
         const existingIds = new Set(prev.map((c) => c.id))
         const nuevos = (apiData as Conversacion[]).filter((c) => !existingIds.has(c.id))
         if (nuevos.length === 0) {
-          setHasMoreConversaciones(false)
+          setHasMoreArchivadas(false)
           return prev
         }
         return [...prev, ...nuevos]
       })
     } catch (err) {
-      console.error('Error cargando más conversaciones:', err)
+      console.error('Error cargando más conversaciones cerradas:', err)
     } finally {
-      setCargandoMasConversaciones(false)
+      setCargandoMasArchivadas(false)
     }
   }
 
@@ -2081,12 +2115,14 @@ export default function ChatInbox() {
     }
   }
 
-  // Métricas multi-operador
+  // Métricas multi-operador (prioriza totales globales reales del backend sobre lo paginado en memoria)
   const misChats = conversaciones.filter(
     (c) => !c.archivada && c.estado_gestion !== 'RESUELTO' && c.asignado_a_usuario_id === currentUserId
   )
-  const misChatsCount = misChats.length
-  const misChatsNoLeidos = misChats.filter((c) => (c.unread_count || 0) > 0).length
+  const misChatsCount = metricasGlobales ? metricasGlobales.mis_chats : misChats.length
+  const misChatsNoLeidos = metricasGlobales
+    ? metricasGlobales.mis_no_leidos
+    : misChats.filter((c) => (c.unread_count || 0) > 0).length
 
   const sinAsignar = conversaciones.filter(
     (c) =>
@@ -2095,11 +2131,17 @@ export default function ChatInbox() {
       !c.asignado_a_usuario_id &&
       (c.bot_disabled || c.estado_gestion === 'SIN_ASIGNAR')
   )
-  const sinAsignarCount = sinAsignar.length
+  const sinAsignarCount = metricasGlobales ? metricasGlobales.sin_asignar : sinAsignar.length
 
-  const todosCount = conversaciones.filter((c) => !c.archivada && c.estado_gestion !== 'RESUELTO').length
-  const botCount = conversaciones.filter((c) => !c.bot_disabled && !c.archivada && c.estado_gestion !== 'RESUELTO').length
-  const archivadosCount = conversaciones.filter((c) => Boolean(c.archivada) || c.estado_gestion === 'RESUELTO').length
+  const todosCount = metricasGlobales
+    ? metricasGlobales.total_activas
+    : conversaciones.filter((c) => !c.archivada && c.estado_gestion !== 'RESUELTO').length
+  const botCount = metricasGlobales
+    ? metricasGlobales.bot_activos
+    : conversaciones.filter((c) => !c.bot_disabled && !c.archivada && c.estado_gestion !== 'RESUELTO').length
+  const archivadosCount = metricasGlobales
+    ? metricasGlobales.archivados
+    : conversaciones.filter((c) => Boolean(c.archivada) || c.estado_gestion === 'RESUELTO').length
   const totalNoLeidosGlobal = conversaciones.filter((c) => (c.unread_count || 0) > 0 && !c.archivada).length
 
   // Actualización dinámica del título del navegador
@@ -2614,21 +2656,21 @@ export default function ChatInbox() {
               )
             })
           )}
-          {!cargandoConversaciones && hasMoreConversaciones && filteredConversaciones.length > 0 && (
+          {!cargandoConversaciones && activeTab === 'archivados' && hasMoreArchivadas && filteredConversaciones.length > 0 && (
             <div className="p-3 flex justify-center border-t border-slate-800/60">
               <button
                 type="button"
-                onClick={cargarMasConversaciones}
-                disabled={cargandoMasConversaciones}
+                onClick={cargarMasArchivadas}
+                disabled={cargandoMasArchivadas}
                 className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700/70 transition flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                {cargandoMasConversaciones ? (
+                {cargandoMasArchivadas ? (
                   <>
                     <RefreshCw size={13} className="animate-spin" />
-                    <span>Cargando más...</span>
+                    <span>Cargando más cerradas...</span>
                   </>
                 ) : (
-                  <span>Cargar más conversaciones</span>
+                  <span>Cargar más conversaciones cerradas</span>
                 )}
               </button>
             </div>
