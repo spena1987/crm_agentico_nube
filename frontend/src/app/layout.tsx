@@ -1,20 +1,20 @@
 import type { Metadata } from 'next'
-import { Outfit, Plus_Jakarta_Sans } from 'next/font/google'
+import localFont from 'next/font/local'
 import { AuthProvider } from '@/context/AuthContext'
 import AppLayoutWrapper from '@/components/AppLayoutWrapper'
 import WebVitalsReporter from '@/components/common/WebVitalsReporter'
 import './globals.css'
 
-const plusJakartaSans = Plus_Jakarta_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+const plusJakartaSans = localFont({
+  src: './fonts/plus-jakarta-sans-latin-wght-normal.woff2',
+  weight: '400 700',
   display: 'optional',
   variable: '--font-jakarta',
 })
 
-const outfit = Outfit({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+const outfit = localFont({
+  src: './fonts/outfit-latin-wght-normal.woff2',
+  weight: '400 700',
   display: 'optional',
   variable: '--font-outfit',
 })
