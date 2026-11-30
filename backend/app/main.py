@@ -2055,9 +2055,13 @@ def reaccionar_mensaje_api(mensaje_id: str, payload: ReactMessageRequest):
 def eliminar_mensaje_api(mensaje_id: str):
     """
     Elimina un mensaje del chat en el CRM.
+    Ignora IDs temporales optimistas (ej. temp_...) que aún no existen en Postgres.
     """
     if not supabase:
         raise HTTPException(status_code=500, detail="Base de datos no disponible")
+
+    if not is_valid_uuid(mensaje_id):
+        return {"success": True, "mensaje_id": mensaje_id, "skipped": True}
 
     supabase.table("mensajes").delete().eq("id", mensaje_id).execute()
     return {"success": True, "mensaje_id": mensaje_id}
