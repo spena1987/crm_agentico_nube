@@ -692,7 +692,7 @@ def obtener_conversaciones(
         try:
             query = supabase.table("conversaciones").select(
                 "id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(*)"
-            )
+            ).not_("ultimo_mensaje", "is", "null")
             if solo_archivadas:
                 query = query.or_("archivada.eq.true,estado_gestion.eq.RESUELTO")
             elif not incluir_archivadas:
@@ -703,7 +703,7 @@ def obtener_conversaciones(
             logger.warning(f"Fallback a campos base en conversaciones: {sel_err}")
             query = supabase.table("conversaciones").select(
                 "id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(*)"
-            )
+            ).not_("ultimo_mensaje", "is", "null")
             if solo_archivadas:
                 query = query.eq("archivada", True)
             elif not incluir_archivadas:
@@ -820,15 +820,33 @@ def obtener_metricas_conversaciones(usuario_id: Optional[str] = None):
         return default_metrics
     for attempt in range(2):
         try:
-            try:
-                res = supabase.table("conversaciones").select(
-                    "id, bot_disabled, archivada, unread_count, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, metadata_json"
-                ).execute()
-            except Exception:
-                res = supabase.table("conversaciones").select(
-                    "id, bot_disabled, archivada, unread_count, ultimo_mensaje, metadata_json"
-                ).execute()
-            convs = res.data or []
+            convs = []
+            offset = 0
+            page_size = 1000
+            while True:
+                try:
+                    res = (
+                        supabase.table("conversaciones")
+                        .select("id, bot_disabled, archivada, unread_count, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, metadata_json")
+                        .not_("ultimo_mensaje", "is", "null")
+                        .order("id")
+                        .range(offset, offset + page_size - 1)
+                        .execute()
+                    )
+                except Exception:
+                    res = (
+                        supabase.table("conversaciones")
+                        .select("id, bot_disabled, archivada, unread_count, ultimo_mensaje, metadata_json")
+                        .not_("ultimo_mensaje", "is", "null")
+                        .order("id")
+                        .range(offset, offset + page_size - 1)
+                        .execute()
+                    )
+                batch = res.data or []
+                convs.extend(batch)
+                if len(batch) < page_size:
+                    break
+                offset += page_size
             # Excluir conversaciones fantasma sin interacción real
             convs = [c for c in convs if es_conversacion_activa(c)]
 
