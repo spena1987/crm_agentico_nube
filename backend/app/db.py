@@ -672,7 +672,12 @@ def es_conversacion_activa(c: dict) -> bool:
         return True
     return False
 
-def obtener_conversaciones(incluir_archivadas: bool = True, limit: int = 100, offset: int = 0):
+def obtener_conversaciones(
+    incluir_archivadas: bool = True,
+    solo_archivadas: Optional[bool] = None,
+    limit: int = 100,
+    offset: int = 0,
+):
     """
     Retorna la lista paginada de conversaciones con los datos de sus pacientes asociados,
     el operador asignado (usuarios_perfil), el estado de gestión del ciclo de vida
@@ -681,15 +686,17 @@ def obtener_conversaciones(incluir_archivadas: bool = True, limit: int = 100, of
     """
     if not supabase:
         return []
-    safe_limit = max(1, min(int(limit or 100), 500))
+    safe_limit = max(1, min(int(limit or 100), 2000))
     safe_offset = max(0, int(offset or 0))
     try:
         try:
             query = supabase.table("conversaciones").select(
                 "id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(*)"
             )
-            if not incluir_archivadas:
-                query = query.eq("archivada", False)
+            if solo_archivadas:
+                query = query.or_("archivada.eq.true,estado_gestion.eq.RESUELTO")
+            elif not incluir_archivadas:
+                query = query.eq("archivada", False).or_("estado_gestion.is.null,estado_gestion.neq.RESUELTO")
             response = query.order("ultimo_mensaje_at", desc=True).range(safe_offset, safe_offset + safe_limit - 1).execute()
             convs = response.data or []
         except Exception as sel_err:
@@ -697,7 +704,9 @@ def obtener_conversaciones(incluir_archivadas: bool = True, limit: int = 100, of
             query = supabase.table("conversaciones").select(
                 "id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(*)"
             )
-            if not incluir_archivadas:
+            if solo_archivadas:
+                query = query.eq("archivada", True)
+            elif not incluir_archivadas:
                 query = query.eq("archivada", False)
             response = query.order("ultimo_mensaje_at", desc=True).range(safe_offset, safe_offset + safe_limit - 1).execute()
             convs = response.data or []
@@ -717,18 +726,20 @@ def obtener_conversaciones(incluir_archivadas: bool = True, limit: int = 100, of
             except Exception as u_err:
                 logger.warning(f"Error consultando usuarios_perfil para conversaciones: {u_err}")
 
-        # Enriquecer con estado oficial de la Ventana de 24h de Meta desde patient_conversations (solo pacientes de la página)
+        # Enriquecer con estado oficial de la Ventana de 24h de Meta desde patient_conversations (chunked para evitar URI too long)
         pc_map = {}
         try:
             paciente_ids = list({str(c.get("paciente_id")) for c in convs if c.get("paciente_id")})
-            if paciente_ids:
+            pc_rows = []
+            for idx in range(0, len(paciente_ids), 80):
+                chunk = paciente_ids[idx:idx + 80]
+                pc_res = supabase.table("patient_conversations").select("paciente_id, window_expires_at, session_status, last_inbound_at, wa_chat_id").in_("paciente_id", chunk).execute()
+                if pc_res and pc_res.data:
+                    pc_rows.extend(pc_res.data)
+            if pc_rows:
                 from datetime import datetime, timezone
-                pc_res = supabase.table("patient_conversations").select("paciente_id, window_expires_at, session_status, last_inbound_at, wa_chat_id").in_("paciente_id", paciente_ids).execute()
-            else:
-                pc_res = None
-            if pc_res and pc_res.data:
                 now_utc = datetime.now(timezone.utc)
-                for pc in pc_res.data:
+                for pc in pc_rows:
                     p_id = pc.get("paciente_id")
                     w_exp = pc.get("window_expires_at")
                     dt_exp = None
@@ -841,13 +852,13 @@ def obtener_metricas_conversaciones(usuario_id: Optional[str] = None):
                     if not c_asig and (c_bot_disabled or c.get("estado_gestion") == "SIN_ASIGNAR"):
                         sin_asignar += 1
 
-            derivados = sum(1 for c in convs if c.get("bot_disabled") and not c.get("archivada"))
-            bot_activos = sum(1 for c in convs if not c.get("bot_disabled") and not c.get("archivada"))
+            derivados = sum(1 for c in convs if c.get("bot_disabled") and not (c.get("archivada") or c.get("estado_gestion") == "RESUELTO"))
+            bot_activos = sum(1 for c in convs if not c.get("bot_disabled") and not (c.get("archivada") or c.get("estado_gestion") == "RESUELTO"))
             archivados = sum(1 for c in convs if c.get("archivada") or c.get("estado_gestion") == "RESUELTO")
             total_activas = len(convs) - archivados
 
-            no_leidos_count = sum(1 for c in convs if int(c.get("unread_count") or 0) > 0 and not c.get("archivada"))
-            total_mensajes_no_leidos = sum(int(c.get("unread_count") or 0) for c in convs if not c.get("archivada"))
+            no_leidos_count = sum(1 for c in convs if int(c.get("unread_count") or 0) > 0 and not (c.get("archivada") or c.get("estado_gestion") == "RESUELTO"))
+            total_mensajes_no_leidos = sum(int(c.get("unread_count") or 0) for c in convs if not (c.get("archivada") or c.get("estado_gestion") == "RESUELTO"))
 
             return {
                 "mis_chats": mis_chats,

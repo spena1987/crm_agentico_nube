@@ -1134,13 +1134,20 @@ async def receive_incoming_whatsapp_message(
 @app.get("/api/conversaciones")
 def get_conversaciones_api(
     incluir_archivadas: bool = True,
-    limit: int = Query(100, ge=1, le=500),
+    solo_archivadas: Optional[bool] = Query(None),
+    limit: int = Query(100, ge=1, le=2000),
     offset: int = Query(0, ge=0),
 ):
     """
-    Retorna la lista paginada de conversaciones activas con sus pacientes asociados.
+    Retorna la lista de conversaciones activas (completas si incluir_archivadas=false)
+    o cerradas/archivadas paginadas (si solo_archivadas=true).
     """
-    return obtener_conversaciones(incluir_archivadas=incluir_archivadas, limit=limit, offset=offset)
+    return obtener_conversaciones(
+        incluir_archivadas=incluir_archivadas,
+        solo_archivadas=solo_archivadas,
+        limit=limit,
+        offset=offset,
+    )
 
 @app.get("/api/conversaciones/metricas")
 def get_conversaciones_metricas_api(usuario_id: Optional[str] = Query(None)):
