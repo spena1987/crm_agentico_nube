@@ -98,7 +98,8 @@ def test_suspender_turno_operado_rechazado():
     assert "operado" in res["error"].lower()
 
 
-def test_suspender_reprogramar_sin_fecha_unilateral_devuelve_a_en_analisis():
+def test_suspender_reprogramar_sin_fecha_unilateral_devuelve_a_confirmado():
+    """Al cancelar el único turno activo para reprogramar sin fecha, el caso vuelve a 'confirmado'."""
     turno_orig = {
         "id": "t-1",
         "asesoria_id": "as-1",
@@ -172,10 +173,10 @@ def test_suspender_reprogramar_sin_fecha_unilateral_devuelve_a_en_analisis():
         })
 
     assert res["success"] is True
-    assert res["nuevo_estado_asesoria"] == "en_analisis"
+    assert res["nuevo_estado_asesoria"] == "confirmado"
     assert calls["turnos_update"][0]["estado"] == "cancelado"
     assert calls["turnos_update"][0]["llegada_at"] is None
-    assert calls["asesorias_update"][0]["estado"] == "en_analisis"
+    assert calls["asesorias_update"][0]["estado"] == "confirmado"
     assert calls["asesorias_update"][0]["fecha_definitiva_cirugia"] is None
     assert calls["asesorias_update"][0]["fecha_probable_cirugia"] == "2026-11-23"
     assert len(calls["evoluciones_insert"]) == 1
