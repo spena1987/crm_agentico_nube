@@ -35,6 +35,7 @@ class DespachoManualRequest(BaseModel):
     fecha_cirugia: str = Field(..., description="Fecha de cirugías a notificar en formato YYYY-MM-DD")
     forzar_reenvio: bool = Field(False, description="Reenviar aunque ya se haya enviado hoy")
     asincrono: bool = Field(True, description="Si es True, responde 202 y procesa en segundo plano")
+    prestador_keys: Optional[List[str]] = Field(None, min_length=1, description="Lista opcional de claves de prestadores para reenvío individual")
 
 class ConfiguracionNotificacionesPayload(BaseModel):
     enabled: Optional[bool] = None
@@ -82,7 +83,8 @@ async def despachar_agendas(
         background_tasks.add_task(
             NotificacionPrestadoresService.despachar_agendas_fecha,
             fecha_cirugia=payload.fecha_cirugia,
-            forzar_reenvio=payload.forzar_reenvio
+            forzar_reenvio=payload.forzar_reenvio,
+            prestador_keys=payload.prestador_keys
         )
         return {
             "success": True,
@@ -96,7 +98,8 @@ async def despachar_agendas(
         try:
             res = await NotificacionPrestadoresService.despachar_agendas_fecha(
                 fecha_cirugia=payload.fecha_cirugia,
-                forzar_reenvio=payload.forzar_reenvio
+                forzar_reenvio=payload.forzar_reenvio,
+                prestador_keys=payload.prestador_keys
             )
             return {
                 "success": True,

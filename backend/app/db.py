@@ -4470,6 +4470,171 @@ def _validar_lios_asignados_en_asesoria(
                 raise ValueError(f"Los LIOs {', '.join(invalidos)} no están habilitados para la práctica '{p_cod}'.")
 
 
+ESTADOS_TURNO_ACTIVO_QX = {"programado", "en_espera", "pre_quirofano", "en_operacion"}
+ESTADOS_TERMINALES_ASESORIA = {"cancelado", "perdido", "descartado"}
+
+
+def _turno_tiene_slot_completo(turno: Dict[str, Any]) -> bool:
+    if not isinstance(turno, dict):
+        return False
+    if "fecha_cirugia" in turno and not turno.get("fecha_cirugia"):
+        return False
+    if "quirofano_id" in turno and not turno.get("quirofano_id"):
+        return False
+    if "hora_inicio" in turno and not turno.get("hora_inicio"):
+        return False
+    return True
+
+
+def _resolver_contexto_bilateral(
+    asesoria: Dict[str, Any],
+    turnos_no_cancelados: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Fuente única de verdad para lateralidad, ojos operados, turnos activos en quirófano
+    y estado de completitud bilateral ('completo' | 'parcial' | 'sin_turnos').
+    """
+    ojo_caso = str(asesoria.get("ojo") or "OD").upper().strip() or "OD"
+    chk = asesoria.get("checklist_prequirurgico") or {}
+    if not isinstance(chk, dict):
+        chk = {}
+    meta_bilateral = chk.get("_meta_bilateral") or {}
+    if not isinstance(meta_bilateral, dict):
+        meta_bilateral = {}
+
+    modalidad = str(meta_bilateral.get("modalidad") or asesoria.get("modalidad_bilateral") or "").lower().strip()
+    nom = str(asesoria.get("practica_nombre") or "").lower()
+    if ojo_caso == "AO" and not modalidad:
+        if any(k in nom for k in ("catarata", "faco", "lio", "vitrec", "glaucoma", "trabecu")):
+            modalidad = "escalonada"
+        else:
+            modalidad = "simultanea"
+
+    es_bilateral = (ojo_caso == "AO") or (modalidad in ("escalonada", "simultanea"))
+    es_escalonada = (ojo_caso == "AO" and modalidad == "escalonada")
+    orden = meta_bilateral.get("orden") or asesoria.get("orden_ojos_escalonada") or "OD_primero"
+    primer_ojo = "OI" if orden == "OI_primero" else "OD"
+    segundo_ojo = "OD" if primer_ojo == "OI" else "OI"
+
+    turnos_validos = [t for t in (turnos_no_cancelados or []) if isinstance(t, dict) and t.get("estado") != "cancelado"]
+    turnos_activos = [
+        t for t in turnos_validos
+        if (t.get("estado") in ESTADOS_TURNO_ACTIVO_QX) and _turno_tiene_slot_completo(t)
+    ]
+    turnos_operados = [t for t in turnos_validos if t.get("estado") == "operado"]
+
+    prog_b = chk.get("_progreso_bilateral") if isinstance(chk.get("_progreso_bilateral"), dict) else {}
+    od_operado = bool(prog_b.get("od_operado")) or any((t.get("ojo") or "").upper() == "OD" for t in turnos_operados)
+    oi_operado = bool(prog_b.get("oi_operado")) or any((t.get("ojo") or "").upper() == "OI" for t in turnos_operados)
+    ao_operado = bool(prog_b.get("ambos_operados")) or any((t.get("ojo") or "").upper() == "AO" for t in turnos_operados)
+    ambos_operados = (od_operado and oi_operado) or ao_operado
+
+    ojos_operados: List[str] = []
+    if od_operado or ao_operado:
+        ojos_operados.append("OD")
+    if oi_operado or ao_operado:
+        ojos_operados.append("OI")
+
+    ojos_con_turno_activo = set()
+    for t in turnos_activos:
+        tojo = str(t.get("ojo") or ojo_caso).upper().strip()
+        if tojo == "AO":
+            ojos_con_turno_activo.update(["OD", "OI"])
+        elif tojo in ("OD", "OI"):
+            ojos_con_turno_activo.add(tojo)
+
+    if es_escalonada:
+        ojos_cubiertos = set(ojos_operados) | ojos_con_turno_activo
+        ojos_pendientes = [o for o in (primer_ojo, segundo_ojo) if o not in ojos_cubiertos]
+        if len(ojos_cubiertos) >= 2:
+            programacion_bilateral_estado = "completo"
+        elif len(turnos_activos) >= 1:
+            programacion_bilateral_estado = "parcial"
+        else:
+            programacion_bilateral_estado = "sin_turnos"
+    else:
+        if len(turnos_activos) >= 1 or len(turnos_operados) >= 1 or (not es_bilateral and bool(prog_b.get("od_operado") or prog_b.get("oi_operado"))):
+            programacion_bilateral_estado = "completo"
+            ojos_pendientes = []
+        else:
+            programacion_bilateral_estado = "sin_turnos"
+            ojos_pendientes = [ojo_caso]
+
+    return {
+        "ojo_caso": ojo_caso,
+        "modalidad": modalidad or ("simultanea" if es_bilateral else "unilateral"),
+        "es_bilateral": es_bilateral,
+        "es_escalonada": es_escalonada,
+        "orden": orden,
+        "primer_ojo": primer_ojo,
+        "segundo_ojo": segundo_ojo,
+        "turnos_activos": turnos_activos,
+        "turnos_operados": turnos_operados,
+        "od_operado": od_operado,
+        "oi_operado": oi_operado,
+        "ao_operado": ao_operado,
+        "ambos_operados": ambos_operados,
+        "ojos_operados": ojos_operados,
+        "ojos_con_turno_activo": sorted(ojos_con_turno_activo),
+        "ojos_pendientes": ojos_pendientes,
+        "programacion_bilateral_estado": programacion_bilateral_estado,
+    }
+
+
+def resolver_estado_caso_quirurgico(
+    asesoria: Dict[str, Any],
+    turnos_no_cancelados: Optional[List[Dict[str, Any]]] = None,
+    presupuesto_estado: Optional[str] = None,
+    forzar_etapa_manual: Optional[str] = None,
+) -> str:
+    """
+    Máquina de estados determinista para asesorias_quirurgicas:
+    - 'programado' exige al menos 1 turno activo real en turnos_quirofano.
+    - 'confirmado' agrupa casos listos para programar (fecha definitiva sin sala/hora,
+      Obra Social sin presupuesto, retrocesos desde programado, o bilateral 1/2 operado sin 2do turno).
+    """
+    est_actual = str(asesoria.get("estado") or "en_asesoramiento").strip().lower()
+    if forzar_etapa_manual in ESTADOS_TERMINALES_ASESORIA:
+        return str(forzar_etapa_manual)
+    if est_actual in ESTADOS_TERMINALES_ASESORIA and forzar_etapa_manual is None:
+        return est_actual
+
+    ctx = _resolver_contexto_bilateral(asesoria, turnos_no_cancelados)
+    turnos_activos = ctx["turnos_activos"]
+    turnos_operados = ctx["turnos_operados"]
+
+    if ctx["es_bilateral"]:
+        if ctx["ambos_operados"] and len(turnos_activos) == 0:
+            return "operado"
+    else:
+        if len(turnos_operados) > 0 and len(turnos_activos) == 0:
+            return "operado"
+
+    if len(turnos_activos) > 0:
+        return "programado"
+
+    etapas_manuales_previas = {"nuevo", "derivado", "en_asesoramiento", "en_analisis", "presupuesto_enviado", "seguimiento"}
+    if forzar_etapa_manual in etapas_manuales_previas:
+        return str(forzar_etapa_manual)
+
+    chk = asesoria.get("checklist_prequirurgico") or {}
+    meta_b = chk.get("_meta_bilateral") if isinstance(chk, dict) and isinstance(chk.get("_meta_bilateral"), dict) else {}
+    tiene_fecha_def = bool(asesoria.get("fecha_definitiva_cirugia") or meta_b.get("fecha_definitiva_2do_ojo"))
+    p_aprobado = (str(presupuesto_estado or "").strip().lower() == "aprobado")
+    estaba_en_qx = est_actual in ("confirmado", "programado", "en_espera", "pre_quirofano", "en_operacion")
+
+    if tiene_fecha_def or p_aprobado or estaba_en_qx:
+        try:
+            _validar_lio_definido_para_confirmacion({**asesoria, "estado": "confirmado"})
+            return "confirmado"
+        except ValueError:
+            return "en_analisis"
+
+    if est_actual in ("programado", "en_espera", "pre_quirofano", "en_operacion"):
+        return "confirmado"
+    return est_actual
+
+
 def crear_asesoria_quirurgica(payload: dict) -> Dict[str, Any]:
     """
     Crea un nuevo caso de asesoramiento quirúrgico para un paciente con su código institucional.
@@ -4493,8 +4658,8 @@ def crear_asesoria_quirurgica(payload: dict) -> Dict[str, Any]:
         
         fecha_def_init = payload.get("fecha_definitiva_cirugia") or None
         estado_init = payload.get("estado") or "en_asesoramiento"
-        if fecha_def_init and estado_init not in ("operado", "cancelado"):
-            estado_init = "programado"
+        if fecha_def_init and estado_init not in ("operado", "cancelado", "perdido", "descartado"):
+            estado_init = "confirmado"
 
         datos = {
             "paciente_id": paciente_id,
@@ -4561,6 +4726,9 @@ def crear_asesoria_quirurgica(payload: dict) -> Dict[str, Any]:
         if asesoria_id_c and (tiene_agenda_1 or tiene_agenda_2):
             try:
                 sincronizar_turno_quirofano_desde_asesoria(asesoria_id_c, payload, caso_creado)
+                res_ev = evaluar_y_sincronizar_estado_caso_quirurgico(asesoria_id_c)
+                if res_ev.get("estado"):
+                    caso_creado["estado"] = res_ev["estado"]
                 res_t = supabase.table("turnos_quirofano").select("*, quirofanos(nombre, codigo, color)").eq("asesoria_id", asesoria_id_c).neq("estado", "cancelado").execute()
                 turnos_act = res_t.data or []
                 caso_creado["turnos_activos"] = turnos_act
@@ -4669,7 +4837,7 @@ def actualizar_asesoria_quirurgica(asesoria_id: str, payload: dict) -> Dict[str,
         if not isinstance(prev_meta_b, dict):
             prev_meta_b = {}
 
-        # Transición automática a 'programado' al fijar fecha definitiva (sin requerir sala ni horario)
+        # Transición automática a 'confirmado' al fijar fecha definitiva sin turno completo en quirófano
         fecha_def_nueva = datos.get("fecha_definitiva_cirugia")
         chk_nuevo = datos.get("checklist_prequirurgico") if isinstance(datos.get("checklist_prequirurgico"), dict) else prev_chk
         meta_b_nuevo = chk_nuevo.get("_meta_bilateral") if isinstance(chk_nuevo, dict) else {}
@@ -4678,17 +4846,18 @@ def actualizar_asesoria_quirurgica(asesoria_id: str, payload: dict) -> Dict[str,
         fecha_def_2_nueva = payload.get("fecha_definitiva_2do_ojo") or meta_b_nuevo.get("fecha_definitiva_2do_ojo")
 
         estado_solicitado = datos.get("estado")
-        if fecha_def_nueva and estado_solicitado not in ("cancelado", "operado") and prev_est not in ("operado", "cancelado"):
-            datos["estado"] = "programado"
-        elif fecha_def_2_nueva and prev_est == "operado" and estado_solicitado not in ("cancelado", "operado"):
+        if fecha_def_nueva and estado_solicitado not in ("cancelado", "operado", "perdido", "descartado") and prev_est not in ("operado", "cancelado", "perdido", "descartado"):
+            if prev_est not in ("programado", "en_espera", "pre_quirofano", "en_operacion"):
+                datos["estado"] = "confirmado"
+        elif fecha_def_2_nueva and prev_est == "operado" and estado_solicitado not in ("cancelado", "operado", "perdido", "descartado"):
             prog_b_chk = (chk_nuevo.get("_progreso_bilateral") or {}) if isinstance(chk_nuevo, dict) else {}
             orden_b_chk = meta_b_nuevo.get("orden") or "OD_primero"
             segundo_operado = bool(prog_b_chk.get("od_operado")) if orden_b_chk == "OI_primero" else bool(prog_b_chk.get("oi_operado"))
             if not segundo_operado:
-                datos["estado"] = "programado"
+                datos["estado"] = "confirmado"
         elif "fecha_definitiva_cirugia" in payload and not fecha_def_nueva and not fecha_def_2_nueva:
             if prev_est == "programado" and (not estado_solicitado or estado_solicitado == "programado"):
-                datos["estado"] = "en_asesoramiento"
+                datos["estado"] = "confirmado"
 
         # Detectar si la asesoría retrocede desde 'programado'/'confirmado' hacia una etapa previa
         nuevo_est = datos.get("estado")
@@ -4889,15 +5058,27 @@ def actualizar_asesoria_quirurgica(asesoria_id: str, payload: dict) -> Dict[str,
             except Exception as e_lib_f:
                 logger.warning(f"Aviso al liberar turno por cambio de fecha en asesoría {asesoria_id}: {e_lib_f}")
 
-        if not retrocedio_desde_programado and not turnos_liberados_por_fecha and datos.get("estado") != "cancelado" and any(k in payload for k in [
+        if (not retrocedio_desde_programado and not turnos_liberados_por_fecha and datos.get("estado") != "cancelado" and any(k in payload for k in [
             "quirofano_id", "hora_inicio", "duracion_minutos", "cancelar_turno_1",
             "quirofano_id_2do_ojo", "hora_inicio_2do_ojo", "duracion_minutos_2do_ojo", "cancelar_turno_2",
             "modalidad_bilateral", "ojo"
-        ]) or (tiene_agenda_explicita_1 or tiene_agenda_explicita_2):
+        ])) or (tiene_agenda_explicita_1 or tiene_agenda_explicita_2):
             try:
                 sincronizar_turno_quirofano_desde_asesoria(asesoria_id, payload, resp.data[0])
             except Exception as e_sq:
                 logger.warning(f"Aviso al sincronizar turno de quirófano desde asesoría {asesoria_id}: {e_sq}")
+
+        # Reconciliar estado autoritativo contra turnos reales en turnos_quirofano
+        if datos.get("estado") not in ESTADOS_TERMINALES_ASESORIA:
+            try:
+                res_ev_upd = evaluar_y_sincronizar_estado_caso_quirurgico(
+                    asesoria_id,
+                    forzar_etapa_manual=datos.get("estado") if retrocedio_desde_programado else None,
+                )
+                if res_ev_upd.get("estado"):
+                    datos["estado"] = res_ev_upd["estado"]
+            except Exception as e_ev_u:
+                logger.warning(f"Aviso reconciliando estado de asesoría {asesoria_id}: {e_ev_u}")
 
         # 3. Sincronizar automáticamente hacia la tabla presupuestos
         try:
@@ -6141,11 +6322,18 @@ def cambiar_estado_presupuesto(
                     update_as_aprobado["checklist_prequirurgico"] = curr_checklist
                 else:
                     logger.warning(f"Se omitió actualizar checklist_prequirurgico en asesoría {target_asesoria_id} porque falló la lectura previa (protección anti-sobrescritura).")
+                from zoneinfo import ZoneInfo
+                hoy_ar = datetime.now(ZoneInfo("America/Argentina/Buenos_Aires")).strftime("%Y-%m-%d")
                 if puede_confirmar_as:
                     update_as_aprobado["seguimiento_auto_activo"] = False
                     update_as_aprobado["seguimiento_estado_actual"] = "convertido"
+                    if not as_curr_row.get("fecha_definitiva_cirugia"):
+                        update_as_aprobado["proxima_accion_fecha"] = hoy_ar
+                        update_as_aprobado["proxima_accion_texto"] = "Presupuesto aprobado: coordinar fecha y turno Qx"
                 else:
                     presupuesto["requiere_definir_lio"] = True
+                    update_as_aprobado["proxima_accion_fecha"] = hoy_ar
+                    update_as_aprobado["proxima_accion_texto"] = "Presupuesto aprobado: definir LIO comercial y fecha Qx"
 
                 supabase.table("asesorias_quirurgicas") \
                     .update(update_as_aprobado) \
@@ -7889,20 +8077,44 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
             
         casos = resp.data or []
         
-        # Enriquecer con turnos vigentes de quirófano
-        turnos_activos = {}
+        # Enriquecer con todos los turnos no cancelados de quirófano (ordenados cronológicamente) y presupuestos aprobados (en lotes de 80, sin N+1)
+        turnos_por_asesoria: Dict[str, List[Dict[str, Any]]] = {}
         try:
             resp_t = supabase.table("turnos_quirofano") \
-                .select("id, asesoria_id, fecha_cirugia, hora_inicio, estado, checks_adicionales, quirofanos(nombre, codigo), consentimiento_estado, consentimiento_token, consentimiento_enviado_at, consentimiento_firmado_at, consentimiento_pdf_url") \
+                .select("id, asesoria_id, ojo, fecha_cirugia, hora_inicio, quirofano_id, estado, checks_adicionales, quirofanos(nombre, codigo), consentimiento_estado, consentimiento_token, consentimiento_enviado_at, consentimiento_firmado_at, consentimiento_pdf_url") \
                 .neq("estado", "cancelado") \
-                .order("fecha_cirugia", desc=True) \
+                .order("fecha_cirugia", desc=False) \
                 .execute()
             for t in (resp_t.data or []):
                 as_id = t.get("asesoria_id")
-                if as_id and as_id not in turnos_activos:
-                    turnos_activos[as_id] = t
+                if as_id:
+                    turnos_por_asesoria.setdefault(as_id, []).append(t)
+            for as_id, lista_t in turnos_por_asesoria.items():
+                lista_t.sort(key=lambda x: (str(x.get("fecha_cirugia") or ""), str(x.get("hora_inicio") or "")))
         except Exception as e_t:
             logger.warning(f"Aviso enriqueciendo turnos en pipeline: {e_t}")
+
+        presupuestos_aprobados_por_id: Dict[str, bool] = {}
+        presupuestos_aprobados_por_asesoria: Dict[str, bool] = {}
+        try:
+            as_ids_all = [str(c["id"]) for c in casos if c.get("id")]
+            for i in range(0, len(as_ids_all), 80):
+                chunk_as = as_ids_all[i:i + 80]
+                rp_as = supabase.table("presupuestos").select("id, asesoria_id, estado").in_("asesoria_id", chunk_as).eq("estado", "aprobado").execute()
+                for pr in (rp_as.data or []):
+                    if pr.get("id"):
+                        presupuestos_aprobados_por_id[str(pr["id"])] = True
+                    if pr.get("asesoria_id"):
+                        presupuestos_aprobados_por_asesoria[str(pr["asesoria_id"])] = True
+            p_ids_extra = list({str(c["presupuesto_id"]) for c in casos if c.get("presupuesto_id") and str(c["presupuesto_id"]) not in presupuestos_aprobados_por_id})
+            for i in range(0, len(p_ids_extra), 80):
+                chunk_p = p_ids_extra[i:i + 80]
+                rp_id = supabase.table("presupuestos").select("id, estado").in_("id", chunk_p).eq("estado", "aprobado").execute()
+                for pr in (rp_id.data or []):
+                    if pr.get("id"):
+                        presupuestos_aprobados_por_id[str(pr["id"])] = True
+        except Exception as e_pr_pipe:
+            logger.warning(f"Aviso enriqueciendo presupuestos aprobados en pipeline: {e_pr_pipe}")
 
         # 2. Configuración de SLA
         config = get_configuracion_quirurgica()
@@ -7932,8 +8144,37 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
             if est not in etapas_map:
                 etapas_map[est] = []
                 
-            # Enriquecer con datos del turno si existe
-            t_asoc = turnos_activos.get(c.get("id"))
+            # Enriquecer con todos los turnos no cancelados y contexto bilateral
+            turnos_caso_lista = turnos_por_asesoria.get(c.get("id"), [])
+            ctx_bil = _resolver_contexto_bilateral(c, turnos_caso_lista)
+            turnos_activos_caso = ctx_bil["turnos_activos"]
+            turnos_operados_caso = ctx_bil["turnos_operados"]
+
+            def _serializar_turno_pipe(t_obj: Dict[str, Any]) -> Dict[str, Any]:
+                return {
+                    "id": t_obj.get("id"),
+                    "ojo": t_obj.get("ojo") or c.get("ojo") or "OD",
+                    "fecha": t_obj.get("fecha_cirugia"),
+                    "fecha_cirugia": t_obj.get("fecha_cirugia"),
+                    "hora": t_obj.get("hora_inicio"),
+                    "hora_inicio": t_obj.get("hora_inicio"),
+                    "estado": t_obj.get("estado"),
+                    "quirofano_id": t_obj.get("quirofano_id"),
+                    "quirofano_nombre": t_obj.get("quirofanos", {}).get("nombre") if isinstance(t_obj.get("quirofanos"), dict) else None,
+                    "quirofano_codigo": t_obj.get("quirofanos", {}).get("codigo") if isinstance(t_obj.get("quirofanos"), dict) else None,
+                }
+
+            c["turnos_activos"] = [_serializar_turno_pipe(t_item) for t_item in turnos_activos_caso]
+            c["turnos_operados"] = [_serializar_turno_pipe(t_item) for t_item in turnos_operados_caso]
+            c["programacion_bilateral_estado"] = ctx_bil["programacion_bilateral_estado"]
+            c["ojos_operados"] = ctx_bil["ojos_operados"]
+            c["ojos_pendientes"] = ctx_bil["ojos_pendientes"]
+            c["presupuesto_aprobado"] = bool(
+                presupuestos_aprobados_por_asesoria.get(str(c.get("id") or ""))
+                or presupuestos_aprobados_por_id.get(str(c.get("presupuesto_id") or ""))
+            )
+
+            t_asoc = turnos_activos_caso[0] if turnos_activos_caso else (turnos_operados_caso[0] if turnos_operados_caso else None)
             if t_asoc:
                 if not c.get("fecha_definitiva_cirugia") and t_asoc.get("fecha_cirugia"):
                     c["fecha_definitiva_cirugia"] = t_asoc.get("fecha_cirugia")
@@ -8051,7 +8292,7 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
             
             # Normalizar etapa destino para las 5 columnas del Kanban
             dest_etapa = est
-            if est in ["en_espera", "en_operacion"]:
+            if est in ["en_espera", "pre_quirofano", "en_operacion"]:
                 dest_etapa = "programado"
             elif est == "presupuesto_enviado":
                 dest_etapa = "en_analisis"
@@ -8731,6 +8972,8 @@ def get_asesorias_confirmadas_pendientes() -> List[Dict[str, Any]]:
                     c1["codigo_caso"] = codigo_base
                     c1["codigo_turno"] = f"{codigo_base}-{ojo_1}"
                     c1["fecha_sugerida"] = caso.get("fecha_definitiva_cirugia") or caso.get("fecha_probable_cirugia")
+                    c1["ojo_pendiente"] = ojo_1
+                    c1["fecha_sugerida_pendiente"] = c1["fecha_sugerida"]
                     c1["reprogramado_asesoramiento"] = ojo_1 in reprog_ojos
 
                     # Extraer datos de cálculo de LIO para Ojo 1
@@ -8766,6 +9009,8 @@ def get_asesorias_confirmadas_pendientes() -> List[Dict[str, Any]]:
                     c2["codigo_caso"] = codigo_base
                     c2["codigo_turno"] = f"{codigo_base}-{ojo_2}"
                     c2["fecha_sugerida"] = f_2do
+                    c2["ojo_pendiente"] = ojo_2
+                    c2["fecha_sugerida_pendiente"] = f_2do
                     c2["reprogramado_asesoramiento"] = ojo_2 in reprog_ojos
 
                     # Extraer datos de cálculo de LIO para Ojo 2
@@ -8800,6 +9045,8 @@ def get_asesorias_confirmadas_pendientes() -> List[Dict[str, Any]]:
                     c_uni["codigo_caso"] = codigo_base
                     c_uni["codigo_turno"] = f"{codigo_base}-{ojo_caso}"
                     c_uni["fecha_sugerida"] = caso.get("fecha_definitiva_cirugia") or caso.get("fecha_probable_cirugia")
+                    c_uni["ojo_pendiente"] = ojo_caso
+                    c_uni["fecha_sugerida_pendiente"] = c_uni["fecha_sugerida"]
                     c_uni["reprogramado_asesoramiento"] = bool(reprogramados_por_asesoria.get(asesoria_id))
 
                     lio_u = (chk.get(f"_lio_calculo_{ojo_caso}") if isinstance(chk, dict) else None)
@@ -8830,115 +9077,88 @@ def get_asesorias_confirmadas_pendientes() -> List[Dict[str, Any]]:
         logger.error(f"Error al listar asesorías confirmadas para quirófano: {e}")
         return []
 
-def evaluar_y_sincronizar_estado_caso_quirurgico(asesoria_id: str, turno_origen: Optional[Dict[str, Any]] = None, nuevo_estado_turno: Optional[str] = None) -> Dict[str, Any]:
+def evaluar_y_sincronizar_estado_caso_quirurgico(
+    asesoria_id: str,
+    turno_origen: Optional[Dict[str, Any]] = None,
+    nuevo_estado_turno: Optional[str] = None,
+    forzar_etapa_manual: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Evalúa integralmente el estado de una asesoría quirúrgica considerando su lateralidad (unilateral vs bilateral AO)
-    y el estado de todos los turnos quirúrgicos asociados.
-    
-    Reglas clínicas:
-    - Caso Unilateral (OD u OI): Al pasar su turno a 'operado', la asesoría pasa a 'operado' (caso cerrado).
-    - Caso Bilateral (AO):
-        * Si ambos ojos (OD y OI) tienen turnos en 'operado' -> La asesoría pasa a 'operado'.
-        * Si solo un ojo está en 'operado' y el otro está 'programado', 'en_espera', 'pre_quirofano' o pendiente ->
-          La asesoría PERMANECE en 'programado' (o estado activo en quirófano) y se registra el progreso bilateral.
-          No se traslada a Historial de Cerrados.
+    Único wrapper de persistencia de máquina de estados sobre `resolver_estado_caso_quirurgico`.
+    Consulta `turnos_quirofano` estrictamente por `asesoria_id` (sin fallback por `paciente_id`).
     """
     if not supabase or not asesoria_id:
         return {}
     try:
-        # 1. Obtener asesoría
         res_a = supabase.table("asesorias_quirurgicas").select("*").eq("id", asesoria_id).limit(1).execute()
         if not res_a.data:
             return {}
         asesoria = res_a.data[0]
-        
-        ojo_caso = (asesoria.get("ojo") or "OD").upper()
-        checklist = asesoria.get("checklist_prequirurgico") or {}
-        meta_bilateral = checklist.get("_meta_bilateral") or {}
-        tiene_meta_bilateral_real = isinstance(meta_bilateral, dict) and (
-            meta_bilateral.get("modalidad") in ["escalonada", "simultanea"]
-        )
-        es_bilateral = (ojo_caso == "AO") or tiene_meta_bilateral_real or (asesoria.get("modalidad_bilateral") in ["escalonada", "simultanea"])
-        
-        # 2. Obtener todos los turnos no cancelados de esta asesoría (y del paciente como fallback)
+        checklist = dict(asesoria.get("checklist_prequirurgico") or {})
+        meta_bilateral = dict(checklist.get("_meta_bilateral") or {})
+
         res_turnos = supabase.table("turnos_quirofano").select("*").eq("asesoria_id", asesoria_id).neq("estado", "cancelado").execute()
         turnos = res_turnos.data or []
-        
-        if not turnos and asesoria.get("paciente_id"):
-            res_t_pac = supabase.table("turnos_quirofano").select("*").eq("paciente_id", asesoria["paciente_id"]).neq("estado", "cancelado").execute()
-            turnos = res_t_pac.data or []
-            
-        turnos_od = [t for t in turnos if (t.get("ojo") or "").upper() == "OD"]
-        turnos_oi = [t for t in turnos if (t.get("ojo") or "").upper() == "OI"]
-        turnos_ao = [t for t in turnos if (t.get("ojo") or "").upper() == "AO"]
-        
-        od_operado = any(t.get("estado") == "operado" for t in turnos_od)
-        oi_operado = any(t.get("estado") == "operado" for t in turnos_oi)
-        ao_operado = any(t.get("estado") == "operado" for t in turnos_ao)
-        
-        payload_upd: Dict[str, Any] = {"updated_at": "now()"}
-        
+
+        ctx = _resolver_contexto_bilateral(asesoria, turnos)
+        es_bilateral = ctx["es_bilateral"]
+        od_operado = ctx["od_operado"]
+        oi_operado = ctx["oi_operado"]
+        ambos_operados = ctx["ambos_operados"]
+
+        presupuesto_estado = None
+        if asesoria.get("presupuesto_id"):
+            try:
+                rp_e = supabase.table("presupuestos").select("estado").eq("id", asesoria["presupuesto_id"]).limit(1).execute()
+                if rp_e.data:
+                    presupuesto_estado = rp_e.data[0].get("estado")
+            except Exception:
+                pass
+
+        estado_resuelto = resolver_estado_caso_quirurgico(
+            asesoria,
+            turnos,
+            presupuesto_estado=presupuesto_estado,
+            forzar_etapa_manual=forzar_etapa_manual,
+        )
+
+        payload_upd: Dict[str, Any] = {"updated_at": "now()", "estado": estado_resuelto}
+
         if not es_bilateral:
-            # Caso Unilateral
-            if nuevo_estado_turno == "operado" or any(t.get("estado") == "operado" for t in turnos):
-                payload_upd["estado"] = "operado"
+            if estado_resuelto == "operado":
                 if turno_origen and turno_origen.get("fecha_cirugia"):
                     payload_upd["fecha_definitiva_cirugia"] = turno_origen["fecha_cirugia"]
                 if turno_origen and turno_origen.get("parte_quirurgico_pdf_url"):
                     payload_upd["parte_quirurgico_pdf_url"] = turno_origen["parte_quirurgico_pdf_url"]
-            elif nuevo_estado_turno:
-                if nuevo_estado_turno in ["en_espera", "pre_quirofano", "en_operacion"]:
-                    payload_upd["estado"] = "programado"
-                elif nuevo_estado_turno in ["programado", "confirmado"]:
-                    payload_upd["estado"] = nuevo_estado_turno
         else:
-            # Caso Bilateral (AO)
-            ambos_operados = (od_operado and oi_operado) or ao_operado
-            
             progreso_bilateral = {
                 "es_bilateral": True,
                 "od_operado": od_operado,
                 "oi_operado": oi_operado,
                 "ambos_operados": ambos_operados,
                 "total_ojos_operados": 2 if ambos_operados else (1 if (od_operado or oi_operado) else 0),
-                "total_ojos_requeridos": 2
+                "total_ojos_requeridos": 2,
             }
+            primer_ojo = ctx["primer_ojo"]
+            segundo_ojo = ctx["segundo_ojo"]
+            turnos_primer_ojo = [t for t in turnos if (t.get("ojo") or "").upper() in (primer_ojo, "AO")]
+            turnos_segundo_ojo = [t for t in turnos if (t.get("ojo") or "").upper() in (segundo_ojo, "AO")]
 
-            orden = meta_bilateral.get("orden") or "OD_primero"
-            primer_ojo = "OI" if orden == "OI_primero" else "OD"
-            segundo_ojo = "OD" if primer_ojo == "OI" else "OI"
+            if turnos_primer_ojo and turnos_primer_ojo[0].get("fecha_cirugia"):
+                payload_upd["fecha_definitiva_cirugia"] = turnos_primer_ojo[0]["fecha_cirugia"]
+            if turnos_segundo_ojo and turnos_segundo_ojo[0].get("fecha_cirugia"):
+                meta_bilateral["fecha_definitiva_2do_ojo"] = turnos_segundo_ojo[0]["fecha_cirugia"]
 
-            # Encontrar turnos de cada ojo para sincronizar sus fechas definitivas
-            turnos_primer_ojo = [t for t in turnos if (t.get("ojo") or "").upper() == primer_ojo or (t.get("ojo") or "").upper() == "AO"]
-            turnos_segundo_ojo = [t for t in turnos if (t.get("ojo") or "").upper() == segundo_ojo or (t.get("ojo") or "").upper() == "AO"]
-
-            if turnos_primer_ojo:
-                f1 = turnos_primer_ojo[0].get("fecha_cirugia")
-                if f1:
-                    payload_upd["fecha_definitiva_cirugia"] = f1
-
-            if turnos_segundo_ojo:
-                f2 = turnos_segundo_ojo[0].get("fecha_cirugia")
-                if f2:
-                    meta_bilateral["fecha_definitiva_2do_ojo"] = f2
-
-            updated_checklist = {
+            payload_upd["checklist_prequirurgico"] = {
                 **checklist,
                 "_progreso_bilateral": progreso_bilateral,
-                "_meta_bilateral": meta_bilateral
+                "_meta_bilateral": meta_bilateral,
             }
-            payload_upd["checklist_prequirurgico"] = updated_checklist
-            
-            if ambos_operados:
-                payload_upd["estado"] = "operado"
-                if turno_origen and turno_origen.get("parte_quirurgico_pdf_url"):
-                    payload_upd["parte_quirurgico_pdf_url"] = turno_origen["parte_quirurgico_pdf_url"]
-            else:
-                # Si no están ambos operados, el caso sigue ACTIVO en 'programado'
-                payload_upd["estado"] = "programado"
-        
+            if estado_resuelto == "operado" and turno_origen and turno_origen.get("parte_quirurgico_pdf_url"):
+                payload_upd["parte_quirurgico_pdf_url"] = turno_origen["parte_quirurgico_pdf_url"]
+
         supabase.table("asesorias_quirurgicas").update(payload_upd).eq("id", asesoria_id).execute()
-        logger.info(f"Asesoría {asesoria_id} sincronizada integralmente: estado '{payload_upd.get('estado')}' (Bilateral: {es_bilateral}, Ambos operados: {od_operado and oi_operado})")
+        logger.info(f"Asesoría {asesoria_id} sincronizada integralmente: estado '{estado_resuelto}' (Bilateral: {es_bilateral}, Ambos operados: {ambos_operados})")
 
         # Sincronizar automáticamente hacia el presupuesto
         if payload_upd.get("estado"):
@@ -9442,6 +9662,17 @@ def crear_turno_quirofano(datos: Dict[str, Any]) -> Dict[str, Any]:
         
         # Sincronización bidireccional y cambio de estado a 'programado'
         if payload.get("asesoria_id"):
+            try:
+                r_pa = supabase.table("asesorias_quirurgicas").select("proxima_accion_texto").eq("id", payload["asesoria_id"]).limit(1).execute()
+                pa_txt = (r_pa.data[0].get("proxima_accion_texto") or "") if (r_pa and r_pa.data) else ""
+                if pa_txt.startswith("Presupuesto aprobado:"):
+                    supabase.table("asesorias_quirurgicas").update({
+                        "proxima_accion_fecha": None,
+                        "proxima_accion_texto": None,
+                        "updated_at": "now()",
+                    }).eq("id", payload["asesoria_id"]).execute()
+            except Exception as e_clr_pa:
+                logger.warning(f"Aviso limpiando proxima_accion tras agendar turno: {e_clr_pa}")
             sincronizar_asesoria_desde_quirofano(
                 payload["asesoria_id"],
                 {**datos_orig, **payload, "id": turno_creado.get("id")},
@@ -9607,20 +9838,16 @@ def eliminar_turno_quirofano(turno_id: str) -> bool:
 
         supabase.table("turnos_quirofano").delete().eq("id", turno_id).execute()
 
-        # Si tenía asesoría, evaluar si quedan otros turnos activos o revertir estado
+        # Si tenía asesoría, reconciliar estado determinista contra turnos restantes
         if asesoria_id:
-            res_rest = supabase.table("turnos_quirofano").select("id, fecha_cirugia, ojo, quirofano_id, hora_inicio").eq("asesoria_id", asesoria_id).neq("estado", "cancelado").execute()
+            res_rest = supabase.table("turnos_quirofano").select("id, estado, fecha_cirugia, ojo, quirofano_id, hora_inicio").eq("asesoria_id", asesoria_id).neq("estado", "cancelado").execute()
             turnos_rest = res_rest.data or []
             if not turnos_rest:
                 supabase.table("asesorias_quirurgicas").update({
-                    "estado": "confirmado",
                     "fecha_definitiva_cirugia": None,
                     "updated_at": "now()"
                 }).eq("id", asesoria_id).execute()
-                logger.info(f"Asesoría {asesoria_id} revertida a 'confirmado' tras eliminar todos sus turnos.")
-            else:
-                # Si aún queda un turno activo (ej: quedó el 1° ojo), sincronizar
-                sincronizar_asesoria_desde_quirofano(asesoria_id, turnos_rest[0], nuevo_estado="programado")
+            evaluar_y_sincronizar_estado_caso_quirurgico(asesoria_id)
 
         return True
     except CrmConflictError:
@@ -9867,13 +10094,8 @@ def sincronizar_turno_quirofano_desde_asesoria(asesoria_id: str, payload_agenda:
                     if t_nuevo2:
                         turnos_procesados.append(t_nuevo2)
 
-        # Si se crearon o actualizaron turnos y el caso aún estaba en etapa temprana, promover a 'programado'
-        if turnos_procesados and asesoria_db.get("estado") in ["en_asesoramiento", "confirmado"]:
-            supabase.table("asesorias_quirurgicas").update({
-                "estado": "programado",
-                "updated_at": "now()"
-            }).eq("id", asesoria_id).execute()
-            logger.info(f"Asesoría {asesoria_id} promovida a 'programado' con turno asignado en Quirófano.")
+        if turnos_procesados:
+            evaluar_y_sincronizar_estado_caso_quirurgico(asesoria_id)
 
         return turnos_procesados
     except Exception as e:
@@ -12582,8 +12804,8 @@ def suspender_o_reprogramar_turno_quirofano(turno_id: str, payload: Dict[str, An
                     upd_as["checklist_prequirurgico"] = chk
 
                     if not hay_otro_activo:
-                        upd_as["estado"] = "en_analisis"
-                        nuevo_estado_asesoria = "en_analisis"
+                        upd_as["estado"] = "confirmado"
+                        nuevo_estado_asesoria = "confirmado"
                         manana_str = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
                         upd_as["proxima_accion_fecha"] = manana_str
                         upd_as["proxima_accion_texto"] = f"Reprogramar cirugía ({motivo})"
@@ -12608,6 +12830,10 @@ def suspender_o_reprogramar_turno_quirofano(turno_id: str, payload: Dict[str, An
                         nuevo_estado_asesoria = asesoria_db.get("estado")
 
                 supabase.table("asesorias_quirurgicas").update(upd_as).eq("id", asesoria_id).execute()
+                if modo != "cancelar_definitivo":
+                    res_ev_sr = evaluar_y_sincronizar_estado_caso_quirurgico(asesoria_id)
+                    if res_ev_sr.get("estado"):
+                        nuevo_estado_asesoria = res_ev_sr["estado"]
 
                 # Sincronizar presupuesto si cambió estado
                 if nuevo_estado_asesoria:
@@ -14098,25 +14324,17 @@ def update_configuracion_notificaciones_prestadores(payload: Dict[str, Any]) -> 
 
 def registrar_log_notificacion_prestador(datos: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Registra un intento de notificación (exitoso o fallido) en notificaciones_prestadores_logs.
-    Si ya existen registros previos para la misma fecha y prestador (por reintentos),
-    los purga previamente para respetar la unicidad del corte diario.
+    Registra un intento de notificación (exitoso o fallido) en notificaciones_prestadores_logs
+    en modo append-only para preservar trazabilidad completa de reintentos.
     """
     if not supabase:
         return {}
     try:
-        f_cir = datos.get("fecha_cirugia")
-        f_cor = datos.get("fecha_corte")
-        p_id = datos.get("prestador_id")
-        if f_cir and f_cor and p_id:
-            supabase.table("notificaciones_prestadores_logs")\
-                .delete()\
-                .eq("fecha_cirugia", f_cir)\
-                .eq("fecha_corte", f_cor)\
-                .eq("prestador_id", p_id)\
-                .execute()
-        resp = supabase.table("notificaciones_prestadores_logs").insert(datos).execute()
-        return resp.data[0] if resp.data else datos
+        payload = dict(datos)
+        if "meta_wamid" in payload and not payload.get("meta_wamid"):
+            payload["meta_wamid"] = None
+        resp = supabase.table("notificaciones_prestadores_logs").insert(payload).execute()
+        return resp.data[0] if resp.data else payload
     except Exception as e:
         logger.error(f"Error al registrar log de notificación de prestador: {e}")
         return datos
@@ -14143,21 +14361,168 @@ def obtener_logs_notificaciones_prestadores(
         logger.error(f"Error al obtener logs de notificaciones de prestadores: {e}")
         return []
 
-def verificar_envio_previo_prestador(fecha_cirugia: str, fecha_corte: str, prestador_id: str) -> bool:
+def obtener_ultimos_logs_por_fecha_cirugia(fecha_cirugia: str) -> Dict[str, Dict[str, Any]]:
     """
-    Verifica si ya existe un envío exitoso previo para la misma fecha_cirugia, fecha_corte y prestador_id.
+    Retorna el último log registrado para cada prestador en una fecha_cirugia dada
+    (independiente de fecha_corte), indexado por str(prestador_id) y por 'name_<NOMBRE>'.
     """
-    if not supabase:
+    if not supabase or not fecha_cirugia:
+        return {}
+    try:
+        resp = (
+            supabase.table("notificaciones_prestadores_logs")
+            .select("*")
+            .eq("fecha_cirugia", fecha_cirugia)
+            .order("created_at", desc=True)
+            .limit(500)
+            .execute()
+        )
+        ultimos: Dict[str, Dict[str, Any]] = {}
+        for row in (resp.data or []):
+            p_id = row.get("prestador_id")
+            p_nom = str(row.get("prestador_nombre") or "").strip().upper()
+            if p_id is not None and str(p_id).strip():
+                k_id = str(p_id).strip()
+                if k_id not in ultimos:
+                    ultimos[k_id] = row
+            if p_nom:
+                k_nom = f"name_{p_nom}"
+                if k_nom not in ultimos:
+                    ultimos[k_nom] = row
+        return ultimos
+    except Exception as e:
+        logger.warning(f"Error al obtener últimos logs por fecha_cirugia={fecha_cirugia}: {e}")
+        return {}
+
+def verificar_envio_previo_prestador(
+    fecha_cirugia: str,
+    fecha_corte: Optional[str] = None,
+    prestador_id: Optional[str] = None,
+    prestador_nombre: Optional[str] = None
+) -> bool:
+    """
+    Verifica si el último intento registrado para la fecha_cirugia y prestador
+    fue enviado sin fallo asíncrono (estado == 'ENVIADO' y wa_status != 'failed').
+    """
+    if not supabase or not fecha_cirugia:
         return False
     try:
-        resp = supabase.table("notificaciones_prestadores_logs").select("id")\
-            .eq("fecha_cirugia", fecha_cirugia)\
-            .eq("fecha_corte", fecha_corte)\
-            .eq("prestador_id", prestador_id)\
-            .eq("estado", "ENVIADO")\
-            .limit(1)\
-            .execute()
-        return bool(resp.data and len(resp.data) > 0)
+        ultimos = obtener_ultimos_logs_por_fecha_cirugia(fecha_cirugia)
+        row = None
+        if prestador_id is not None and str(prestador_id).strip():
+            row = ultimos.get(str(prestador_id).strip())
+        if row is None and prestador_nombre:
+            row = ultimos.get(f"name_{str(prestador_nombre).strip().upper()}")
+        if not row:
+            return False
+        return row.get("estado") == "ENVIADO" and row.get("wa_status") != "failed"
     except Exception as e:
-        logger.warning(f"Error al verificar envío previo para prestador {prestador_id}: {e}")
+        logger.warning(f"Error al verificar envío previo para prestador {prestador_id or prestador_nombre}: {e}")
         return False
+
+def actualizar_estado_wa_log_prestador(
+    wamid: str,
+    status_name: str,
+    dt_event: Optional[str] = None,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None
+) -> bool:
+    """
+    Actualiza atómicamente el estado WhatsApp en notificaciones_prestadores_logs mediante RPC monotónica.
+    """
+    if not supabase or not wamid or not status_name:
+        return False
+    try:
+        params: Dict[str, Any] = {
+            "p_wamid": str(wamid).strip(),
+            "p_status": str(status_name).strip().lower(),
+            "p_event_at": dt_event,
+            "p_error_code": str(error_code) if error_code is not None else None,
+            "p_error_message": str(error_message)[:500] if error_message else None,
+        }
+        res = supabase.rpc("actualizar_wa_status_notificacion_prestador", params).execute()
+        return bool(res.data)
+    except Exception as e:
+        logger.warning(f"Error actualizando wa_status en notificaciones_prestadores_logs para wamid={wamid}: {e}")
+        return False
+
+
+def reconciliar_pipeline_programados(dry_run: bool = True, usuario_admin: str = "Sistema Admin") -> Dict[str, Any]:
+    """
+    Reconcilia casos históricos en etapas de quirófano ('programado', 'en_espera',
+    'pre_quirofano', 'en_operacion') que no poseen turnos reales activos en `turnos_quirofano`.
+    Usa `resolver_estado_caso_quirurgico` por fila, sin disparar WhatsApp ni modificar presupuestos.
+    """
+    if not supabase:
+        return {"success": False, "error": "Supabase no conectado", "dry_run": dry_run}
+    try:
+        estados_objetivo = ["programado", "en_espera", "pre_quirofano", "en_operacion"]
+        resp_as = (
+            supabase.table("asesorias_quirurgicas")
+            .select("*")
+            .in_("estado", estados_objetivo)
+            .execute()
+        )
+        candidatos = resp_as.data or []
+        if not candidatos:
+            return {"success": True, "dry_run": dry_run, "total_evaluados": 0, "total_reconciliables": 0, "a_confirmado": 0, "a_operado": 0, "casos": []}
+
+        as_ids = [str(c["id"]) for c in candidatos if c.get("id")]
+        turnos_por_as: Dict[str, List[Dict[str, Any]]] = {}
+        for i in range(0, len(as_ids), 80):
+            chunk = as_ids[i:i + 80]
+            rt = supabase.table("turnos_quirofano").select("*").in_("asesoria_id", chunk).neq("estado", "cancelado").execute()
+            for t in (rt.data or []):
+                if t.get("asesoria_id"):
+                    turnos_por_as.setdefault(str(t["asesoria_id"]), []).append(t)
+
+        cambios = []
+        a_confirmado = 0
+        a_operado = 0
+        for caso in candidatos:
+            cid = str(caso["id"])
+            turnos_c = turnos_por_as.get(cid, [])
+            estado_dest = resolver_estado_caso_quirurgico(caso, turnos_c)
+            if estado_dest != caso.get("estado"):
+                cambios.append({
+                    "id": cid,
+                    "codigo_caso": caso.get("codigo_caso"),
+                    "estado_anterior": caso.get("estado"),
+                    "estado_nuevo": estado_dest,
+                    "fecha_definitiva_cirugia": caso.get("fecha_definitiva_cirugia"),
+                })
+                if estado_dest == "confirmado":
+                    a_confirmado += 1
+                elif estado_dest == "operado":
+                    a_operado += 1
+                if not dry_run:
+                    supabase.table("asesorias_quirurgicas").update({
+                        "estado": estado_dest,
+                        "updated_at": "now()",
+                    }).eq("id", cid).in_("estado", estados_objetivo).execute()
+
+        if not dry_run and cambios:
+            try:
+                from app.services.logger_service import log_event
+                log_event(
+                    nivel="INFO",
+                    modulo="PIPELINE_QX",
+                    accion="RECONCILIAR_PROGRAMADOS",
+                    mensaje=f"Reconciliados {len(cambios)} casos históricos hacia estado consistente ({a_confirmado} a confirmado, {a_operado} a operado) por {usuario_admin}.",
+                    detalles={"total": len(cambios), "a_confirmado": a_confirmado, "a_operado": a_operado, "codigos": [c.get("codigo_caso") for c in cambios[:50]]},
+                )
+            except Exception as e_log:
+                logger.warning(f"Aviso registrando auditoría de reconciliación: {e_log}")
+
+        return {
+            "success": True,
+            "dry_run": dry_run,
+            "total_evaluados": len(candidatos),
+            "total_reconciliables": len(cambios),
+            "a_confirmado": a_confirmado,
+            "a_operado": a_operado,
+            "casos": cambios,
+        }
+    except Exception as e:
+        logger.error(f"Error en reconciliar_pipeline_programados: {e}")
+        return {"success": False, "error": str(e), "dry_run": dry_run}

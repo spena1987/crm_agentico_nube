@@ -78,7 +78,7 @@ def test_actualizar_asesoria_quirurgica_persiste_todos_los_campos():
 
         # 1. Comprobar que mock_table_asesorias.update fue llamado
         assert mock_table_asesorias.update.called
-        datos_guardados = mock_table_asesorias.update.call_args[0][0]
+        datos_guardados = mock_table_asesorias.update.call_args_list[0][0][0]
 
         # 2. Verificar que los campos críticos están en los datos del UPDATE
         assert datos_guardados["practica_nombre"] == "Facoemulsificación con Implante de LIO"
@@ -156,8 +156,9 @@ def test_crear_asesoria_rechaza_campos_obligatorios_faltantes():
 
 def test_auto_transicion_a_programado_al_fijar_fecha_definitiva():
     """
-    Verifica que fijar fecha_definitiva_cirugia transicione automáticamente
-    el estado de en_asesoramiento/confirmado a 'programado' aunque no haya sala ni horario.
+    Verifica la nueva regla de máquina de estados:
+    fijar fecha_definitiva_cirugia sin sala ni horario transiciona automáticamente
+    de en_asesoramiento a 'confirmado' (y NO a 'programado' hasta asignar turno completo).
     """
     asesoria_id = "qx-auto-prog"
     payload = {
@@ -173,10 +174,13 @@ def test_auto_transicion_a_programado_al_fijar_fecha_definitiva():
 
     with patch("app.db.supabase") as mock_sb:
         mock_as = MagicMock()
-        mock_as.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
-            data=[{"id": asesoria_id, "estado": "en_asesoramiento", "fecha_definitiva_cirugia": None, "turnos_quirofano": []}]
-        )
-        fila_upd = {"id": asesoria_id, "paciente_id": "pac-1", **payload, "estado": "programado"}
+        fila_prev = {"id": asesoria_id, "estado": "en_asesoramiento", "fecha_definitiva_cirugia": None, "turnos_quirofano": [], "checklist_prequirurgico": payload["checklist_prequirurgico"]}
+        fila_upd = {"id": asesoria_id, "paciente_id": "pac-1", **payload, "estado": "confirmado"}
+        mock_as.select.return_value.eq.return_value.limit.return_value.execute.side_effect = [
+            MagicMock(data=[fila_prev]),
+            MagicMock(data=[fila_upd]),
+            MagicMock(data=[fila_upd]),
+        ]
         mock_as.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[fila_upd])
 
         mock_turnos = MagicMock()
@@ -188,8 +192,8 @@ def test_auto_transicion_a_programado_al_fijar_fecha_definitiva():
              patch("app.db.get_configuracion_automatismos", return_value={"recontacto_humano_en_analisis_activo": False}):
             actualizar_asesoria_quirurgica(asesoria_id, payload)
 
-        datos_guardados = mock_as.update.call_args[0][0]
-        assert datos_guardados["estado"] == "programado"
+        datos_guardados = mock_as.update.call_args_list[0][0][0]
+        assert datos_guardados["estado"] == "confirmado"
 
 
 def test_get_asesorias_confirmadas_pendientes_incluye_programados_sin_turno():

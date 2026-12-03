@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef, useCallback } from 'react'
 import {
   X,
   Send,
@@ -8,14 +8,15 @@ import {
   CheckCircle2,
   PhoneOff,
   UserX,
-  Clock,
   Calendar,
   RefreshCw,
-  Eye,
   Check,
-  ShieldAlert,
+  CheckCheck,
   Loader2,
-  ExternalLink
+  ExternalLink,
+  RotateCw,
+  XCircle,
+  Clock
 } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 import Link from 'next/link'
@@ -29,6 +30,16 @@ interface DestinatarioItem {
   roles: string[]
   estado: 'LISTO_PARA_ENVIO' | 'SIN_TELEFONO' | 'DERIVADOR_NO_RESOLUBLE'
   cantidad_cirugias: number
+  envio_estado?: 'SIN_ENVIAR' | 'ENVIADO' | 'ERROR_META'
+  wa_status?: 'sent' | 'delivered' | 'read' | 'failed' | null
+  wa_sent_at?: string | null
+  wa_delivered_at?: string | null
+  wa_read_at?: string | null
+  wa_failed_at?: string | null
+  wa_error_code?: string | null
+  wa_error_message?: string | null
+  ultimo_envio_at?: string | null
+  meta_wamid?: string | null
 }
 
 interface StatusData {
@@ -46,6 +57,17 @@ interface ModalEnvioAgendasPrestadoresProps {
   fechaInicial?: string
 }
 
+function formatHoraLocal(iso?: string | null): string {
+  if (!iso) return ''
+  try {
+    const dt = new Date(iso)
+    if (Number.isNaN(dt.getTime())) return ''
+    return dt.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
 export default function ModalEnvioAgendasPrestadores({
   isOpen,
   onClose,
@@ -55,9 +77,15 @@ export default function ModalEnvioAgendasPrestadores({
   const [statusData, setStatusData] = useState<StatusData | null>(null)
   const [cargando, setCargando] = useState(false)
   const [enviando, setEnviando] = useState(false)
+  const [reenviandoKey, setReenviandoKey] = useState<string | null>(null)
   const [forzarReenvio, setForzarReenvio] = useState(false)
   const [resultadoDespacho, setResultadoDespacho] = useState<string | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [pollingStartedAt, setPollingStartedAt] = useState<number | null>(null)
+
+  const requestSeqRef = useRef(0)
+  const statusDataRef = useRef<StatusData | null>(null)
+  statusDataRef.current = statusData
 
   useEffect(() => {
     if (fechaInicial) {
@@ -65,37 +93,98 @@ export default function ModalEnvioAgendasPrestadores({
     }
   }, [fechaInicial])
 
+  const cargarStatus = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      const silent = Boolean(opts?.silent)
+      const seq = ++requestSeqRef.current
+      if (!silent) {
+        setCargando(true)
+        setErrorMsg(null)
+      }
+      try {
+        const res = await apiFetch(
+          `/api/turnos-quirofano/notificaciones-prestadores/destinatarios-status?fecha=${fecha}`
+        )
+        if (seq !== requestSeqRef.current) return
+        if (res.ok) {
+          const data: StatusData = await res.json()
+          setStatusData(data)
+        } else if (!silent) {
+          setErrorMsg('Error al consultar estado de destinatarios.')
+        }
+      } catch (err: any) {
+        if (seq !== requestSeqRef.current) return
+        console.error('Error cargando estado de destinatarios:', err)
+        if (!silent) {
+          setErrorMsg('No se pudo verificar el estado de los destinatarios.')
+        }
+      } finally {
+        if (!silent && seq === requestSeqRef.current) {
+          setCargando(false)
+        }
+      }
+    },
+    [fecha]
+  )
+
   useEffect(() => {
     if (isOpen) {
-      cargarStatus()
+      setPollingStartedAt(null)
       setResultadoDespacho(null)
       setErrorMsg(null)
+      cargarStatus()
+    } else {
+      requestSeqRef.current += 1
+      setPollingStartedAt(null)
     }
-  }, [isOpen, fecha])
+  }, [isOpen, fecha, cargarStatus])
 
-  const cargarStatus = async () => {
-    setCargando(true)
-    setErrorMsg(null)
-    try {
-      const res = await apiFetch(
-        `/api/turnos-quirofano/notificaciones-prestadores/destinatarios-status?fecha=${fecha}`
-      )
-      if (res.ok) {
-        const data = await res.json()
-        setStatusData(data)
-      } else {
-        setErrorMsg('Error al consultar estado de destinatarios.')
+  // Polling silencioso acotado (5s, máx 90s) tras un despacho para reflejar sent -> delivered -> read / failed
+  useEffect(() => {
+    if (!isOpen || !pollingStartedAt) return
+
+    const GRACE_MS = 20000
+    const MAX_TTL_MS = 90000
+
+    const intervalId = setInterval(() => {
+      const elapsed = Date.now() - pollingStartedAt
+      if (elapsed >= MAX_TTL_MS) {
+        setPollingStartedAt(null)
+        return
       }
-    } catch (err: any) {
-      console.error('Error cargando estado de destinatarios:', err)
-      setErrorMsg('No se pudo verificar el estado de los destinatarios.')
-    } finally {
-      setCargando(false)
-    }
-  }
+      if (typeof document !== 'undefined' && document.hidden) {
+        return
+      }
+
+      const current = statusDataRef.current
+      if (elapsed >= GRACE_MS && current) {
+        const hayPendientesSent = current.destinatarios.some(
+          (d) => d.estado === 'LISTO_PARA_ENVIO' && d.envio_estado === 'ENVIADO' && d.wa_status === 'sent'
+        )
+        if (!hayPendientesSent) {
+          setPollingStartedAt(null)
+          return
+        }
+      }
+
+      cargarStatus({ silent: true })
+    }, 5000)
+
+    return () => clearInterval(intervalId)
+  }, [isOpen, pollingStartedAt, cargarStatus])
+
+  const pendientesCount = statusData
+    ? statusData.destinatarios.filter(
+        (d) =>
+          d.estado === 'LISTO_PARA_ENVIO' &&
+          (d.envio_estado !== 'ENVIADO' || d.wa_status === 'failed')
+      ).length
+    : 0
+
+  const cantidadObjetivoMasivo = forzarReenvio ? statusData?.listos_para_envio || 0 : pendientesCount
 
   const handleDespachar = async () => {
-    if (!statusData || statusData.listos_para_envio === 0) return
+    if (!statusData || cantidadObjetivoMasivo === 0) return
     setEnviando(true)
     setErrorMsg(null)
     setResultadoDespacho(null)
@@ -117,8 +206,12 @@ export default function ModalEnvioAgendasPrestadores({
         const data = await res.json()
         if (data && data.success) {
           setResultadoDespacho(
-            `✅ Envío iniciado con éxito (Job ID: ${data.job_id || 'OK'}). Las agendas se están despachando en segundo plano a los teléfonos de los prestadores.`
+            `Envío iniciado (Job ID: ${data.job_id || 'OK'}). Los estados de WhatsApp se actualizarán automáticamente.`
           )
+          setPollingStartedAt(Date.now())
+          setTimeout(() => {
+            cargarStatus({ silent: true })
+          }, 1500)
         } else {
           setErrorMsg(data?.mensaje || 'Hubo un inconveniente al procesar el envío.')
         }
@@ -131,6 +224,91 @@ export default function ModalEnvioAgendasPrestadores({
     } finally {
       setEnviando(false)
     }
+  }
+
+  const handleReenvioIndividual = async (item: DestinatarioItem) => {
+    if (item.estado !== 'LISTO_PARA_ENVIO' || enviando || reenviandoKey) return
+    setReenviandoKey(item.key)
+    setErrorMsg(null)
+
+    try {
+      const res = await apiFetch(
+        '/api/turnos-quirofano/notificaciones-prestadores/despachar',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            fecha_cirugia: fecha,
+            forzar_reenvio: true,
+            asincrono: true,
+            prestador_keys: [item.key]
+          })
+        }
+      )
+
+      if (res.ok) {
+        const data = await res.json()
+        if (data && data.success) {
+          setResultadoDespacho(`Reenvío individual iniciado para ${item.nombre}.`)
+          setPollingStartedAt(Date.now())
+          setTimeout(() => {
+            cargarStatus({ silent: true })
+          }, 1500)
+        } else {
+          setErrorMsg(data?.mensaje || `No se pudo reenviar a ${item.nombre}.`)
+        }
+      } else {
+        setErrorMsg(`Error al solicitar reenvío para ${item.nombre}.`)
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || `Error al reenviar a ${item.nombre}.`)
+    } finally {
+      setReenviandoKey(null)
+    }
+  }
+
+  const renderBadgeWa = (d: DestinatarioItem) => {
+    if (d.envio_estado === 'ERROR_META' || d.wa_status === 'failed') {
+      const hora = formatHoraLocal(d.wa_failed_at || d.ultimo_envio_at)
+      return (
+        <span
+          title={d.wa_error_message || 'Fallo de entrega en Meta'}
+          className="px-2 py-0.5 rounded-lg bg-rose-500/15 border border-rose-500/30 text-rose-300 font-semibold text-[11px] flex items-center gap-1"
+        >
+          <XCircle className="w-3 h-3" /> Fallido{hora ? ` · ${hora}` : ''}
+        </span>
+      )
+    }
+
+    if (d.envio_estado === 'ENVIADO') {
+      if (d.wa_status === 'read') {
+        const hora = formatHoraLocal(d.wa_read_at || d.ultimo_envio_at)
+        return (
+          <span className="px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-400/40 text-sky-300 font-semibold text-[11px] flex items-center gap-1">
+            <CheckCheck className="w-3.5 h-3.5 text-sky-400" /> Leído{hora ? ` · ${hora}` : ''}
+          </span>
+        )
+      }
+      if (d.wa_status === 'delivered') {
+        const hora = formatHoraLocal(d.wa_delivered_at || d.ultimo_envio_at)
+        return (
+          <span className="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold text-[11px] flex items-center gap-1">
+            <CheckCheck className="w-3.5 h-3.5 text-emerald-400" /> Entregado{hora ? ` · ${hora}` : ''}
+          </span>
+        )
+      }
+      const hora = formatHoraLocal(d.wa_sent_at || d.ultimo_envio_at)
+      return (
+        <span className="px-2 py-0.5 rounded-lg bg-slate-700/60 border border-slate-600 text-slate-200 font-medium text-[11px] flex items-center gap-1">
+          <Check className="w-3 h-3 text-slate-300" /> Enviado{hora ? ` · ${hora}` : ''}
+        </span>
+      )
+    }
+
+    return (
+      <span className="px-2 py-0.5 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-400 font-medium text-[11px] flex items-center gap-1">
+        <Clock className="w-3 h-3" /> Sin enviar
+      </span>
+    )
   }
 
   if (!isOpen) return null
@@ -185,7 +363,7 @@ export default function ModalEnvioAgendasPrestadores({
 
             <div className="flex items-center gap-2">
               <button
-                onClick={cargarStatus}
+                onClick={() => cargarStatus()}
                 disabled={cargando}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 font-medium transition-colors border border-slate-700 disabled:opacity-50"
               >
@@ -261,63 +439,94 @@ export default function ModalEnvioAgendasPrestadores({
                 <span className="text-xs">Analizando grilla quirúrgica y prestadores...</span>
               </div>
             ) : statusData && statusData.destinatarios.length > 0 ? (
-              <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                 {statusData.destinatarios.map((d) => (
                   <div
                     key={d.key}
-                    className={`p-3 rounded-xl border flex items-center justify-between gap-3 text-xs transition-colors ${
-                      d.estado === 'LISTO_PARA_ENVIO'
+                    className={`p-3 rounded-xl border flex flex-col gap-1.5 text-xs transition-colors ${
+                      d.envio_estado === 'ERROR_META' || d.wa_status === 'failed'
+                        ? 'bg-rose-950/20 border-rose-700/50'
+                        : d.estado === 'LISTO_PARA_ENVIO'
                         ? 'bg-slate-800/40 border-slate-700/60'
                         : d.estado === 'SIN_TELEFONO'
                         ? 'bg-amber-950/20 border-amber-800/40'
                         : 'bg-purple-950/20 border-purple-800/40'
                     }`}
                   >
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-slate-200 text-sm">{d.nombre}</span>
-                        {d.roles.map((r) => (
-                          <span
-                            key={r}
-                            className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border ${
-                              r.includes('Cirujano')
-                                ? 'bg-sky-500/10 text-sky-400 border-sky-500/20'
-                                : 'bg-purple-500/10 text-purple-400 border-purple-500/20'
-                            }`}
-                          >
-                            {r}
-                          </span>
-                        ))}
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-slate-200 text-sm">{d.nombre}</span>
+                          {d.roles.map((r) => (
+                            <span
+                              key={r}
+                              className={`text-[10px] px-2 py-0.5 rounded-full font-semibold border ${
+                                r.includes('Cirujano')
+                                  ? 'bg-sky-500/10 text-sky-400 border-sky-500/20'
+                                  : 'bg-purple-500/10 text-purple-400 border-purple-500/20'
+                              }`}
+                            >
+                              {r}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="text-[11px] text-slate-400 flex items-center gap-3">
+                          <span>Pacientes asignados: <b>{d.cantidad_cirugias}</b></span>
+                          {d.telefono ? (
+                            <span className="text-slate-300">📱 {d.telefono}</span>
+                          ) : (
+                            <span className="text-amber-400 font-medium">⚠️ Sin teléfono asignado</span>
+                          )}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-400 flex items-center gap-3">
-                        <span>Pacientes asignados: <b>{d.cantidad_cirugias}</b></span>
-                        {d.telefono ? (
-                          <span className="text-slate-300">📱 {d.telefono}</span>
+
+                      <div className="shrink-0 flex items-center gap-2">
+                        {d.estado === 'LISTO_PARA_ENVIO' ? (
+                          <>
+                            {renderBadgeWa(d)}
+                            <button
+                              onClick={() => handleReenvioIndividual(d)}
+                              disabled={enviando || Boolean(reenviandoKey)}
+                              title={
+                                d.envio_estado === 'ERROR_META' || d.wa_status === 'failed'
+                                  ? 'Reintentar envío a este médico'
+                                  : 'Reenviar agenda a este médico'
+                              }
+                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-[11px] font-medium flex items-center gap-1 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              {reenviandoKey === d.key ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RotateCw className="w-3 h-3" />
+                              )}
+                              {d.envio_estado === 'ERROR_META' || d.wa_status === 'failed'
+                                ? 'Reintentar'
+                                : d.envio_estado === 'ENVIADO'
+                                ? 'Reenviar'
+                                : 'Enviar'}
+                            </button>
+                          </>
+                        ) : d.estado === 'SIN_TELEFONO' ? (
+                          <Link
+                            href="/ajustes?tab=prestadores"
+                            target="_blank"
+                            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 font-medium text-[11px] flex items-center gap-1 transition-colors"
+                          >
+                            Cargar Teléfono <ExternalLink className="w-3 h-3" />
+                          </Link>
                         ) : (
-                          <span className="text-amber-400 font-medium">⚠️ Sin teléfono asignado</span>
+                          <span className="px-2.5 py-1 rounded-lg bg-purple-500/20 border border-purple-500/30 text-purple-300 font-medium text-[11px]">
+                            Asociar Prestador
+                          </span>
                         )}
                       </div>
                     </div>
 
-                    <div className="shrink-0 flex items-center gap-2">
-                      {d.estado === 'LISTO_PARA_ENVIO' ? (
-                        <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-medium text-[11px] flex items-center gap-1">
-                          <Check className="w-3 h-3" /> Listo
-                        </span>
-                      ) : d.estado === 'SIN_TELEFONO' ? (
-                        <Link
-                          href="/ajustes?tab=prestadores"
-                          target="_blank"
-                          className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 text-amber-300 font-medium text-[11px] flex items-center gap-1 transition-colors"
-                        >
-                          Cargar Teléfono <ExternalLink className="w-3 h-3" />
-                        </Link>
-                      ) : (
-                        <span className="px-2.5 py-1 rounded-lg bg-purple-500/20 border border-purple-500/30 text-purple-300 font-medium text-[11px]">
-                          Asociar Prestador
-                        </span>
-                      )}
-                    </div>
+                    {(d.envio_estado === 'ERROR_META' || d.wa_status === 'failed') && d.wa_error_message && (
+                      <div className="text-[11px] text-rose-300/90 bg-rose-950/40 border border-rose-800/40 rounded-lg px-2.5 py-1">
+                        Detalle Meta: {d.wa_error_message}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -337,7 +546,7 @@ export default function ModalEnvioAgendasPrestadores({
                 onChange={(e) => setForzarReenvio(e.target.checked)}
                 className="rounded border-slate-700 bg-slate-900 text-sky-500 focus:ring-sky-500"
               />
-              <span>Forzar reenvío a prestadores que ya recibieron hoy</span>
+              <span>Forzar reenvío a prestadores que ya recibieron</span>
             </label>
           </div>
 
@@ -368,7 +577,7 @@ export default function ModalEnvioAgendasPrestadores({
 
           <button
             onClick={handleDespachar}
-            disabled={enviando || cargando || !statusData || statusData.listos_para_envio === 0}
+            disabled={enviando || cargando || !statusData || cantidadObjetivoMasivo === 0}
             className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white font-bold text-xs shadow-lg shadow-sky-500/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
           >
             {enviando ? (
@@ -379,7 +588,9 @@ export default function ModalEnvioAgendasPrestadores({
             ) : (
               <>
                 <Send className="w-4 h-4" />
-                Enviar Agendas ({statusData?.listos_para_envio || 0} prestadores)
+                {forzarReenvio
+                  ? `Reenviar a Todos (${cantidadObjetivoMasivo})`
+                  : `Enviar Pendientes (${cantidadObjetivoMasivo})`}
               </>
             )}
           </button>

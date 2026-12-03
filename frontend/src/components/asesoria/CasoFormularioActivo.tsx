@@ -1588,11 +1588,17 @@ export default function CasoFormularioActivo({
 
     const derivNombre = (medicoDerivador.nombre || busquedaDerivador || '').trim() || null
     const cirujNombre = (medicoCirujano.nombre || busquedaCirujano || '').trim() || null
-    const etapasPreviasAProgramado = ['derivado', 'en_asesoramiento', 'en_analisis', 'presupuesto_enviado', 'confirmado']
-    const estadoEfectivo = (fechaDefinitiva && etapasPreviasAProgramado.includes(estado)) ? 'programado' : estado
+    const tieneTurnoCompleto = Boolean(fechaDefinitiva && quirofanoId && horaInicio)
+    const etapasPreviasAConfirmado = ['derivado', 'en_asesoramiento', 'en_analisis', 'presupuesto_enviado']
+    let estadoEfectivo = estado
+    if (tieneTurnoCompleto && [...etapasPreviasAConfirmado, 'confirmado'].includes(estado)) {
+      estadoEfectivo = 'programado'
+    } else if (fechaDefinitiva && etapasPreviasAConfirmado.includes(estado)) {
+      estadoEfectivo = 'confirmado'
+    }
 
     if (
-      ['confirmado', 'programado'].includes(estadoEfectivo) &&
+      (['confirmado', 'programado'].includes(estadoEfectivo) || Boolean(fechaDefinitiva)) &&
       practicaRequiereLente &&
       (lioSeleccion.estado || 'a_definir') === 'a_definir'
     ) {

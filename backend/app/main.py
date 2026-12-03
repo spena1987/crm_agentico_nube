@@ -480,7 +480,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-from app.auth import AuthSecurityMiddleware, verify_webhook_secret, get_optional_user, get_current_user, verificar_permiso_usuario
+from app.auth import AuthSecurityMiddleware, verify_webhook_secret, get_optional_user, get_current_user, verificar_permiso_usuario, require_any_module_permission
 
 # Configuración de CORS estricta y compatible con credenciales W3C (evita el error 'Failed to fetch')
 default_origins = [
@@ -6329,6 +6329,29 @@ def listar_asesorias_confirmadas():
         return {"success": True, "casos": casos}
     except Exception as e:
         logger.error(f"Error al listar asesorías confirmadas para quirófano: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/admin/reconciliar-pipeline-programados")
+def api_reconciliar_pipeline_programados(
+    dry_run: bool = Query(True, description="Si es True solo simula y reporta los casos a reconciliar."),
+    current_user: Dict[str, Any] = Depends(require_any_module_permission([])),
+):
+    """
+    Reconcilia casos históricos en etapas de quirófano sin turnos reales activos hacia 'confirmado' (u 'operado').
+    Requiere rol administrador (admin / superadmin).
+    """
+    try:
+        from app.db import reconciliar_pipeline_programados
+        admin_label = str(current_user.get("email") or current_user.get("nombre_completo") or current_user.get("id") or "Admin")
+        res = reconciliar_pipeline_programados(dry_run=dry_run, usuario_admin=admin_label)
+        if not res.get("success"):
+            raise HTTPException(status_code=500, detail=res.get("error") or "Error en reconciliación")
+        return res
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error en api_reconciliar_pipeline_programados: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/turnos-quirofano")

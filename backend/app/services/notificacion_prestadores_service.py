@@ -1,6 +1,6 @@
 import logging
 import re
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -9,6 +9,7 @@ from app.db import (
     obtener_prestador_por_cirujano,
     get_configuracion_notificaciones_prestadores,
     registrar_log_notificacion_prestador,
+    obtener_ultimos_logs_por_fecha_cirugia,
     verificar_envio_previo_prestador
 )
 from app.services.pdf_service import generar_pdf_agenda_prestadores
@@ -289,10 +290,11 @@ class NotificacionPrestadoresService:
     @classmethod
     def obtener_destinatarios_status(cls, fecha_cirugia: str) -> Dict[str, Any]:
         """
-        Retorna el diagnóstico pre-vuelo para la alerta visual de la grilla y el modal.
+        Retorna el diagnóstico pre-vuelo y el último estado de entrega WhatsApp por prestador.
         """
         turnos = cls.obtener_cirugias_por_fecha(fecha_cirugia)
         agrupados = cls.clasificar_y_agrupar_destinatarios(turnos)
+        ultimos_logs = obtener_ultimos_logs_por_fecha_cirugia(fecha_cirugia)
 
         destinatarios_list = []
         listos = 0
@@ -308,6 +310,24 @@ class NotificacionPrestadoresService:
             elif st == "DERIVADOR_NO_RESOLUBLE":
                 no_resolubles += 1
 
+            p_id = info.get("prestador_id")
+            p_nom_norm = f"name_{str(info.get('nombre') or '').strip().upper()}"
+            log = None
+            if p_id is not None and str(p_id).strip():
+                log = ultimos_logs.get(str(p_id).strip())
+            if log is None:
+                log = ultimos_logs.get(p_nom_norm)
+
+            raw_estado = (log or {}).get("estado")
+            if raw_estado in ("ENVIADO", "ERROR_META"):
+                envio_estado = raw_estado
+            else:
+                envio_estado = "SIN_ENVIAR"
+
+            wa_status = (log or {}).get("wa_status")
+            if envio_estado == "ERROR_META" and not wa_status:
+                wa_status = "failed"
+
             destinatarios_list.append({
                 "key": key,
                 "prestador_id": info["prestador_id"],
@@ -316,7 +336,17 @@ class NotificacionPrestadoresService:
                 "telefono": info["telefono"],
                 "roles": info["roles"],
                 "estado": st,
-                "cantidad_cirugias": len(info["cirugias"])
+                "cantidad_cirugias": len(info["cirugias"]),
+                "envio_estado": envio_estado,
+                "wa_status": wa_status,
+                "wa_sent_at": (log or {}).get("wa_sent_at"),
+                "wa_delivered_at": (log or {}).get("wa_delivered_at"),
+                "wa_read_at": (log or {}).get("wa_read_at"),
+                "wa_failed_at": (log or {}).get("wa_failed_at"),
+                "wa_error_code": (log or {}).get("wa_error_code"),
+                "wa_error_message": (log or {}).get("wa_error_message") or (log or {}).get("error_detalle"),
+                "ultimo_envio_at": (log or {}).get("created_at"),
+                "meta_wamid": (log or {}).get("meta_wamid"),
             })
 
         # Ordenar: primero los que tienen alertas (sin teléfono o no resolubles), luego listos
@@ -335,11 +365,12 @@ class NotificacionPrestadoresService:
     async def despachar_agendas_fecha(
         cls,
         fecha_cirugia: str,
-        forzar_reenvio: bool = False
+        forzar_reenvio: bool = False,
+        prestador_keys: Optional[List[str]] = None
     ) -> Dict[str, Any]:
         """
         Compila y despacha las agendas en PDF vía WhatsApp Cloud API para la fecha especificada.
-        Aplica control de idempotencia y registra auditoría completa.
+        Aplica control de idempotencia y soporta reenvío individual mediante prestador_keys.
         """
         config = get_configuracion_notificaciones_prestadores()
         fecha_corte_str = datetime.now(TZ_BUENOS_AIRES).strftime("%Y-%m-%d")
@@ -363,6 +394,10 @@ class NotificacionPrestadoresService:
             }
 
         agrupados = cls.clasificar_y_agrupar_destinatarios(turnos)
+        if prestador_keys is not None:
+            target_keys = {str(k) for k in prestador_keys}
+            agrupados = {k: v for k, v in agrupados.items() if k in target_keys}
+
         wa_client = WhatsAppCloudClient(line=config.get("linea_waba", "estudios"))
 
         enviados = 0
@@ -370,161 +405,170 @@ class NotificacionPrestadoresService:
         fallidos = 0
         detalles_envio = []
 
-        for key, p_data in agrupados.items():
-            p_id = p_data.get("prestador_id")
-            p_nom = p_data.get("nombre")
-            p_tel = p_data.get("telefono")
-            roles = p_data.get("roles", [])
-            cirugias = p_data.get("cirugias", [])
-            estado_diag = p_data.get("estado")
+        try:
+            for key, p_data in agrupados.items():
+                p_id = p_data.get("prestador_id")
+                p_nom = p_data.get("nombre")
+                p_tel = p_data.get("telefono")
+                roles = p_data.get("roles", [])
+                cirugias = p_data.get("cirugias", [])
+                estado_diag = p_data.get("estado")
 
-            # 1. Caso sin teléfono
-            if estado_diag == "SIN_TELEFONO":
-                registrar_log_notificacion_prestador({
-                    "fecha_cirugia": fecha_cirugia,
-                    "fecha_corte": fecha_corte_str,
-                    "prestador_id": p_id,
-                    "prestador_nombre": p_nom,
-                    "telefono_destino": None,
-                    "cantidad_cirugias": len(cirugias),
-                    "roles_incluidos": roles,
-                    "estado": "FALLIDO_SIN_TELEFONO",
-                    "error_detalle": "El prestador no posee número de teléfono celular en su ficha.",
-                    "turnos_snapshot": cirugias
-                })
-                fallidos += 1
-                detalles_envio.append({"prestador": p_nom, "estado": "FALLIDO_SIN_TELEFONO"})
-                continue
+                # 1. Caso sin teléfono
+                if estado_diag == "SIN_TELEFONO":
+                    registrar_log_notificacion_prestador({
+                        "fecha_cirugia": fecha_cirugia,
+                        "fecha_corte": fecha_corte_str,
+                        "prestador_id": p_id,
+                        "prestador_nombre": p_nom,
+                        "telefono_destino": None,
+                        "cantidad_cirugias": len(cirugias),
+                        "roles_incluidos": roles,
+                        "estado": "FALLIDO_SIN_TELEFONO",
+                        "error_detalle": "El prestador no posee número de teléfono celular en su ficha.",
+                        "turnos_snapshot": cirugias
+                    })
+                    fallidos += 1
+                    detalles_envio.append({"prestador": p_nom, "estado": "FALLIDO_SIN_TELEFONO"})
+                    continue
 
-            # 2. Caso derivador no resoluble
-            if estado_diag == "DERIVADOR_NO_RESOLUBLE":
-                registrar_log_notificacion_prestador({
-                    "fecha_cirugia": fecha_cirugia,
-                    "fecha_corte": fecha_corte_str,
-                    "prestador_id": None,
-                    "prestador_nombre": p_nom,
-                    "telefono_destino": None,
-                    "cantidad_cirugias": len(cirugias),
-                    "roles_incluidos": roles,
-                    "estado": "DERIVADOR_NO_RESOLUBLE",
-                    "error_detalle": "El nombre del derivador no pudo ser asociado a ningún prestador activo.",
-                    "turnos_snapshot": cirugias
-                })
-                fallidos += 1
-                detalles_envio.append({"prestador": p_nom, "estado": "DERIVADOR_NO_RESOLUBLE"})
-                continue
+                # 2. Caso derivador no resoluble
+                if estado_diag == "DERIVADOR_NO_RESOLUBLE":
+                    registrar_log_notificacion_prestador({
+                        "fecha_cirugia": fecha_cirugia,
+                        "fecha_corte": fecha_corte_str,
+                        "prestador_id": None,
+                        "prestador_nombre": p_nom,
+                        "telefono_destino": None,
+                        "cantidad_cirugias": len(cirugias),
+                        "roles_incluidos": roles,
+                        "estado": "DERIVADOR_NO_RESOLUBLE",
+                        "error_detalle": "El nombre del derivador no pudo ser asociado a ningún prestador activo.",
+                        "turnos_snapshot": cirugias
+                    })
+                    fallidos += 1
+                    detalles_envio.append({"prestador": p_nom, "estado": "DERIVADOR_NO_RESOLUBLE"})
+                    continue
 
-            # 3. Control de Idempotencia: Verificar si ya se envió hoy
-            if p_id and not forzar_reenvio and verificar_envio_previo_prestador(fecha_cirugia, fecha_corte_str, p_id):
-                omitidos_por_previo += 1
-                detalles_envio.append({"prestador": p_nom, "estado": "OMITIDO_YA_ENVIADO"})
-                continue
+                # 3. Control de Idempotencia (se omite si es reenvío individual explícito o forzar_reenvio)
+                es_reenvio_individual = prestador_keys is not None
+                if not es_reenvio_individual and not forzar_reenvio and verificar_envio_previo_prestador(
+                    fecha_cirugia, fecha_corte_str, p_id, prestador_nombre=p_nom
+                ):
+                    omitidos_por_previo += 1
+                    detalles_envio.append({"prestador": p_nom, "estado": "OMITIDO_YA_ENVIADO"})
+                    continue
 
-            # 4. Generación y Despacho
-            try:
-                # Renderizar PDF en memoria con ReportLab
-                pdf_bytes, pdf_sha = generar_pdf_agenda_prestadores(
-                    prestador_info={"nombre": p_nom, "roles": roles, "telefono": p_tel},
-                    cirugias_list=cirugias,
-                    fecha_cirugia_str=fecha_legible
-                )
-
-                # Subida de archivo efímero a Meta Graph API
-                filename_pdf = f"Cronograma_Quirurgico_{fecha_cirugia}.pdf"
-                media_id = await wa_client.upload_media_bytes(
-                    file_bytes=pdf_bytes,
-                    filename=filename_pdf,
-                    mime_type="application/pdf"
-                )
-
-                # Enviar plantilla WABA
-                tel_norm = normalizar_telefono_whatsapp(p_tel)
-                template_name = config.get("plantilla_nombre", "agenda_quirurgica_prestador")
-                lang_code = config.get("idioma_plantilla", "es_AR")
-
-                components = [
-                    {
-                        "type": "header",
-                        "parameters": [
-                            {
-                                "type": "document",
-                                "document": {
-                                    "id": media_id,
-                                    "filename": filename_pdf
-                                }
-                            }
-                        ]
-                    },
-                    {
-                        "type": "body",
-                        "parameters": [
-                            {"type": "text", "text": p_nom},
-                            {"type": "text", "text": fecha_legible}
-                        ]
-                    }
-                ]
-
+                # 4. Generación y Despacho
                 try:
-                    res_wa = await wa_client.send_template(
-                        to_phone=tel_norm,
-                        template_name=template_name,
-                        language_code=lang_code,
-                        components=components
+                    pdf_bytes, pdf_sha = generar_pdf_agenda_prestadores(
+                        prestador_info={"nombre": p_nom, "roles": roles, "telefono": p_tel},
+                        cirugias_list=cirugias,
+                        fecha_cirugia_str=fecha_legible
                     )
-                except Exception as e_tpl:
-                    err_str = str(e_tpl)
-                    if "132001" in err_str and template_name != "entrega_estudio_oftalmologico_pdf":
-                        logger.warning(
-                            f"[NotificacionPrestadores] Plantilla '{template_name}' no aprobada aún en Meta (132001). "
-                            f"Aplicando fallback transitorio a 'entrega_estudio_oftalmologico_pdf' para garantizar entrega."
-                        )
+
+                    filename_pdf = f"Cronograma_Quirurgico_{fecha_cirugia}.pdf"
+                    media_id = await wa_client.upload_media_bytes(
+                        file_bytes=pdf_bytes,
+                        filename=filename_pdf,
+                        mime_type="application/pdf"
+                    )
+
+                    tel_norm = normalizar_telefono_whatsapp(p_tel)
+                    template_name = config.get("plantilla_nombre", "agenda_quirurgica_prestador")
+                    lang_code = config.get("idioma_plantilla", "es_AR")
+
+                    components = [
+                        {
+                            "type": "header",
+                            "parameters": [
+                                {
+                                    "type": "document",
+                                    "document": {
+                                        "id": media_id,
+                                        "filename": filename_pdf
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "body",
+                            "parameters": [
+                                {"type": "text", "text": p_nom},
+                                {"type": "text", "text": fecha_legible}
+                            ]
+                        }
+                    ]
+
+                    try:
                         res_wa = await wa_client.send_template(
                             to_phone=tel_norm,
-                            template_name="entrega_estudio_oftalmologico_pdf",
-                            language_code="es_AR",
+                            template_name=template_name,
+                            language_code=lang_code,
                             components=components
                         )
-                    else:
-                        raise e_tpl
+                    except Exception as e_tpl:
+                        err_str = str(e_tpl)
+                        if "132001" in err_str and template_name != "entrega_estudio_oftalmologico_pdf":
+                            logger.warning(
+                                f"[NotificacionPrestadores] Plantilla '{template_name}' no aprobada aún en Meta (132001). "
+                                f"Aplicando fallback transitorio a 'entrega_estudio_oftalmologico_pdf' para garantizar entrega."
+                            )
+                            res_wa = await wa_client.send_template(
+                                to_phone=tel_norm,
+                                template_name="entrega_estudio_oftalmologico_pdf",
+                                language_code="es_AR",
+                                components=components
+                            )
+                        else:
+                            raise e_tpl
 
-                wamid = res_wa.get("wamid")
+                    wamid = res_wa.get("wamid")
+                    ahora_utc = datetime.now(timezone.utc).isoformat()
 
-                # Registrar auditoría exitosa
-                registrar_log_notificacion_prestador({
-                    "fecha_cirugia": fecha_cirugia,
-                    "fecha_corte": fecha_corte_str,
-                    "prestador_id": p_id,
-                    "prestador_nombre": p_nom,
-                    "telefono_destino": tel_norm,
-                    "cantidad_cirugias": len(cirugias),
-                    "roles_incluidos": roles,
-                    "estado": "ENVIADO",
-                    "meta_media_id": media_id,
-                    "meta_wamid": wamid,
-                    "pdf_sha256": pdf_sha,
-                    "turnos_snapshot": cirugias
-                })
+                    registrar_log_notificacion_prestador({
+                        "fecha_cirugia": fecha_cirugia,
+                        "fecha_corte": fecha_corte_str,
+                        "prestador_id": p_id,
+                        "prestador_nombre": p_nom,
+                        "telefono_destino": tel_norm,
+                        "cantidad_cirugias": len(cirugias),
+                        "roles_incluidos": roles,
+                        "estado": "ENVIADO",
+                        "wa_status": "sent",
+                        "wa_sent_at": ahora_utc,
+                        "meta_media_id": media_id,
+                        "meta_wamid": wamid,
+                        "pdf_sha256": pdf_sha,
+                        "turnos_snapshot": cirugias
+                    })
 
-                enviados += 1
-                detalles_envio.append({"prestador": p_nom, "estado": "ENVIADO", "wamid": wamid})
+                    enviados += 1
+                    detalles_envio.append({"prestador": p_nom, "estado": "ENVIADO", "wamid": wamid})
 
-            except Exception as e_send:
-                err_msg = str(e_send)
-                logger.error(f"[NotificacionPrestadores] Error al enviar agenda a {p_nom} ({p_tel}): {err_msg}")
-                registrar_log_notificacion_prestador({
-                    "fecha_cirugia": fecha_cirugia,
-                    "fecha_corte": fecha_corte_str,
-                    "prestador_id": p_id,
-                    "prestador_nombre": p_nom,
-                    "telefono_destino": p_tel,
-                    "cantidad_cirugias": len(cirugias),
-                    "roles_incluidos": roles,
-                    "estado": "ERROR_META",
-                    "error_detalle": err_msg[:500],
-                    "turnos_snapshot": cirugias
-                })
-                fallidos += 1
-                detalles_envio.append({"prestador": p_nom, "estado": "ERROR_META", "error": err_msg})
+                except Exception as e_send:
+                    err_msg = str(e_send)
+                    ahora_utc = datetime.now(timezone.utc).isoformat()
+                    logger.error(f"[NotificacionPrestadores] Error al enviar agenda a {p_nom} ({p_tel}): {err_msg}")
+                    registrar_log_notificacion_prestador({
+                        "fecha_cirugia": fecha_cirugia,
+                        "fecha_corte": fecha_corte_str,
+                        "prestador_id": p_id,
+                        "prestador_nombre": p_nom,
+                        "telefono_destino": p_tel,
+                        "cantidad_cirugias": len(cirugias),
+                        "roles_incluidos": roles,
+                        "estado": "ERROR_META",
+                        "wa_status": "failed",
+                        "wa_failed_at": ahora_utc,
+                        "wa_error_message": err_msg[:500],
+                        "error_detalle": err_msg[:500],
+                        "turnos_snapshot": cirugias
+                    })
+                    fallidos += 1
+                    detalles_envio.append({"prestador": p_nom, "estado": "ERROR_META", "error": err_msg})
+        finally:
+            await wa_client.close()
 
         return {
             "success": True,

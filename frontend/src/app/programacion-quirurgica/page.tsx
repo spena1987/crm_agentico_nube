@@ -312,6 +312,10 @@ function ProgramacionQuirurgicaContent() {
       if (paramAsesoriaId && !modalAbierto) {
         const caso = listaConfirmados.find((c) => c.id === paramAsesoriaId)
         if (caso) {
+          const fSug = caso.fecha_sugerida_pendiente || caso.fecha_sugerida || caso.fecha_definitiva_cirugia
+          if (fSug && /^\d{4}-\d{2}-\d{2}/.test(String(fSug))) {
+            setFechaSeleccionada(String(fSug).slice(0, 10))
+          }
           setCasoConfirmadoSeleccionado(caso)
           setModalAbierto(true)
         } else {
@@ -423,6 +427,10 @@ function ProgramacionQuirurgicaContent() {
   }
 
   const handleAgendarCasoConfirmado = (caso: any) => {
+    const fSug = caso?.fecha_sugerida_pendiente || caso?.fecha_sugerida || caso?.fecha_definitiva_cirugia
+    if (fSug && /^\d{4}-\d{2}-\d{2}/.test(String(fSug))) {
+      setFechaSeleccionada(String(fSug).slice(0, 10))
+    }
     setCasoConfirmadoSeleccionado(caso)
     setTurnoSeleccionado(null)
     setSlotClickData(null)

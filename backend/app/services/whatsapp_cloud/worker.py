@@ -154,6 +154,7 @@ async def handle_status_update(status_dict: Dict[str, Any], phone_number_id: Opt
     """
     wamid = status_dict.get("id")
     clean_phone_id = str(phone_number_id or "").strip()
+    est_id = ""
     try:
         from app.services.whatsapp_cloud.client import (
             get_whatsapp_cloud_credentials,
@@ -169,7 +170,11 @@ async def handle_status_update(status_dict: Dict[str, Any], phone_number_id: Opt
         line1_id = str(line1_phone_id or "").strip()
         est_id = str(est_phone_id or "").strip()
         optica_id = str(optica_phone_id or "").strip()
+    except Exception as cred_err:
+        logger.warning(f"[Worker Status Security] Error cargando credenciales WABA para allowlist: {cred_err}")
+        return
 
+    try:
         # 0. Verificación específica de Línea 3 (Óptica Vortix)
         if optica_id and clean_phone_id == optica_id:
             await handle_optica_line_status_update(status_dict, clean_phone_id)
@@ -178,14 +183,14 @@ async def handle_status_update(status_dict: Dict[str, Any], phone_number_id: Opt
             handled_optica = await handle_optica_line_status_update(status_dict, clean_phone_id, only_if_exists=True)
             if handled_optica:
                 return
-
-        # 1. Allowlist estricto para status updates si viene phone_number_id
-        allowlist = {pid for pid in (line1_id, est_id) if pid}
-        if clean_phone_id and clean_phone_id not in allowlist:
-            logger.debug(f"[Worker Status Security] phone_number_id='{clean_phone_id}' desconocido para status update. Descartando (Fail-Closed).")
-            return
     except Exception as opt_st_err:
         logger.debug(f"[Worker Status Óptica] Aviso verificando status de óptica: {opt_st_err}")
+
+    # 1. Allowlist estricto fail-closed fuera del try/except de Óptica
+    allowlist = {pid for pid in (line1_id, est_id) if pid}
+    if not clean_phone_id or clean_phone_id not in allowlist:
+        logger.debug(f"[Worker Status Security] phone_number_id='{clean_phone_id}' ausente o desconocido para status update. Descartando (Fail-Closed).")
+        return
 
     status_name = status_dict.get("status")  # sent, delivered, read, failed
     timestamp_epoch = status_dict.get("timestamp")
@@ -313,6 +318,31 @@ async def handle_status_update(status_dict: Dict[str, Any], phone_number_id: Opt
             )
         except Exception as enc_sync_err:
             logger.debug(f"[Worker Status Encuestas] Error sincronizando encuestas_envios para wamid={wamid}: {enc_sync_err}")
+
+        # 5. Sincronizar estado en notificaciones_prestadores_logs (Agendas Quirúrgicas en Línea Estudios)
+        if est_id and clean_phone_id == est_id and wamid:
+            try:
+                from app.db import actualizar_estado_wa_log_prestador
+                notif_err_code = None
+                notif_err_msg = None
+                if status_name == "failed":
+                    errs = status_dict.get("errors") or [{}]
+                    first_err = errs[0] if errs else {}
+                    notif_err_code = first_err.get("code")
+                    notif_err_msg = (
+                        first_err.get("message")
+                        or first_err.get("title")
+                        or (first_err.get("error_data") or {}).get("details")
+                    )
+                actualizar_estado_wa_log_prestador(
+                    wamid=wamid,
+                    status_name=status_name,
+                    dt_event=dt_event,
+                    error_code=str(notif_err_code) if notif_err_code is not None else None,
+                    error_message=notif_err_msg,
+                )
+            except Exception as notif_sync_err:
+                logger.debug(f"[Worker Status Agendas] Error sincronizando notificaciones_prestadores_logs para wamid={wamid}: {notif_sync_err}")
 
 
 _ESTUDIOS_AUTOREPLY_CACHE: Dict[str, float] = {}

@@ -30,6 +30,7 @@ import {
 
 import type { AsesoriaCasoPipeline } from '@/app/pipeline-quirurgico/page'
 import { formatDateArg } from '@/lib/dateUtils'
+import PipelineTurnosYBadges from '@/components/pipeline/PipelineTurnosYBadges'
 
 interface ColumnaInfo {
   id: string
@@ -396,26 +397,33 @@ export default function VistaVerticalPipeline({
                           {/* COLUMNA 3: FECHAS & CHECKLIST PREQUIRÚRGICO (25.0% de ancho) */}
                           {/* ==================================================================== */}
                           <div className="min-w-0 space-y-1.5 border-b md:border-b-0 md:border-r border-[var(--border)] pb-3 md:pb-0 md:pr-3 overflow-hidden">
-                            {/* Fecha de Cirugía */}
-                            <div className="text-xs">
-                              {caso.fecha_definitiva_cirugia ? (
-                                <div className="flex items-center gap-1.5 text-cyan-300 font-mono font-bold bg-cyan-950/40 px-2 py-1 rounded border border-cyan-500/30 truncate">
-                                  <CalendarClock size={13} className="shrink-0 text-cyan-400" />
-                                  <span className="truncate">Definitiva: {formatDateArg(caso.fecha_definitiva_cirugia)}</span>
-                                  {caso.turno_quirofano_info?.hora && (
-                                    <span className="text-[10px] text-gray-400 font-normal shrink-0">
-                                      ({caso.turno_quirofano_info.hora}hs)
-                                    </span>
-                                  )}
-                                </div>
-                              ) : caso.fecha_probable_cirugia ? (
-                                <div className="flex items-center gap-1.5 text-gray-300 font-mono text-[11px] truncate">
-                                  <Calendar size={13} className="shrink-0 text-amber-400" />
-                                  <span className="truncate">Probable: {formatDateArg(caso.fecha_probable_cirugia)}</span>
-                                </div>
-                              ) : (
-                                <span className="text-gray-500 text-[11px] italic">Sin fecha quirúrgica pautada</span>
+                            {/* Fecha de Cirugía y Turnos Activos */}
+                            <div className="text-xs space-y-1.5">
+                              {(!caso.turnos_activos || caso.turnos_activos.length === 0) && (
+                                caso.fecha_definitiva_cirugia ? (
+                                  <div className="flex items-center gap-1.5 text-cyan-300 font-mono font-bold bg-cyan-950/40 px-2 py-1 rounded border border-cyan-500/30 truncate">
+                                    <CalendarClock size={13} className="shrink-0 text-cyan-400" />
+                                    <span className="truncate">Definitiva: {formatDateArg(caso.fecha_definitiva_cirugia)}</span>
+                                  </div>
+                                ) : caso.fecha_probable_cirugia ? (
+                                  <div className="flex items-center gap-1.5 text-gray-300 font-mono text-[11px] truncate">
+                                    <Calendar size={13} className="shrink-0 text-amber-400" />
+                                    <span className="truncate">Probable: {formatDateArg(caso.fecha_probable_cirugia)}</span>
+                                  </div>
+                                ) : (
+                                  <span className="text-gray-500 text-[11px] italic">Sin fecha quirúrgica pautada</span>
+                                )
                               )}
+                              <PipelineTurnosYBadges
+                                casoId={caso.id}
+                                pacienteId={caso.paciente_id}
+                                estado={caso.estado}
+                                turnosActivos={caso.turnos_activos}
+                                programacionBilateralEstado={caso.programacion_bilateral_estado}
+                                ojosOperados={caso.ojos_operados}
+                                presupuestoAprobado={caso.presupuesto_aprobado}
+                                compact
+                              />
                             </div>
 
                             {/* Mini Checklist de Preparación y Consentimiento Oficial */}

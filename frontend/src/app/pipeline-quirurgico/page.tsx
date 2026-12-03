@@ -43,6 +43,7 @@ import ModalEnviarConsentimientoWhatsApp from '@/components/ModalEnviarConsentim
 import ModalCerrarCasoQuirurgico from '@/components/ModalCerrarCasoQuirurgico'
 import ModalIndicacionesMedicasCaso from '@/components/quirofano/ModalIndicacionesMedicasCaso'
 import { ModalAnaliticaCausasQuirurgicas } from '@/components/pipeline/ModalAnaliticaCausasQuirurgicas'
+import PipelineTurnosYBadges, { TurnoActivo } from '@/components/pipeline/PipelineTurnosYBadges'
 import RecepcionPacientesDia from '@/components/pipeline/RecepcionPacientesDia'
 import VistaVerticalPipeline from '@/components/pipeline/VistaVerticalPipeline'
 import ModalQuickRecontacto from '@/components/asesoria/ModalQuickRecontacto'
@@ -92,6 +93,11 @@ export interface AsesoriaCasoPipeline {
     quirofano_nombre?: string
     checks_adicionales?: any
   }
+  turnos_activos?: TurnoActivo[]
+  turnos_operados?: TurnoActivo[]
+  programacion_bilateral_estado?: 'completo' | 'parcial' | 'sin_turnos'
+  ojos_operados?: string[]
+  presupuesto_aprobado?: boolean
   es_critico?: boolean
   checklist_prequirurgico?: any
   recordatorio_qx?: {
@@ -170,14 +176,14 @@ const ETAPAS_COLUMNAS_ACTIVAS = [
   {
     id: 'confirmado',
     titulo: '4. Confirmados',
-    subtitulo: 'Cirugía confirmada (Pendiente Qx)',
+    subtitulo: 'Listos para agendar / Fecha acordada (Pendiente Qx)',
     colorHeader: 'bg-emerald-600/10 text-emerald-300 border-emerald-500/30',
     colorDot: 'bg-emerald-400'
   },
   {
     id: 'programado',
     titulo: '5. Programados Qx',
-    subtitulo: 'Fecha y sala de quirófano asignada',
+    subtitulo: 'Turno real asignado en Quirófano (sala y horario)',
     colorHeader: 'bg-cyan-600/10 text-cyan-300 border-cyan-500/30',
     colorDot: 'bg-cyan-400'
   }
@@ -1622,7 +1628,7 @@ export default function PipelineQuirurgicoPage() {
                                 )}
                               </div>
 
-                              {(caso.fecha_definitiva_cirugia || caso.fecha_probable_cirugia) && (
+                              {(!caso.turnos_activos || caso.turnos_activos.length === 0) && (caso.fecha_definitiva_cirugia || caso.fecha_probable_cirugia) && (
                                 <div className="flex items-center gap-1 text-gray-400 text-[10px] font-mono">
                                   <Calendar size={11} className="text-amber-400 shrink-0" />
                                   <span className="truncate">
@@ -1632,6 +1638,16 @@ export default function PipelineQuirurgicoPage() {
                                   </span>
                                 </div>
                               )}
+                              <PipelineTurnosYBadges
+                                casoId={caso.id}
+                                pacienteId={caso.paciente_id}
+                                estado={caso.estado}
+                                turnosActivos={caso.turnos_activos}
+                                programacionBilateralEstado={caso.programacion_bilateral_estado}
+                                ojosOperados={caso.ojos_operados}
+                                presupuestoAprobado={caso.presupuesto_aprobado}
+                                compact
+                              />
                             </div>
 
                             {/* Próxima Acción Programada con Fecha y Semáforo */}
