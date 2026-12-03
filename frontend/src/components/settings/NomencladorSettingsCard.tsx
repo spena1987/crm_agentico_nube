@@ -401,11 +401,25 @@ export default function NomencladorSettingsCard() {
       if (!res.ok) return
       const data = await res.json()
       const nextMap: Record<string, { habilitar_d1: boolean; habilitar_d30: boolean }> = {}
-      for (const item of data.items || []) {
-        if (item.practica_codigo) {
-          nextMap[item.practica_codigo] = {
-            habilitar_d1: Boolean(item.habilitar_d1),
-            habilitar_d30: Boolean(item.habilitar_d30),
+      const rawItems = data?.items
+      if (Array.isArray(rawItems)) {
+        for (const item of rawItems) {
+          const cod = String(item?.practica_codigo || '').trim()
+          if (cod) {
+            nextMap[cod] = {
+              habilitar_d1: Boolean(item.habilitar_d1),
+              habilitar_d30: Boolean(item.habilitar_d30),
+            }
+          }
+        }
+      } else if (rawItems && typeof rawItems === 'object') {
+        for (const [rawCod, val] of Object.entries(rawItems as Record<string, any>)) {
+          const cod = String(rawCod || '').trim()
+          if (cod && val && typeof val === 'object') {
+            nextMap[cod] = {
+              habilitar_d1: Boolean(val.habilitar_d1),
+              habilitar_d30: Boolean(val.habilitar_d30),
+            }
           }
         }
       }
@@ -420,16 +434,18 @@ export default function NomencladorSettingsCard() {
     nextD1: boolean,
     nextD30: boolean
   ) => {
-    const prev = encuestasPracticasMap[codigo] || { habilitar_d1: false, habilitar_d30: false }
+    const cod = String(codigo || '').trim()
+    if (!cod) return
+    const prev = encuestasPracticasMap[cod] || { habilitar_d1: false, habilitar_d30: false }
     const updated = { habilitar_d1: nextD1, habilitar_d30: nextD30 }
-    setEncuestasPracticasMap((m) => ({ ...m, [codigo]: updated }))
-    setEncuestasSavingCodigo(codigo)
+    setEncuestasPracticasMap((m) => ({ ...m, [cod]: updated }))
+    setEncuestasSavingCodigo(cod)
     try {
       const res = await apiFetch('/api/encuestas/practicas-codigo', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          practica_codigo: codigo,
+          practica_codigo: cod,
           habilitar_d1: updated.habilitar_d1,
           habilitar_d30: updated.habilitar_d30,
         }),
@@ -439,7 +455,7 @@ export default function NomencladorSettingsCard() {
         throw new Error(errData.detail || 'Error al guardar toggle de encuesta')
       }
     } catch (err: any) {
-      setEncuestasPracticasMap((m) => ({ ...m, [codigo]: prev }))
+      setEncuestasPracticasMap((m) => ({ ...m, [cod]: prev }))
       setFeedback({ tipo: 'error', texto: err?.message || 'Error guardando configuración de encuesta.' })
     } finally {
       setEncuestasSavingCodigo(null)
@@ -1945,10 +1961,10 @@ export default function NomencladorSettingsCard() {
                                 </span>
                               ) : null}
                               <EncuestaPracticaToggles
-                                codigo={p.codigo}
-                                habilitarD1={Boolean(encuestasPracticasMap[p.codigo]?.habilitar_d1)}
-                                habilitarD30={Boolean(encuestasPracticasMap[p.codigo]?.habilitar_d30)}
-                                disabled={encuestasSavingCodigo === p.codigo}
+                                codigo={p.codigo.trim()}
+                                habilitarD1={Boolean(encuestasPracticasMap[p.codigo.trim()]?.habilitar_d1)}
+                                habilitarD30={Boolean(encuestasPracticasMap[p.codigo.trim()]?.habilitar_d30)}
+                                disabled={encuestasSavingCodigo === p.codigo.trim()}
                                 onToggle={handleToggleEncuestaPractica}
                               />
                             </div>
