@@ -112,9 +112,17 @@ async def receive_webhook_event(
     """
     raw_body = await request.body()
     app_secret = get_whatsapp_app_secret()
+    allow_unverified = os.getenv("ALLOW_UNVERIFIED_META_WEBHOOK", "").strip().lower() in ("1", "true", "yes")
 
-    # Validar firma sólo si app_secret está configurado en el entorno o BD
-    if app_secret:
+    # Fail-closed por defecto: exigir secreto HMAC configurado salvo bypass explícito de desarrollo
+    if not app_secret:
+        if not allow_unverified:
+            logger.error("[Meta Security] Webhook rechazado (fail-closed): META_WA_APP_SECRET no configurado.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Webhook signature verification secret is not configured."
+            )
+    else:
         if not verify_meta_signature(app_secret, raw_body, x_hub_signature_256):
             logger.warning("[Meta Security] Payload rechazado: firma HMAC-SHA256 inválida.")
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid HMAC signature")

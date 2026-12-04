@@ -1,6 +1,7 @@
 import os
 import asyncio
 import logging
+import uuid
 from typing import Optional, Dict, Any, Tuple
 from fastapi import Request, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -105,6 +106,14 @@ def decode_supabase_jwt(token: str) -> Dict[str, Any]:
                 algorithms=["HS256"],
                 options={"verify_aud": False}
             )
+            jwt_role = str(payload.get("role") or "").strip().lower()
+            jwt_sub = str(payload.get("sub") or "").strip()
+            if jwt_role == "anon" or not jwt_sub:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Se requiere una sesión de usuario autenticada; no se permiten tokens anónimos.",
+                    headers={"WWW-Authenticate": "Bearer"}
+                )
             # Guardar en caché si el token es válido
             exp = payload.get("exp") or (ahora_ts + 300)
             _AUTH_TOKEN_CACHE[token] = (payload, min(float(exp), ahora_ts + 300))
@@ -116,11 +125,12 @@ def decode_supabase_jwt(token: str) -> Dict[str, Any]:
                 detail="La sesión o token de acceso ha expirado. Inicia sesión nuevamente.", 
                 headers={"WWW-Authenticate": "Bearer"}
             )
+        except HTTPException:
+            raise
         except jwt.InvalidTokenError as e:
             logger.warning(f"Error de firma en token JWT local: {e}. Intentando fallback...")
 
     # Inspección de claims no verificados antes de contactar a Supabase Auth
-    # Evita llamar a /auth/v1/user cuando el token es del rol 'anon' (lo cual siempre arroja 403)
     unverified: Dict[str, Any] = {}
     try:
         unverified = jwt.decode(token, options={"verify_signature": False})
@@ -128,72 +138,71 @@ def decode_supabase_jwt(token: str) -> Dict[str, Any]:
         logger.warning(f"Error al inspeccionar token: {parse_err}")
 
     token_role = str(unverified.get("role") or "").lower()
-    project_ref = os.getenv("SUPABASE_URL", "").replace("https://", "").replace(".supabase.co", "").strip()
-    token_ref = unverified.get("ref") or ""
-    token_iss = unverified.get("iss") or ""
 
-    is_project_token = (
-        (token_iss == "supabase" and (not project_ref or token_ref == project_ref)) or
-        (bool(project_ref) and project_ref in token_iss) or
-        ("supabase.co" in token_iss and unverified.get("aud") in ("authenticated", "anon"))
-    )
-
-    # Si es un token anon del proyecto, no intentar get_user (arrojaría 403 Forbidden garantizado)
-    if is_project_token and token_role == "anon":
-        exp = unverified.get("exp")
-        if exp and exp < ahora_ts:
-            raise HTTPException(status_code=401, detail="El token anon de acceso ha expirado.")
-        return unverified
+    # Rechazar tokens anónimos explícitamente (nunca bypass de autenticación con anon key)
+    if token_role == "anon":
+        raise HTTPException(
+            status_code=401,
+            detail="Se requiere una sesión de usuario autenticada; no se permiten tokens anónimos.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
 
     # 3. Fallback: Verificación remota contra la API de Supabase Auth SOLO para usuarios autenticados
-    if token_role != "anon":
-        # Primero verificar exp del JWT para no llamar a Supabase Auth si ya expiró
-        exp = unverified.get("exp")
-        if exp and exp < ahora_ts:
-            _AUTH_INVALID_TOKEN_CACHE[token] = ahora_ts + 60
-            _prune_auth_caches(ahora_ts)
-            raise HTTPException(
-                status_code=401, 
-                detail="La sesión o token de acceso ha expirado. Inicia sesión nuevamente.", 
-                headers={"WWW-Authenticate": "Bearer"}
-            )
+    exp = unverified.get("exp")
+    if exp and exp < ahora_ts:
+        _AUTH_INVALID_TOKEN_CACHE[token] = ahora_ts + 60
+        _prune_auth_caches(ahora_ts)
+        raise HTTPException(
+            status_code=401, 
+            detail="La sesión o token de acceso ha expirado. Inicia sesión nuevamente.", 
+            headers={"WWW-Authenticate": "Bearer"}
+        )
 
-        try:
-            from app.db import supabase
-            if supabase:
-                res = supabase.auth.get_user(token)
-                if res and res.user:
-                    verified_payload = {
-                        "sub": res.user.id,
-                        "email": res.user.email,
-                        "role": res.user.role or "authenticated"
-                    }
-                    _AUTH_TOKEN_CACHE[token] = (verified_payload, ahora_ts + 300)
-                    _prune_auth_caches(ahora_ts)
-                    return verified_payload
-        except Exception as api_err:
-            logger.debug(f"Verificación remota get_user no aplicable o falló: {api_err}")
-            # Cachear el rechazo por 60 segundos para evitar llamadas repetitivas /auth/v1/user en polling
-            _AUTH_INVALID_TOKEN_CACHE[token] = ahora_ts + 60
-            _prune_auth_caches(ahora_ts)
-            raise HTTPException(
-                status_code=401,
-                detail="El token o sesión de usuario no es válido o fue revocado. Inicia sesión nuevamente.",
-                headers={"WWW-Authenticate": "Bearer"}
-            )
-
-    # 4. Fallback de confianza para tokens emitidos por la instancia
-    if is_project_token:
-        exp = unverified.get("exp")
-        if exp and exp < ahora_ts:
-            raise HTTPException(status_code=401, detail="El token de acceso ha expirado.")
-        return unverified
+    try:
+        from app.db import supabase
+        if supabase:
+            res = supabase.auth.get_user(token)
+            if res and res.user:
+                verified_payload = {
+                    "sub": res.user.id,
+                    "email": res.user.email,
+                    "role": res.user.role or "authenticated"
+                }
+                _AUTH_TOKEN_CACHE[token] = (verified_payload, ahora_ts + 300)
+                _prune_auth_caches(ahora_ts)
+                return verified_payload
+    except Exception as api_err:
+        logger.debug(f"Verificación remota get_user no aplicable o falló: {api_err}")
+        # Cachear el rechazo por 60 segundos para evitar llamadas repetitivas /auth/v1/user en polling
+        _AUTH_INVALID_TOKEN_CACHE[token] = ahora_ts + 60
+        _prune_auth_caches(ahora_ts)
+        raise HTTPException(
+            status_code=401,
+            detail="El token o sesión de usuario no es válido o fue revocado. Inicia sesión nuevamente.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
 
     raise HTTPException(
         status_code=401,
-        detail="Token de autenticación inválido o no reconocido por el servidor.",
+        detail="No se pudo verificar la autenticidad del token de sesión.",
         headers={"WWW-Authenticate": "Bearer"}
     )
+
+
+def get_authenticated_user_id(request: Request) -> str:
+    """
+    Extrae el UUID (`sub`) del usuario autenticado inyectado por AuthSecurityMiddleware.
+    Falla cerrado con 401 si no existe sesión verificada.
+    """
+    user_state = getattr(request.state, "user", None) or {}
+    uid = str(user_state.get("sub") or user_state.get("id") or "").strip()
+    if not uid:
+        raise HTTPException(
+            status_code=401,
+            detail="Se requiere una sesión de usuario autenticada.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+    return uid
 
 
 async def get_current_user(
@@ -305,6 +314,14 @@ def require_any_module_permission(checks: list[tuple[str, str]]):
         from app.db import supabase
         if not supabase:
             raise HTTPException(status_code=500, detail="Base de datos no disponible para verificar permisos.")
+
+        try:
+            uuid.UUID(str(uid))
+        except ValueError:
+            raise HTTPException(
+                status_code=403,
+                detail="Identificador de usuario inválido para verificación de permisos."
+            )
 
         try:
             prof_q = (

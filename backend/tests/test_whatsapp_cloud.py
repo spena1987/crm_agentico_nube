@@ -147,6 +147,16 @@ def test_fastapi_webhook_handshake_invalid_token():
     assert response.status_code == 403
 
 
+def test_webhook_fail_closed_when_app_secret_missing():
+    with patch("app.services.whatsapp_cloud.router.get_whatsapp_app_secret", return_value=""), \
+         patch.dict(os.environ, {"ALLOW_UNVERIFIED_META_WEBHOOK": ""}, clear=False):
+        response = client.post(
+            "/api/whatsapp/cloud/webhook",
+            json={"entry": []}
+        )
+        assert response.status_code == 503
+
+
 @pytest.mark.asyncio
 async def test_handle_inbound_text_message_resilience():
     from app.services.whatsapp_cloud.worker import handle_inbound_message

@@ -87,14 +87,9 @@ export async function getAuthHeaders(customHeaders: HeadersInit = {}): Promise<R
 
     if (session?.access_token) {
       headers['Authorization'] = `Bearer ${session.access_token}`
-    } else if (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
-      headers['Authorization'] = `Bearer ${process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY}`
     }
   } catch (err) {
     console.warn('No se pudo recuperar token de sesión para la petición API:', err)
-    if (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) {
-      headers['Authorization'] = `Bearer ${process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY}`
-    }
   }
 
   return headers
@@ -214,9 +209,6 @@ if (typeof window !== 'undefined' && !(window as any).__MEDCRM_FETCH_INTERCEPTOR
           token = session?.access_token || null
         } catch {
           // ignore
-        }
-        if (!token) {
-          token = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || null
         }
 
         if (token) {

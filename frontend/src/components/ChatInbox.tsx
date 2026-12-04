@@ -183,6 +183,8 @@ const formatMessageSnippet = (content?: string | null): string => {
 export default function ChatInbox() {
   const { user } = useAuth()
   const currentUserId = user?.id
+  const currentUserIdRef = useRef<string | undefined>(currentUserId)
+  currentUserIdRef.current = currentUserId
   const [conversaciones, setConversaciones] = useState<Conversacion[]>([])
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null)
   const [mensajes, setMensajes] = useState<Mensaje[]>([])
@@ -211,6 +213,8 @@ export default function ChatInbox() {
 
   // Operadores disponibles y gestión de traspasos
   const [operadores, setOperadores] = useState<OperadorAsignado[]>([])
+  const operadoresRef = useRef<OperadorAsignado[]>([])
+  operadoresRef.current = operadores
   const [cargandoOperadores, setCargandoOperadores] = useState(false)
   const [showDerivarModal, setShowDerivarModal] = useState(false)
   const [derivarUsuarioId, setDerivarUsuarioId] = useState('')
@@ -218,6 +222,45 @@ export default function ChatInbox() {
   const [derivando, setDerivando] = useState(false)
   const [tomandoCaso, setTomandoCaso] = useState(false)
   const [finalizandoCaso, setFinalizandoCaso] = useState(false)
+  const [inboxToast, setInboxToast] = useState<string | null>(null)
+  const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const showInboxToast = useCallback((msg: string) => {
+    setInboxToast(msg)
+    if (toastTimeoutRef.current) {
+      clearTimeout(toastTimeoutRef.current)
+    }
+    toastTimeoutRef.current = setTimeout(() => {
+      setInboxToast(null)
+    }, 3500)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (toastTimeoutRef.current) {
+        clearTimeout(toastTimeoutRef.current)
+      }
+    }
+  }, [])
+
+  const resolveOperadorAsignado = useCallback(
+    (usuarioId?: string | null, currentObj?: OperadorAsignado | null): OperadorAsignado | null => {
+      if (!usuarioId) return null
+      if (currentObj && currentObj.id === usuarioId && currentObj.nombre_completo && currentObj.nombre_completo !== 'Operador asignado') {
+        return currentObj
+      }
+      const found = operadoresRef.current.find((op) => op.id === usuarioId)
+      if (found) return found
+      if (currentObj && currentObj.id === usuarioId) return currentObj
+      return {
+        id: usuarioId,
+        nombre_completo: 'Operador asignado',
+        email: '',
+        avatar_url: null
+      }
+    },
+    []
+  )
 
   // Nombre del usuario actual (prioriza el perfil de operadores cargado)
   const currentUserName = useMemo(() => {
@@ -599,6 +642,22 @@ export default function ChatInbox() {
   const paramTelefono = searchParams ? searchParams.get('telefono') : null
   const paramMensaje = searchParams ? (searchParams.get('mensaje') || searchParams.get('texto')) : null
 
+  const refreshMetricas = useCallback(async () => {
+    try {
+      const activeUserId = currentUserIdRef.current
+      const metricsUrl = activeUserId
+        ? `/api/conversaciones/metricas?usuario_id=${encodeURIComponent(activeUserId)}`
+        : '/api/conversaciones/metricas'
+      const resMetricas = await apiFetch(metricsUrl, { cache: 'no-store' })
+      if (resMetricas.ok) {
+        const mData = await resMetricas.json()
+        if (mData && typeof mData.total_activas === 'number') {
+          setMetricasGlobales(mData)
+        }
+      }
+    } catch (e) {}
+  }, [])
+
   const fetchConversaciones = async (isBackground = false) => {
     try {
       if (!isBackground && conversacionesRef.current.length === 0) {
@@ -607,8 +666,9 @@ export default function ChatInbox() {
       let convs: Conversacion[] = []
       
       try {
-        const metricsUrl = currentUserId
-          ? `/api/conversaciones/metricas?usuario_id=${encodeURIComponent(currentUserId)}`
+        const activeUserId = currentUserIdRef.current
+        const metricsUrl = activeUserId
+          ? `/api/conversaciones/metricas?usuario_id=${encodeURIComponent(activeUserId)}`
           : '/api/conversaciones/metricas'
         const [resActivas, resArchivadas, resMetricas] = await Promise.all([
           apiFetch('/api/conversaciones?incluir_archivadas=false&limit=1000&offset=0', { cache: 'no-store' }),
@@ -651,6 +711,8 @@ export default function ChatInbox() {
             bot_disabled,
             archivada,
             agente_asignado_codigo,
+            asignado_a_usuario_id,
+            estado_gestion,
             ultimo_mensaje,
             ultimo_mensaje_at,
             updated_at,
@@ -663,7 +725,10 @@ export default function ChatInbox() {
           .range(0, 999)
         
         if (!error && data) {
-          convs = (data as unknown as Conversacion[]) || []
+          convs = ((data as unknown as Conversacion[]) || []).map((c) => ({
+            ...c,
+            asignado_a: resolveOperadorAsignado(c.asignado_a_usuario_id, c.asignado_a)
+          }))
         }
       }
 
@@ -871,6 +936,13 @@ export default function ChatInbox() {
       window.removeEventListener('focus', onFocus)
     }
   }, [])
+
+  // Re-sincronizar métricas y conversaciones una vez que currentUserId esté resuelto (evita stale closure en 0)
+  useEffect(() => {
+    if (currentUserId) {
+      fetchConversaciones(true)
+    }
+  }, [currentUserId])
 
   // Control inteligente de posición de scroll
   const handleScroll = () => {
@@ -1091,16 +1163,26 @@ export default function ChatInbox() {
         { event: 'UPDATE', schema: 'public', table: 'conversaciones' },
         (payload) => {
           const updatedConv = payload.new as Conversacion
+          let shouldRefreshMetrics = false
           setConversaciones((prevConvs) => 
             prevConvs.map((conv) => {
               if (conv.id === updatedConv.id) {
                 const isCurrentActive = conv.id === selectedConvIdRef.current
+                if (
+                  conv.asignado_a_usuario_id !== updatedConv.asignado_a_usuario_id ||
+                  conv.archivada !== updatedConv.archivada ||
+                  conv.estado_gestion !== updatedConv.estado_gestion
+                ) {
+                  shouldRefreshMetrics = true
+                }
                 return {
                   ...conv,
                   bot_disabled: updatedConv.bot_disabled,
                   archivada: updatedConv.archivada,
                   asignado_a_usuario_id: updatedConv.asignado_a_usuario_id,
+                  asignado_a: resolveOperadorAsignado(updatedConv.asignado_a_usuario_id, conv.asignado_a),
                   estado_gestion: updatedConv.estado_gestion,
+                  metadata_json: updatedConv.metadata_json !== undefined ? updatedConv.metadata_json : conv.metadata_json,
                   ultimo_mensaje: updatedConv.ultimo_mensaje !== undefined ? updatedConv.ultimo_mensaje : conv.ultimo_mensaje,
                   ultimo_mensaje_at: updatedConv.ultimo_mensaje_at || conv.ultimo_mensaje_at,
                   updated_at: updatedConv.updated_at,
@@ -1110,6 +1192,9 @@ export default function ChatInbox() {
               return conv
             })
           )
+          if (shouldRefreshMetrics) {
+            refreshMetricas()
+          }
         }
       )
       .subscribe()
@@ -1225,6 +1310,12 @@ export default function ChatInbox() {
       })
       const data = await res.json()
       if (res.ok && data.success) {
+        const operadorLocal = resolveOperadorAsignado(user.id, {
+          id: user.id,
+          nombre_completo: userName,
+          email: user.email || '',
+          avatar_url: null
+        })
         setConversaciones((prev) =>
           prev.map((c) =>
             c.id === selectedConvId
@@ -1233,16 +1324,17 @@ export default function ChatInbox() {
                   asignado_a_usuario_id: user.id,
                   estado_gestion: 'EN_GESTION',
                   bot_disabled: true,
-                  asignado_a: {
-                    id: user.id,
-                    nombre_completo: userName,
-                    email: user.email || '',
-                    avatar_url: null
-                  }
+                  archivada: false,
+                  asignado_a: operadorLocal
                 }
               : c
           )
         )
+        if (activeTab === 'sin_asignar' || activeTab === 'bot') {
+          setActiveTab('mis_chats')
+        }
+        showInboxToast('Caso tomado y movido a Mis Chats')
+        refreshMetricas()
         fetchMensajes(selectedConvId)
       } else {
         alert(data.detail || 'No se pudo tomar la conversación.')
@@ -1286,6 +1378,7 @@ export default function ChatInbox() {
         setShowDerivarModal(false)
         setDerivarNota('')
         setDerivarUsuarioId('')
+        const nowIso = new Date().toISOString()
         setConversaciones((prev) =>
           prev.map((c) =>
             c.id === selectedConvId
@@ -1294,6 +1387,8 @@ export default function ChatInbox() {
                   asignado_a_usuario_id: derivarUsuarioId,
                   estado_gestion: 'EN_GESTION',
                   bot_disabled: true,
+                  archivada: false,
+                  ultimo_mensaje_at: nowIso,
                   asignado_a: destinoOp
                     ? {
                         id: destinoOp.id,
@@ -1311,6 +1406,8 @@ export default function ChatInbox() {
               : c
           )
         )
+        showInboxToast(`Caso derivado a ${destinoNombre}`)
+        refreshMetricas()
         fetchMensajes(selectedConvId)
       } else {
         alert(data.detail || 'No se pudo derivar la conversación.')
@@ -1355,6 +1452,8 @@ export default function ChatInbox() {
               : c
           )
         )
+        showInboxToast('Atención finalizada y archivada')
+        refreshMetricas()
         fetchMensajes(selectedConvId)
       } else {
         alert(data.detail || 'No se pudo finalizar la conversación.')
@@ -2217,10 +2316,16 @@ export default function ChatInbox() {
   return (
     <div 
       ref={containerRef}
-      className={`flex flex-1 h-full min-h-0 border border-slate-800 rounded-2xl overflow-hidden bg-[#0a101d] shadow-2xl w-full text-slate-100 min-w-0 ${
+      className={`relative flex flex-1 h-full min-h-0 border border-slate-800 rounded-2xl overflow-hidden bg-[#0a101d] shadow-2xl w-full text-slate-100 min-w-0 ${
         isResizing ? 'select-none cursor-col-resize' : ''
       }`}
     >
+      {inboxToast && (
+        <div className="absolute top-3 right-3 z-50 px-3.5 py-2 rounded-xl bg-emerald-950/95 border border-emerald-500/60 text-emerald-100 text-xs font-semibold shadow-xl flex items-center gap-2 pointer-events-none">
+          <CheckCircle2 size={14} className="text-emerald-400 shrink-0" />
+          <span>{inboxToast}</span>
+        </div>
+      )}
       
       {/* 1. Panel de Conversaciones (Izquierda) con Ancho Ajustable */}
       <div 
@@ -2600,16 +2705,25 @@ export default function ChatInbox() {
                             <AlertTriangle size={9} className="shrink-0 fill-white" /> URGENCIA QX
                           </span>
                         )}
-                        {conv.asignado_a ? (
-                          <span className="text-[9px] font-medium px-1.5 py-0.2 rounded bg-indigo-950/90 text-indigo-300 border border-indigo-700/60 flex items-center gap-1 max-w-[95px] truncate" title={`Asignado a: ${conv.asignado_a.nombre_completo}`}>
-                            <UserCheck size={9} className="shrink-0 text-indigo-400" />
-                            <span className="truncate">{conv.asignado_a.nombre_completo.split(' ')[0]}</span>
-                          </span>
-                        ) : (isDerivado || conv.estado_gestion === 'SIN_ASIGNAR') && !isArchivada ? (
-                          <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60 flex items-center gap-0.5" title="En espera de asignación">
-                            <UserPlus size={9} className="shrink-0 text-amber-400" /> Espera
-                          </span>
-                        ) : null}
+                        {(() => {
+                          const operadorTarjeta = resolveOperadorAsignado(conv.asignado_a_usuario_id, conv.asignado_a)
+                          if (operadorTarjeta) {
+                            return (
+                              <span className="text-[9px] font-medium px-1.5 py-0.2 rounded bg-indigo-950/90 text-indigo-300 border border-indigo-700/60 flex items-center gap-1 max-w-[95px] truncate" title={`Asignado a: ${operadorTarjeta.nombre_completo}`}>
+                                <UserCheck size={9} className="shrink-0 text-indigo-400" />
+                                <span className="truncate">{operadorTarjeta.nombre_completo.split(' ')[0]}</span>
+                              </span>
+                            )
+                          }
+                          if ((isDerivado || conv.estado_gestion === 'SIN_ASIGNAR') && !isArchivada) {
+                            return (
+                              <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-amber-950/80 text-amber-300 border border-amber-800/60 flex items-center gap-0.5" title="En espera de asignación">
+                                <UserPlus size={9} className="shrink-0 text-amber-400" /> Espera
+                              </span>
+                            )
+                          }
+                          return null
+                        })()}
 
                         {isArchivada ? (
                           <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 border border-slate-700/60">
@@ -2700,10 +2814,10 @@ export default function ChatInbox() {
           <div className="flex-1 flex flex-col bg-[#090e1a] min-w-0 min-h-0">
             
             {/* Header del Chat Activo */}
-            <div className="p-2.5 sm:p-3 border-b border-slate-800 bg-[#101b33] flex items-center justify-between gap-2 shadow-xs shrink-0">
+            <div className="p-2.5 sm:p-3 border-b border-slate-800 bg-[#101b33] flex flex-wrap items-center justify-between gap-x-2 gap-y-2 shadow-xs shrink-0">
               
               {/* Info del Paciente y Navegación Móvil */}
-              <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+              <div className="flex items-center gap-2 sm:gap-3 min-w-[220px] flex-1">
                 {/* Botón Volver a la Lista de Chats (Solo Móvil / Tablet < lg) */}
                 <button
                   type="button"
@@ -2782,23 +2896,32 @@ export default function ChatInbox() {
                     )}
 
                     {/* Badge de Operador Asignado */}
-                    {selectedConv.asignado_a ? (
-                      <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-semibold bg-indigo-950/80 text-indigo-300 border border-indigo-700/60 shrink-0" title={`Asignado a: ${selectedConv.asignado_a.email}`}>
-                        <UserCheck size={10} className="text-indigo-400" />
-                        <span>{selectedConv.asignado_a.nombre_completo}</span>
-                      </span>
-                    ) : !selectedConv.archivada ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-bold bg-amber-950/80 text-amber-300 border border-amber-800/60 shrink-0">
-                        <UserPlus size={10} className="text-amber-400" />
-                        <span>Sin Asignar</span>
-                      </span>
-                    ) : null}
+                    {(() => {
+                      const operadorHeader = resolveOperadorAsignado(selectedConv.asignado_a_usuario_id, selectedConv.asignado_a)
+                      if (operadorHeader) {
+                        return (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-semibold bg-indigo-950/80 text-indigo-300 border border-indigo-700/60 shrink-0" title={operadorHeader.email ? `Asignado a: ${operadorHeader.email}` : `Asignado a: ${operadorHeader.nombre_completo}`}>
+                            <UserCheck size={10} className="text-indigo-400" />
+                            <span>{operadorHeader.nombre_completo}</span>
+                          </span>
+                        )
+                      }
+                      if (!selectedConv.archivada) {
+                        return (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-bold bg-amber-950/80 text-amber-300 border border-amber-800/60 shrink-0">
+                            <UserPlus size={10} className="text-amber-400" />
+                            <span>Sin Asignar</span>
+                          </span>
+                        )
+                      }
+                      return null
+                    })()}
                   </div>
                 </div>
               </div>
 
               {/* Acciones Rápidas y Menú de la Cabecera */}
-              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap justify-end shrink-0 max-w-full">
                 {/* Botón Tomar Conversación */}
                 {(!selectedConv.asignado_a_usuario_id || selectedConv.asignado_a_usuario_id !== currentUserId) && !selectedConv.archivada && (
                   <button
@@ -3060,8 +3183,34 @@ export default function ChatInbox() {
                           const isOperator = msg.emisor === 'operador'
                           const isBot = msg.emisor === 'bot'
                           const isSystem = msg.metadata_json?.sistema === true
-                          const isInternal = Boolean(msg.metadata_json?.is_internal_note || msg.metadata_json?.tipo === 'nota_interna')
+                          const tipoEvento = String(msg.metadata_json?.tipo_evento || '')
+                          const isAuditEvent = ['ASIGNACION_TOMADA', 'DERIVACION_INTERNA', 'CASO_FINALIZADO'].includes(tipoEvento)
+                          const isInternal = !isAuditEvent && Boolean(
+                            msg.metadata_json?.is_internal_note ||
+                            msg.metadata_json?.es_nota_interna ||
+                            msg.metadata_json?.tipo === 'nota_interna'
+                          )
                           const fullDateTooltip = formatFullDateTimeTooltip(msg.created_at)
+
+                          if (isAuditEvent) {
+                            return (
+                              <div key={msg.id} className="flex justify-center my-2 px-2">
+                                <div
+                                  className="max-w-lg w-fit rounded-xl px-3.5 py-2 bg-indigo-950/50 border border-indigo-500/35 text-indigo-100 text-[11px] shadow-xs flex flex-col items-center gap-1 text-center"
+                                  title={fullDateTooltip}
+                                >
+                                  <div className="flex items-center gap-1.5 text-[9.5px] font-bold uppercase tracking-wider text-indigo-300/90">
+                                    <Lock size={11} className="text-indigo-400 shrink-0" />
+                                    <span>Evento interno del equipo · No enviado al paciente</span>
+                                    <span className="font-mono text-indigo-300/70">
+                                      · {new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                                    </span>
+                                  </div>
+                                  <span className="text-slate-100 leading-snug">{msg.contenido}</span>
+                                </div>
+                              </div>
+                            )
+                          }
 
                           if (isSystem) {
                             return (
@@ -3208,13 +3357,8 @@ export default function ChatInbox() {
                                 {/* Micro-badge translúcido en la esquina inferior del sticker */}
                                 <div className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-full bg-black/60 backdrop-blur-xs text-white text-[9.5px] flex items-center gap-1 shadow-sm select-none">
                                   <span title={fullDateTooltip} className="cursor-help">{new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                                  {isOperator || isBot ? (
+                                  {(isOperator || isBot) && (
                                     <DeliveryStatusIcon status={msg.metadata_json?.delivery_status || 'enviado'} />
-                                  ) : (
-                                    <DeliveryStatusIcon 
-                                      status={msg.metadata_json?.leido_por_operador ? 'leido' : 'entregado'} 
-                                      isPatientMessage={true} 
-                                    />
                                   )}
                                 </div>
                               </div>
@@ -3309,13 +3453,8 @@ export default function ChatInbox() {
                                   {!hasText && (
                                     <div className="absolute bottom-1.5 right-1.5 z-10 px-1.5 py-0.5 rounded-full bg-black/60 backdrop-blur-xs text-white text-[9.5px] flex items-center gap-1 shadow-sm select-none">
                                       <span title={fullDateTooltip} className="cursor-help">{new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                                      {isOperator || isBot ? (
+                                      {(isOperator || isBot) && (
                                         <DeliveryStatusIcon status={msg.metadata_json?.delivery_status || 'enviado'} />
-                                      ) : (
-                                        <DeliveryStatusIcon 
-                                          status={msg.metadata_json?.leido_por_operador ? 'leido' : 'entregado'} 
-                                          isPatientMessage={true} 
-                                        />
                                       )}
                                     </div>
                                   )}
@@ -3372,13 +3511,8 @@ export default function ChatInbox() {
                                   )}
                                   <span className="inline-flex items-center gap-1 float-right ml-2.5 mt-0.5 select-none align-bottom text-[10px] opacity-85 leading-none">
                                     <span title={fullDateTooltip} className="cursor-help">{new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-                                    {isOperator || isBot ? (
+                                    {(isOperator || isBot) && (
                                       <DeliveryStatusIcon status={msg.metadata_json?.delivery_status || 'enviado'} />
-                                    ) : (
-                                      <DeliveryStatusIcon 
-                                        status={msg.metadata_json?.leido_por_operador ? 'leido' : 'entregado'} 
-                                        isPatientMessage={true} 
-                                      />
                                     )}
                                   </span>
                                 </div>

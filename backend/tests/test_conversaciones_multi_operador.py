@@ -3,7 +3,18 @@ import jwt
 import pytest
 from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
-from app.main import app
+from app.main import app, _dep_chat_read, _dep_chat_write, _dep_chat_delete, _dep_wa_admin
+
+
+@pytest.fixture(autouse=True)
+def override_chat_rbac():
+    app.dependency_overrides[_dep_chat_read] = lambda: "Lucía Ramos"
+    app.dependency_overrides[_dep_chat_write] = lambda: "Lucía Ramos"
+    app.dependency_overrides[_dep_chat_delete] = lambda: "Lucía Ramos"
+    app.dependency_overrides[_dep_wa_admin] = lambda: "Lucía Ramos"
+    yield
+    for dep in (_dep_chat_read, _dep_chat_write, _dep_chat_delete, _dep_wa_admin):
+        app.dependency_overrides.pop(dep, None)
 
 def get_auth_headers():
     secret = os.environ.get('SUPABASE_JWT_SECRET', 'super-secret-jwt-key-for-test-2026-audit')
@@ -290,4 +301,149 @@ async def test_inbound_reapertura_conversacion_resuelta():
         assert upd_call_arg_b["estado_gestion"] == "SIN_ASIGNAR"
         assert upd_call_arg_b["bot_disabled"] is True
         assert upd_call_arg_b["metadata_json"]["modo_atencion"] == "humano"
+
+
+def test_tomar_derivar_y_finalizar_conversacion_notas_internas_y_bump():
+    """
+    Verifica en la capa DB:
+    - tomar_conversacion, derivar_conversacion y finalizar_conversacion insertan notas con
+      is_internal_note=True, es_nota_interna=True y tipo='nota_interna'.
+    - derivar_conversacion actualiza ultimo_mensaje_at, updated_at y unread_count >= 1
+      para garantizar visibilidad al operador destinatario.
+    """
+    from app.db import tomar_conversacion, derivar_conversacion, finalizar_conversacion
+
+    with patch("app.db.supabase") as mock_sb:
+        mock_conv = MagicMock()
+        mock_conv.select.return_value.eq.return_value.execute.return_value = MagicMock(
+            data=[{"metadata_json": {"algo": 1}, "unread_count": 0}]
+        )
+        mock_conv.update.return_value.eq.return_value.execute.return_value = MagicMock(
+            data=[{"id": "conv-1", "estado_gestion": "EN_GESTION"}]
+        )
+        mock_pc = MagicMock()
+        mock_pc.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[{}])
+        mock_msg = MagicMock()
+        mock_msg.insert.return_value.execute.return_value = MagicMock(data=[{"id": "m-1"}])
+
+        def table_router(tbl):
+            if tbl == "conversaciones":
+                return mock_conv
+            if tbl == "patient_conversations":
+                return mock_pc
+            if tbl == "mensajes":
+                return mock_msg
+            return MagicMock()
+
+        mock_sb.table.side_effect = table_router
+
+        # 1. Tomar conversación
+        tomar_conversacion("conv-1", "op-1", "Ana Manita")
+        nota_tomar = mock_msg.insert.call_args_list[-1][0][0]["metadata_json"]
+        assert nota_tomar["is_internal_note"] is True
+        assert nota_tomar["es_nota_interna"] is True
+        assert nota_tomar["tipo"] == "nota_interna"
+        assert nota_tomar["tipo_evento"] == "ASIGNACION_TOMADA"
+
+        # 2. Derivar conversación
+        derivar_conversacion("conv-1", "op-2", nota_traspaso="Revisar orden", origen_nombre="Lorena", destino_nombre="Ana")
+        upd_derivar = mock_conv.update.call_args_list[-1][0][0]
+        assert upd_derivar["asignado_a_usuario_id"] == "op-2"
+        assert upd_derivar["estado_gestion"] == "EN_GESTION"
+        assert upd_derivar["unread_count"] >= 1
+        assert bool(upd_derivar["ultimo_mensaje_at"])
+        assert bool(upd_derivar["updated_at"])
+        assert bool(upd_derivar["metadata_json"]["ultima_derivacion_at"])
+        assert upd_derivar["metadata_json"]["derivado_por_nombre"] == "Lorena"
+
+        nota_derivar = mock_msg.insert.call_args_list[-1][0][0]["metadata_json"]
+        assert nota_derivar["is_internal_note"] is True
+        assert nota_derivar["es_nota_interna"] is True
+        assert nota_derivar["tipo"] == "nota_interna"
+        assert nota_derivar["tipo_evento"] == "DERIVACION_INTERNA"
+
+        # 3. Finalizar conversación
+        finalizar_conversacion("conv-1", "Ana Manita")
+        nota_fin = mock_msg.insert.call_args_list[-1][0][0]["metadata_json"]
+        assert nota_fin["is_internal_note"] is True
+        assert nota_fin["es_nota_interna"] is True
+        assert nota_fin["tipo"] == "nota_interna"
+        assert nota_fin["tipo_evento"] == "CASO_FINALIZADO"
+
+
+def test_sin_permiso_chat_recibe_403_en_tomar_y_derivar():
+    """
+    Verifica que un usuario autenticado cuyo rol no posee permisos de módulo 'chat'
+    reciba HTTP 403 Forbidden en /tomar y /derivar.
+    """
+    for dep in (_dep_chat_read, _dep_chat_write, _dep_chat_delete, _dep_wa_admin):
+        app.dependency_overrides.pop(dep, None)
+
+    secret = os.environ.get('SUPABASE_JWT_SECRET', 'super-secret-jwt-key-for-test-2026-audit')
+    valid_uuid = "11111111-1111-1111-1111-111111111111"
+    token_uuid = jwt.encode(
+        {'sub': valid_uuid, 'email': 'limitado@clinica.com', 'role': 'authenticated', 'aud': 'authenticated', 'exp': 9999999999},
+        secret,
+        algorithm='HS256'
+    )
+    uuid_headers = {'Authorization': f'Bearer {token_uuid}'}
+
+    client = TestClient(app)
+    with patch("app.db.supabase") as mock_sb:
+        mock_prof = MagicMock()
+        mock_prof.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+            data=[{
+                "id": valid_uuid,
+                "nombre_completo": "Usuario Limitado",
+                "email": "limitado@clinica.com",
+                "activo": True,
+                "rol_id": "rol-sin-chat",
+                "roles": {"codigo": "tecnico", "nombre": "Técnico"}
+            }]
+        )
+        mock_perms = MagicMock()
+        mock_perms.select.return_value.eq.return_value.in_.return_value.in_.return_value.eq.return_value.execute.return_value = MagicMock(
+            data=[]
+        )
+
+        def table_router(tbl):
+            if tbl == "usuarios_perfil":
+                return mock_prof
+            if tbl == "rol_permisos":
+                return mock_perms
+            return MagicMock()
+
+        mock_sb.table.side_effect = table_router
+
+        res_tomar = client.post(
+            "/api/conversaciones/conv-100/tomar",
+            headers=uuid_headers,
+            json={"usuario_id": valid_uuid}
+        )
+        assert res_tomar.status_code == 403
+
+        res_derivar = client.post(
+            "/api/conversaciones/conv-100/derivar",
+            headers=uuid_headers,
+            json={"nuevo_usuario_id": "user-colleague-456"}
+        )
+        assert res_derivar.status_code == 403
+
+
+def test_tomar_conversacion_usa_identidad_jwt_e_ignora_body_suplantado():
+    """
+    Verifica que /tomar ignore un usuario_id distinto enviado en el body
+    y utilice exclusivamente el sub del JWT autenticado.
+    """
+    client = TestClient(app)
+    mock_conv = {"id": "conv-100", "asignado_a_usuario_id": "user-operator-123", "estado_gestion": "EN_GESTION"}
+    with patch("app.main.tomar_conversacion", return_value=mock_conv) as mock_tomar:
+        resp = client.post(
+            "/api/conversaciones/conv-100/tomar",
+            headers=get_auth_headers(),
+            json={"usuario_id": "otro-usuario-suplantado", "usuario_nombre": "Falso"}
+        )
+        assert resp.status_code == 200
+        mock_tomar.assert_called_once_with("conv-100", "user-operator-123", "Lucía Ramos")
+
 

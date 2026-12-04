@@ -27,7 +27,16 @@ os.environ["SUPABASE_JWT_SECRET"] = TEST_JWT_SECRET
 os.environ["WEBHOOK_SECRET"] = "test_webhook_token_123"
 
 import jwt as pyjwt
-from app.main import app
+from app.main import app, _dep_chat_read, _dep_chat_write, _dep_chat_delete, _dep_wa_admin
+
+
+@pytest.fixture(autouse=True)
+def override_chat_rbac():
+    for dep in (_dep_chat_read, _dep_chat_write, _dep_chat_delete, _dep_wa_admin):
+        app.dependency_overrides[dep] = lambda: "Operador Test"
+    yield
+    for dep in (_dep_chat_read, _dep_chat_write, _dep_chat_delete, _dep_wa_admin):
+        app.dependency_overrides.pop(dep, None)
 
 client = TestClient(app)
 

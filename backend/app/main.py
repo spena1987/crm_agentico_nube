@@ -480,7 +480,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-from app.auth import AuthSecurityMiddleware, verify_webhook_secret, get_optional_user, get_current_user, verificar_permiso_usuario, require_any_module_permission
+from app.auth import AuthSecurityMiddleware, verify_webhook_secret, get_optional_user, get_current_user, verificar_permiso_usuario, require_any_module_permission, get_authenticated_user_id
 
 # Configuración de CORS estricta y compatible con credenciales W3C (evita el error 'Failed to fetch')
 default_origins = [
@@ -948,8 +948,18 @@ def get_whatsapp_logs(limit: int = 40):
     """
     return {"logs": whatsapp_manager.get_logs(limit=limit)}
 
+_CHAT_READ_PERMS = [("chat", "ver"), ("historias-clinicas", "ver"), ("pacientes", "ver"), ("pipeline-quirurgico", "ver")]
+_CHAT_WRITE_PERMS = [("chat", "crear"), ("chat", "intervenir_bot"), ("historias-clinicas", "ver"), ("pacientes", "editar"), ("pipeline-quirurgico", "editar")]
+_CHAT_DELETE_PERMS = [("chat", "eliminar")]
+_WA_ADMIN_PERMS = [("ajustes", "ver_whatsapp"), ("ajustes", "editar")]
+
+_dep_chat_read = require_any_module_permission(_CHAT_READ_PERMS)
+_dep_chat_write = require_any_module_permission(_CHAT_WRITE_PERMS)
+_dep_chat_delete = require_any_module_permission(_CHAT_DELETE_PERMS)
+_dep_wa_admin = require_any_module_permission(_WA_ADMIN_PERMS)
+
 @app.post("/api/whatsapp/connect")
-def connect_whatsapp(force: bool = False):
+def connect_whatsapp(force: bool = False, _actor: str = Depends(_dep_wa_admin)):
     """
     Verifica y sincroniza la conexión con Meta WhatsApp Cloud API.
     """
@@ -957,7 +967,7 @@ def connect_whatsapp(force: bool = False):
     return {"success": True, "message": "Meta WhatsApp Cloud API operativa.", "status": whatsapp_manager.get_status()}
 
 @app.post("/api/whatsapp/logout")
-def logout_whatsapp():
+def logout_whatsapp(_actor: str = Depends(_dep_wa_admin)):
     """
     Cierra la sesión local de WhatsApp Cloud API.
     """
@@ -1137,6 +1147,7 @@ def get_conversaciones_api(
     solo_archivadas: Optional[bool] = Query(None),
     limit: int = Query(100, ge=1, le=2000),
     offset: int = Query(0, ge=0),
+    _actor: str = Depends(_dep_chat_read),
 ):
     """
     Retorna la lista de conversaciones activas (completas si incluir_archivadas=false)
@@ -1150,7 +1161,10 @@ def get_conversaciones_api(
     )
 
 @app.get("/api/conversaciones/metricas")
-def get_conversaciones_metricas_api(usuario_id: Optional[str] = Query(None)):
+def get_conversaciones_metricas_api(
+    usuario_id: Optional[str] = Query(None),
+    _actor: str = Depends(_dep_chat_read),
+):
     """
     Retorna los contadores en tiempo real para las pestañas de la bandeja de entrada:
     - Mis Chats y Mis No Leídos (si se proporciona usuario_id)
@@ -1163,7 +1177,7 @@ def get_conversaciones_metricas_api(usuario_id: Optional[str] = Query(None)):
     return obtener_metricas_conversaciones(usuario_id=usuario_id)
 
 @app.get("/api/conversaciones/operadores-activos")
-def get_operadores_activos_api():
+def get_operadores_activos_api(_actor: str = Depends(_dep_chat_read)):
     """
     Retorna la nómina de operadores activos del CRM para poblar el modal de derivación.
     """
@@ -1171,7 +1185,11 @@ def get_operadores_activos_api():
 
 
 @app.post("/api/conversaciones/iniciar-rapido")
-def iniciar_conversacion_rapida_api(payload: Dict[str, Any] = Body(...)):
+def iniciar_conversacion_rapida_api(
+    request: Request,
+    payload: Dict[str, Any] = Body(...),
+    actor_name: str = Depends(_dep_chat_write),
+):
     """
     Inicia o recupera una conversación de WhatsApp directamente desde el inbox.
     Soporta dos modalidades:
@@ -1181,14 +1199,15 @@ def iniciar_conversacion_rapida_api(payload: Dict[str, Any] = Body(...)):
     2. "telefono_directo": Permite iniciar conversación rápida inmediata con solo el número de celular
        y una referencia/nombre opcional, creando un registro de Lead / Contacto Rápido provisional en Supabase
        sin exigir ficha médica ni DNI de antemano.
-    Si se provee 'operador_id', autoasigna la conversación al operador y desactiva el bot.
+    Si se provee 'operador_id', autoasigna la conversación al operador autenticado y desactiva el bot.
     """
     if not supabase:
         raise HTTPException(status_code=500, detail="Base de datos Supabase no conectada.")
 
+    auth_uid = get_authenticated_user_id(request)
     modalidad = payload.get("modalidad", "telefono_directo")
-    operador_id = payload.get("operador_id")
-    operador_nombre = payload.get("operador_nombre")
+    operador_id = auth_uid if payload.get("operador_id") else None
+    operador_nombre = (actor_name or "").strip() or payload.get("operador_nombre")
     primer_mensaje = payload.get("primer_mensaje")
 
     paciente = None
@@ -1337,6 +1356,16 @@ def iniciar_conversacion_rapida_api(payload: Dict[str, Any] = Body(...)):
         conv_data = conv
         conv_data["pacientes"] = paciente
 
+    if isinstance(conv_data, dict) and conv_data.get("asignado_a_usuario_id") and not conv_data.get("asignado_a"):
+        try:
+            op_res = supabase.table("usuarios_perfil").select(
+                "id, nombre_completo, email, avatar_url, rol_id"
+            ).eq("id", conv_data["asignado_a_usuario_id"]).limit(1).execute()
+            if op_res.data:
+                conv_data["asignado_a"] = op_res.data[0]
+        except Exception as op_err:
+            logger.warning(f"No se pudo hidratar asignado_a en iniciar-rapido para {conv_id}: {op_err}")
+
     return {
         "success": True,
         "ya_existia": ya_existia,
@@ -1347,21 +1376,28 @@ def iniciar_conversacion_rapida_api(payload: Dict[str, Any] = Body(...)):
 
 
 @app.post("/api/conversaciones/{conversacion_id}/tomar")
-def tomar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Body(...)):
+def tomar_conversacion_api(
+    conversacion_id: str,
+    request: Request,
+    payload: Dict[str, Any] = Body(default={}),
+    actor_name: str = Depends(_dep_chat_write),
+):
     """
-    Autoasigna la conversación al operador logueado y desactiva el bot.
+    Autoasigna la conversación al operador logueado (identidad verificada desde JWT) y desactiva el bot.
     """
-    usuario_id = payload.get("usuario_id")
-    if not usuario_id:
-        raise HTTPException(status_code=400, detail="usuario_id es requerido para tomar la conversación.")
-    usuario_nombre = payload.get("usuario_nombre") or payload.get("nombre_operador")
+    usuario_id = get_authenticated_user_id(request)
+    usuario_nombre = (actor_name or "").strip() or payload.get("usuario_nombre") or payload.get("nombre_operador")
     res = tomar_conversacion(conversacion_id, usuario_id, usuario_nombre)
     if not res:
         raise HTTPException(status_code=404, detail="No se pudo autoasignar la conversación.")
     return {"success": True, "conversacion": res}
 
 @app.post("/api/conversaciones/{conversacion_id}/derivar")
-def derivar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Body(...)):
+def derivar_conversacion_api(
+    conversacion_id: str,
+    payload: Dict[str, Any] = Body(...),
+    actor_name: str = Depends(_dep_chat_write),
+):
     """
     Reasigna la conversación a otro operador con nota interna de traspaso.
     """
@@ -1369,7 +1405,7 @@ def derivar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Bod
     if not nuevo_usuario_id:
         raise HTTPException(status_code=400, detail="nuevo_usuario_id es requerido para derivar.")
     nota_traspaso = payload.get("nota_traspaso")
-    origen_nombre = payload.get("origen_nombre")
+    origen_nombre = (actor_name or "").strip() or payload.get("origen_nombre")
     destino_nombre = payload.get("destino_nombre")
     res = derivar_conversacion(
         conversacion_id=conversacion_id,
@@ -1383,24 +1419,32 @@ def derivar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Bod
     return {"success": True, "conversacion": res}
 
 @app.post("/api/conversaciones/{conversacion_id}/finalizar")
-def finalizar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Body(default={})):
+def finalizar_conversacion_api(
+    conversacion_id: str,
+    payload: Dict[str, Any] = Body(default={}),
+    actor_name: str = Depends(_dep_chat_write),
+):
     """
     Marca la conversación como resuelta, archiva el hilo y reactiva inmediatamente el Bot IA.
     """
-    usuario_nombre = payload.get("usuario_nombre")
+    usuario_nombre = (actor_name or "").strip() or payload.get("usuario_nombre")
     res = finalizar_conversacion(conversacion_id, usuario_nombre)
     if not res:
         raise HTTPException(status_code=404, detail="No se pudo finalizar la conversación.")
     return {"success": True, "conversacion": res}
 
 @app.post("/api/conversaciones/{conversacion_id}/resolver-urgencia")
-def resolver_urgencia_postquirurgica_api(conversacion_id: str, payload: Dict[str, Any] = Body(default={})):
+def resolver_urgencia_postquirurgica_api(
+    conversacion_id: str,
+    payload: Dict[str, Any] = Body(default={}),
+    actor_name: str = Depends(_dep_chat_write),
+):
     """
     Marca la alerta de urgencia postquirúrgica como atendida por el médico/operador,
     limpia el estado de alta prioridad y registra la auditoría clínica en los mensajes.
     """
     try:
-        usuario_nombre = payload.get("usuario_nombre") or "Médico Cirujano"
+        usuario_nombre = (actor_name or "").strip() or payload.get("usuario_nombre") or "Médico Cirujano"
         ahora_iso = datetime.now(timezone.utc).isoformat()
         
         # Leer metadata actual
@@ -1437,7 +1481,11 @@ def resolver_urgencia_postquirurgica_api(conversacion_id: str, payload: Dict[str
 
 
 @app.post("/api/conversaciones/{conversacion_id}/archivar")
-def archivar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Body(...)):
+def archivar_conversacion_api(
+    conversacion_id: str,
+    payload: Dict[str, Any] = Body(...),
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Marca una conversación como archivada / resuelta o la restaura a activa.
     """
@@ -1449,14 +1497,20 @@ def archivar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Bo
     return {"success": True, "conversacion": res}
 
 @app.get("/api/conversaciones/{conversacion_id}/mensajes")
-def get_mensajes_conversacion_api(conversacion_id: str):
+def get_mensajes_conversacion_api(
+    conversacion_id: str,
+    _actor: str = Depends(_dep_chat_read),
+):
     """
     Retorna todo el historial de mensajes de una conversación específica.
     """
     return obtener_mensajes_conversacion(conversacion_id)
 
 @app.post("/api/conversaciones/{conversacion_id}/leer")
-def marcar_conversacion_leida_api(conversacion_id: str):
+def marcar_conversacion_leida_api(
+    conversacion_id: str,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Marca los mensajes entrantes del paciente como leídos por el operador
     y emite el recibo de lectura (doble tilde azul) a WhatsApp.
@@ -1482,7 +1536,11 @@ class PresenceRequest(BaseModel):
     presence: str = "composing"  # "composing" o "paused"
 
 @app.post("/api/conversaciones/{conversacion_id}/presencia")
-def enviar_presencia_conversacion_api(conversacion_id: str, payload: PresenceRequest):
+def enviar_presencia_conversacion_api(
+    conversacion_id: str,
+    payload: PresenceRequest,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Emite el estado 'Escribiendo...' ('composing') o 'En pausa' ('paused') hacia WhatsApp
     mientras el operador redacta en la interfaz web del CRM.
@@ -1497,7 +1555,10 @@ def enviar_presencia_conversacion_api(conversacion_id: str, payload: PresenceReq
         return {"success": False, "error": str(e)}
 
 @app.post("/api/conversaciones/{conversacion_id}/marcar-no-leido")
-def marcar_conversacion_no_leida_api(conversacion_id: str):
+def marcar_conversacion_no_leida_api(
+    conversacion_id: str,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Marca una conversación como no leída por el operador para dejarla pendiente de atención.
     """
@@ -1522,7 +1583,11 @@ def marcar_conversacion_no_leida_api(conversacion_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/conversaciones/{conversacion_id}/fijar")
-def fijar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Body(...)):
+def fijar_conversacion_api(
+    conversacion_id: str,
+    payload: Dict[str, Any] = Body(...),
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Fija o desfija una conversación para que aparezca prioritariamente al tope de la lista.
     """
@@ -1547,7 +1612,10 @@ def fijar_conversacion_api(conversacion_id: str, payload: Dict[str, Any] = Body(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/conversaciones/{conversacion_id}")
-def eliminar_conversacion_api(conversacion_id: str):
+def eliminar_conversacion_api(
+    conversacion_id: str,
+    _actor: str = Depends(_dep_chat_delete),
+):
     """
     Elimina una conversación y sus mensajes asociados del CRM.
     """
@@ -1562,7 +1630,10 @@ def eliminar_conversacion_api(conversacion_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/mensajes/{mensaje_id}/transcribir")
-def transcribir_mensaje_api(mensaje_id: str):
+def transcribir_mensaje_api(
+    mensaje_id: str,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Transcribe un mensaje de audio bajo demanda utilizando Google Gemini Multimodal.
     Retorna el texto transcripto y lo almacena en metadata_json.transcripcion del mensaje.
@@ -1634,10 +1705,17 @@ def estadisticas_storage_api():
     return obtener_estadisticas_storage()
 
 @app.post("/api/whatsapp/send-message")
-def send_message_api(payload: SendMessageRequest):
+def send_message_api(
+    request: Request,
+    payload: SendMessageRequest,
+    actor_name: str = Depends(_dep_chat_write),
+):
     """
     Envía un mensaje de texto directamente al WhatsApp real del paciente o lo guarda como NOTA INTERNA privada del equipo.
     """
+    auth_uid = get_authenticated_user_id(request)
+    effective_user_id = auth_uid
+    effective_user_name = (actor_name or "").strip() or payload.usuario_nombre
     texto_final = (payload.mensaje or payload.message or "").strip()
     if not texto_final:
         raise HTTPException(status_code=400, detail="El contenido del mensaje no puede estar vacío.")
@@ -1645,12 +1723,12 @@ def send_message_api(payload: SendMessageRequest):
     # 1. NOTA INTERNA (Solo visible en el CRM, NUNCA se envía al paciente por WhatsApp)
     if payload.is_internal_note:
         logger.info(f"Registrando nota interna en conversación {payload.conversacion_id}")
-        autor_nombre = payload.usuario_nombre or "Operador Humano"
+        autor_nombre = effective_user_name or "Operador Humano"
         meta = {
             "is_internal_note": True,
             "tipo": "nota_interna",
             "autor": autor_nombre,
-            "operador_id": payload.usuario_id
+            "operador_id": effective_user_id
         }
         msg = guardar_mensaje(
             conversacion_id=payload.conversacion_id,
@@ -1660,13 +1738,13 @@ def send_message_api(payload: SendMessageRequest):
         )
 
         caso_autoasignado = False
-        if payload.conversacion_id and payload.usuario_id and supabase:
+        if payload.conversacion_id and effective_user_id and supabase:
             try:
                 c_check = supabase.table("conversaciones").select("asignado_a_usuario_id, estado_gestion").eq("id", payload.conversacion_id).execute()
                 if c_check.data:
                     c_row = c_check.data[0]
                     if not c_row.get("asignado_a_usuario_id") or c_row.get("estado_gestion") == "SIN_ASIGNAR":
-                        tomar_conversacion(payload.conversacion_id, payload.usuario_id, autor_nombre)
+                        tomar_conversacion(payload.conversacion_id, effective_user_id, autor_nombre)
                         caso_autoasignado = True
             except Exception as e_tomar:
                 logger.warning(f"Error al autoasignar conversación en nota interna: {e_tomar}")
@@ -1750,8 +1828,8 @@ def send_message_api(payload: SendMessageRequest):
         emisor="operador",
         quoted_message_id=payload.quoted_message_id,
         quoted_message_data=payload.quoted_message_data,
-        usuario_id=payload.usuario_id,
-        usuario_nombre=payload.usuario_nombre
+        usuario_id=effective_user_id,
+        usuario_nombre=effective_user_name
     )
     if "error" in result:
         raise HTTPException(status_code=400, detail=result["error"])
@@ -1775,8 +1853,8 @@ def send_message_api(payload: SendMessageRequest):
                 }
 
                 # Auto-asignación inteligente: Si no tiene operador asignado o está SIN_ASIGNAR, auto-asignar a quien respondió
-                if payload.usuario_id and (not conv_row.get("asignado_a_usuario_id") or conv_row.get("estado_gestion") == "SIN_ASIGNAR"):
-                    tomar_conversacion(conversacion_id, payload.usuario_id, payload.usuario_nombre)
+                if effective_user_id and (not conv_row.get("asignado_a_usuario_id") or conv_row.get("estado_gestion") == "SIN_ASIGNAR"):
+                    tomar_conversacion(conversacion_id, effective_user_id, effective_user_name)
                     caso_autoasignado = True
                 else:
                     if conv_row.get("archivada") or conv_row.get("estado_gestion") == "RESUELTO":
@@ -1791,7 +1869,10 @@ def send_message_api(payload: SendMessageRequest):
     return result
 
 @app.post("/api/whatsapp/forward-message")
-def forward_message_api(payload: ForwardMessageRequest):
+def forward_message_api(
+    payload: ForwardMessageRequest,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Reenvía un mensaje existente hacia una o varias conversaciones destino.
     Soporta texto libre y archivos multimedia (imágenes, documentos, audios).
@@ -2016,7 +2097,11 @@ def forward_message_api(payload: ForwardMessageRequest):
     }
 
 @app.post("/api/mensajes/{mensaje_id}/reaccionar")
-def reaccionar_mensaje_api(mensaje_id: str, payload: ReactMessageRequest):
+def reaccionar_mensaje_api(
+    mensaje_id: str,
+    payload: ReactMessageRequest,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Envía una reacción de emoji a un mensaje por WhatsApp y actualiza Supabase.
     """
@@ -2059,7 +2144,10 @@ def reaccionar_mensaje_api(mensaje_id: str, payload: ReactMessageRequest):
     return {"success": True, "reactions": reactions, "mensaje_id": mensaje_id}
 
 @app.delete("/api/mensajes/{mensaje_id}")
-def eliminar_mensaje_api(mensaje_id: str):
+def eliminar_mensaje_api(
+    mensaje_id: str,
+    _actor: str = Depends(_dep_chat_delete),
+):
     """
     Elimina un mensaje del chat en el CRM.
     Ignora IDs temporales optimistas (ej. temp_...) que aún no existen en Postgres.
@@ -2160,7 +2248,10 @@ def copilot_resumir_api(payload: CopilotResumirRequest):
     return {"success": True, "resumen": resumen}
 
 @app.post("/api/whatsapp/send-test")
-def send_test_message(payload: TestMessageRequest):
+def send_test_message(
+    payload: TestMessageRequest,
+    _actor: str = Depends(_dep_wa_admin),
+):
     """
     Envía un mensaje de prueba al teléfono indicado para verificar la conexión activa.
     """
@@ -2180,7 +2271,8 @@ async def send_media_api(
     conversacion_id: Optional[str] = Form(None),
     caption: Optional[str] = Form(""),
     usuario_id: Optional[str] = Form(None),
-    usuario_nombre: Optional[str] = Form(None)
+    usuario_nombre: Optional[str] = Form(None),
+    _actor: str = Depends(_dep_chat_write),
 ):
     """
     Envía un archivo multimedia (imagen, PDF, estudio médico) al WhatsApp del paciente
@@ -2819,7 +2911,11 @@ def simulate_agent_prompt(payload: AgentSimulatorRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.patch("/api/conversaciones/{conversacion_id}/agente")
-def assign_agent_to_conversation(conversacion_id: str, payload: AssignAgentConversationRequest):
+def assign_agent_to_conversation(
+    conversacion_id: str,
+    payload: AssignAgentConversationRequest,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Asigna manualmente un agente situacional a una conversación específica (o 'AUTO' para enrutamiento inteligente).
     """
@@ -2837,7 +2933,11 @@ def assign_agent_to_conversation(conversacion_id: str, payload: AssignAgentConve
 # ====================================================================
 
 @app.post("/api/conversaciones/{conversacion_id}/toggle-bot")
-def toggle_bot(conversacion_id: str, payload: ToggleBotRequest):
+def toggle_bot(
+    conversacion_id: str,
+    payload: ToggleBotRequest,
+    _actor: str = Depends(_dep_chat_write),
+):
     """
     Habilita o deshabilita la atención del bot automático en una conversación específica.
     """

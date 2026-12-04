@@ -127,3 +127,56 @@ def test_cors_headers_present_on_unauthorized_401():
     assert response.status_code == 401
     assert response.headers.get("access-control-allow-origin") == test_origin
 
+
+def test_anon_token_is_rejected_with_401():
+    """
+    Verifica que un token con role='anon' (tanto firmado como sin firma) sea rechazado con 401
+    y no pueda usarse como bypass de autenticación en rutas /api/*.
+    """
+    import base64
+    import json
+
+    anon_signed = generate_test_jwt(user_id="anon-user", email="anon@test.com", role="anon")
+    res_signed = client.get(
+        "/api/quirofanos",
+        headers={"Authorization": f"Bearer {anon_signed}"}
+    )
+    assert res_signed.status_code == 401
+
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()).rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"iss": "supabase", "role": "anon", "exp": 9999999999}).encode()
+    ).rstrip(b"=").decode()
+    anon_unsigned = f"{header}.{payload}.invalidsig"
+    res_unsigned = client.get(
+        "/api/quirofanos",
+        headers={"Authorization": f"Bearer {anon_unsigned}"}
+    )
+    assert res_unsigned.status_code == 401
+
+
+def test_forged_unsigned_project_token_is_rejected_with_401():
+    """
+    Verifica que un JWT forjado con iss='supabase' pero firma inválida o ausente
+    sea rechazado con 401 (sin fallback de confianza por claims no verificados).
+    """
+    import base64
+    import json
+
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()).rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(
+        json.dumps({
+            "iss": "supabase",
+            "aud": "authenticated",
+            "role": "authenticated",
+            "sub": "forged-admin-id",
+            "exp": 9999999999
+        }).encode()
+    ).rstrip(b"=").decode()
+    forged_token = f"{header}.{payload}.forgedsig"
+    res = client.get(
+        "/api/quirofanos",
+        headers={"Authorization": f"Bearer {forged_token}"}
+    )
+    assert res.status_code == 401
+

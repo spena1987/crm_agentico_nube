@@ -942,7 +942,9 @@ def tomar_conversacion(conversacion_id: str, usuario_id: str, usuario_nombre: Op
                 "emisor": "operador",
                 "contenido": f"🔒 Caso tomado por {nombre}. Atención humana personalizada en curso.",
                 "metadata_json": {
+                    "is_internal_note": True,
                     "es_nota_interna": True,
+                    "tipo": "nota_interna",
                     "tipo_evento": "ASIGNACION_TOMADA",
                     "operador_id": usuario_id,
                     "operador_nombre": nombre
@@ -971,20 +973,29 @@ def derivar_conversacion(
         return None
     try:
         c_meta = {}
+        prev_unread = 0
         try:
-            cur_conv = supabase.table("conversaciones").select("metadata_json").eq("id", conversacion_id).execute()
-            if cur_conv.data and cur_conv.data[0].get("metadata_json"):
-                c_meta = dict(cur_conv.data[0]["metadata_json"])
+            cur_conv = supabase.table("conversaciones").select("metadata_json, unread_count").eq("id", conversacion_id).execute()
+            if cur_conv.data:
+                if cur_conv.data[0].get("metadata_json"):
+                    c_meta = dict(cur_conv.data[0]["metadata_json"])
+                prev_unread = int(cur_conv.data[0].get("unread_count") or 0)
         except Exception:
             pass
+        now_iso = datetime.now(timezone.utc).isoformat()
         c_meta["modo_atencion"] = "humano"
         c_meta["bloqueo_humano_manual"] = True
+        c_meta["ultima_derivacion_at"] = now_iso
+        c_meta["derivado_por_nombre"] = origen_nombre or "Operador"
 
         payload = {
             "asignado_a_usuario_id": nuevo_usuario_id,
             "estado_gestion": "EN_GESTION",
             "bot_disabled": True,
             "archivada": False,
+            "updated_at": now_iso,
+            "ultimo_mensaje_at": now_iso,
+            "unread_count": max(1, int(prev_unread or 0)),
             "metadata_json": c_meta
         }
         res = supabase.table("conversaciones").update(payload).eq("id", conversacion_id).execute()
@@ -1011,7 +1022,9 @@ def derivar_conversacion(
                 "emisor": "operador",
                 "contenido": contenido_nota,
                 "metadata_json": {
+                    "is_internal_note": True,
                     "es_nota_interna": True,
+                    "tipo": "nota_interna",
                     "tipo_evento": "DERIVACION_INTERNA",
                     "origen_nombre": origen,
                     "destino_id": nuevo_usuario_id,
@@ -1074,7 +1087,9 @@ def finalizar_conversacion(conversacion_id: str, usuario_nombre: Optional[str] =
                 "emisor": "operador",
                 "contenido": f"✅ Atención finalizada por {nombre}. El Asistente Virtual Gemini ha sido reactivado para futuras consultas.",
                 "metadata_json": {
+                    "is_internal_note": True,
                     "es_nota_interna": True,
+                    "tipo": "nota_interna",
                     "tipo_evento": "CASO_FINALIZADO",
                     "operador_nombre": nombre
                 }
