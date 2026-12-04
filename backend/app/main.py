@@ -470,6 +470,11 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(cron_encuestas_satisfaccion())
     except Exception as e:
         logger.warning(f"Aviso al iniciar cron de encuestas de satisfacción: {e}")
+    try:
+        from app.services.whatsapp_cloud.inbox import cron_recuperacion_webhooks_whatsapp
+        asyncio.create_task(cron_recuperacion_webhooks_whatsapp())
+    except Exception as e:
+        logger.warning(f"Aviso al iniciar cron de recuperación de webhooks WhatsApp: {e}")
     yield
     logger.info("Deteniendo aplicación CRM Médico...")
 
@@ -974,6 +979,14 @@ def logout_whatsapp(_actor: str = Depends(_dep_wa_admin)):
     logger.info("Petición de reinicio de sesión de WhatsApp recibida")
     ok = whatsapp_manager.desconectar_y_logout()
     return {"success": True, "message": "Sesión restablecida correctamente."}
+
+@app.get("/api/whatsapp/cloud/webhook-inbox/stats")
+def get_whatsapp_webhook_inbox_stats(_actor: str = Depends(_dep_wa_admin)):
+    """
+    Retorna estadísticas operativas de la cola persistente de webhooks de Meta.
+    """
+    from app.services.whatsapp_cloud.inbox import get_webhook_inbox_stats
+    return {"success": True, "stats": get_webhook_inbox_stats()}
 
 class IncomingWebhookMessage(BaseModel):
     message_id: Optional[str] = None

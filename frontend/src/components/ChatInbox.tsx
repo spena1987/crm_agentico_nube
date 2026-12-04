@@ -75,6 +75,22 @@ import ModalSelectorPlantillasMeta from './chat/ModalSelectorPlantillasMeta'
 import ModalIniciarConversacionWhatsApp from './chat/ModalIniciarConversacionWhatsApp'
 import ModalBuscarGeclisa from './ModalBuscarGeclisa'
 import ModalReenviarMensaje from './chat/ModalReenviarMensaje'
+import ChatAuditEventPill from './chat/ChatAuditEventPill'
+import ChatActiveHeader from './chat/ChatActiveHeader'
+import {
+  OperadorAsignado,
+  Paciente,
+  Conversacion,
+  Mensaje,
+  WAStatus,
+  getPatient,
+  getInitials,
+  formatMessageSnippet,
+  isAuditEventMessage,
+  isInternalNoteMessage,
+} from './chat/chatTypes'
+export type { OperadorAsignado }
+export { getPatient }
 import { BACKEND_URL, apiFetch } from '@/lib/api'
 import { 
   getCalendarDayKey,
@@ -83,101 +99,8 @@ import {
   formatFullDateTimeTooltip 
 } from '@/lib/dateUtils'
 
-export interface OperadorAsignado {
-  id: string
-  nombre_completo: string
-  email: string
-  avatar_url?: string | null
-  rol_id?: string | null
-  roles?: {
-    id: string
-    codigo: string
-    nombre: string
-  } | null
-}
-
-interface Paciente {
-  id: string
-  telefono: string
-  nombre: string
-  email: string | null
-  geclisa_ficha_id?: number | null
-  dni?: string | null
-  obra_social?: string | null
-  plan_cobertura?: string | null
-  nro_hc?: string | null
-  nro_afiliado?: string | null
-  alertas_medicas?: string | null
-  direccion?: string | null
-}
-
-interface Conversacion {
-  id: string
-  paciente_id: string
-  bot_disabled: boolean
-  archivada?: boolean
-  agente_asignado_codigo?: string
-  asignado_a_usuario_id?: string | null
-  estado_gestion?: 'SIN_ASIGNAR' | 'EN_GESTION' | 'RESUELTO' | string | null
-  asignado_a?: OperadorAsignado | null
-  ultimo_mensaje: string | null
-  ultimo_mensaje_at?: string | null
-  updated_at: string
-  unread_count?: number
-  metadata_json?: any
-  pacientes: Paciente | Paciente[] | null
-  is_window_open?: boolean
-  window_expires_at?: string | null
-  window_remaining_minutes?: number
-  window_hours_left?: number
-  window_minutes_left?: number
-  last_inbound_at?: string | null
-  wa_chat_id?: string | null
-}
-
-interface Mensaje {
-  id: string
-  conversacion_id: string
-  emisor: 'paciente' | 'bot' | 'operador'
-  contenido: string
-  metadata_json: any
-  created_at: string
-}
-
-interface WAStatus {
-  status: string
-  is_logged_in: boolean
-}
-
-export const getPatient = (conv?: Conversacion | null): Paciente | null => {
-  if (!conv || !conv.pacientes) return null
-  if (Array.isArray(conv.pacientes)) {
-    return (conv.pacientes as Paciente[])[0] || null
-  }
-  return conv.pacientes as Paciente
-}
-
-const getInitials = (name?: string): string => {
-  if (!name) return 'P'
-  const parts = name.trim().split(' ')
-  if (parts.length >= 2) {
-    return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
-  }
-  return name.slice(0, 2).toUpperCase()
-}
-
 const formatTimestamp = (dateString?: string): string => {
   return formatWhatsAppListDate(dateString)
-}
-
-const formatMessageSnippet = (content?: string | null): string => {
-  if (!content) return 'Sin mensajes aún'
-  if (content.includes('[IMAGEN]') || content.includes('[IMAGE]')) return '📷 Foto adjunta'
-  if (content.includes('[DOCUMENTO]') || content.includes('[DOCUMENT]')) return '📄 Documento PDF'
-  if (content.includes('[AUDIO]')) return '🎤 Nota de voz'
-  if (content.includes('[VIDEO]')) return '🎥 Video'
-  if (content.includes('[STICKER]')) return '✨ Sticker'
-  return content
 }
 
 export default function ChatInbox() {
@@ -2814,303 +2737,53 @@ export default function ChatInbox() {
           <div className="flex-1 flex flex-col bg-[#090e1a] min-w-0 min-h-0">
             
             {/* Header del Chat Activo */}
-            <div className="p-2.5 sm:p-3 border-b border-slate-800 bg-[#101b33] flex flex-wrap items-center justify-between gap-x-2 gap-y-2 shadow-xs shrink-0">
-              
-              {/* Info del Paciente y Navegación Móvil */}
-              <div className="flex items-center gap-2 sm:gap-3 min-w-[220px] flex-1">
-                {/* Botón Volver a la Lista de Chats (Solo Móvil / Tablet < lg) */}
-                <button
-                  type="button"
-                  onClick={() => setSelectedConvId(null)}
-                  className="p-1.5 -ml-1 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800/80 lg:hidden flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-                  title="Volver a la lista de conversaciones"
-                >
-                  <ArrowLeft size={19} />
-                </button>
-
-                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-blue-950 text-blue-300 border border-blue-700/60 font-bold flex items-center justify-center text-xs sm:text-sm shrink-0 shadow-sm">
-                  {getInitials(currentPaciente?.nombre)}
-                </div>
-
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5 sm:gap-2">
-                    <h3 className="font-bold text-xs sm:text-sm truncate text-slate-100 max-w-[130px] sm:max-w-[200px] md:max-w-[280px]">
-                      {currentPaciente?.nombre || 'Paciente'}
-                    </h3>
-                    {currentPaciente?.id && (
-                      <>
-                        <button
-                          onClick={() => setSelectedPacienteHistoriaClinica(currentPaciente)}
-                          className="px-1.5 py-0.5 rounded-md bg-blue-950/80 border border-blue-700/50 text-[9.5px] sm:text-[10px] font-semibold text-blue-300 hover:text-white hover:bg-blue-900 transition-colors flex items-center gap-1 shrink-0 cursor-pointer"
-                          title="Ver Historia Clínica Completa"
-                        >
-                          <span>HC</span> <ExternalLink size={10} />
-                        </button>
-                        <a
-                          href={`/pacientes?id=${currentPaciente.id}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="hidden sm:inline-flex px-1.5 py-0.5 rounded-md bg-indigo-950/80 border border-indigo-700/50 text-[9.5px] sm:text-[10px] font-semibold text-indigo-300 hover:text-white hover:bg-indigo-900 transition-colors items-center gap-1 shrink-0 cursor-pointer"
-                          title="Abrir expediente completo en Módulo Pacientes (Nueva pestaña)"
-                        >
-                          <FolderOpen size={10} />
-                          <span>Expediente</span>
-                          <ExternalLink size={9} />
-                        </a>
-                      </>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap mt-0.5">
-                    <p className="text-[10.5px] sm:text-[11px] text-slate-400 flex items-center gap-1 shrink-0">
-                      <Phone size={10} className="text-slate-500" /> {currentPaciente?.telefono ? formatPhoneDisplay(currentPaciente.telefono) : 'Sin teléfono'}
-                    </p>
-
-                    {/* Badge Ventana de 24 Horas de Meta */}
-                    {metaWindow.isExpired ? (
-                      <button
-                        type="button"
-                        onClick={() => setShowTemplateModal(true)}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-bold bg-rose-950/80 text-rose-300 border border-rose-700/80 hover:bg-rose-900 transition-all cursor-pointer shadow-xs shrink-0"
-                        title="La ventana de 24h cerró. Haz clic para enviar una plantilla homologada de Meta."
-                      >
-                        <AlertCircle size={10} className="text-rose-400 shrink-0" />
-                        <span>Ventana 24h cerrada • Reabrir</span>
-                      </button>
-                    ) : metaWindow.isUrgent ? (
-                      <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-medium bg-amber-950/70 text-amber-300 border border-amber-800/70 shrink-0"
-                        title="Menos de 2 horas restantes para el cierre de la ventana."
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                        <span>24h: {metaWindow.hoursLeft}h {metaWindow.minutesLeft}m</span>
-                      </span>
-                    ) : (
-                      <span
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-medium bg-emerald-950/70 text-emerald-300 border border-emerald-800/70 shrink-0"
-                        title="Ventana de 24 horas de Meta abierta."
-                      >
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                        <span>24h activa ({metaWindow.hoursLeft}h {metaWindow.minutesLeft}m)</span>
-                      </span>
-                    )}
-
-                    {/* Badge de Operador Asignado */}
-                    {(() => {
-                      const operadorHeader = resolveOperadorAsignado(selectedConv.asignado_a_usuario_id, selectedConv.asignado_a)
-                      if (operadorHeader) {
-                        return (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-semibold bg-indigo-950/80 text-indigo-300 border border-indigo-700/60 shrink-0" title={operadorHeader.email ? `Asignado a: ${operadorHeader.email}` : `Asignado a: ${operadorHeader.nombre_completo}`}>
-                            <UserCheck size={10} className="text-indigo-400" />
-                            <span>{operadorHeader.nombre_completo}</span>
-                          </span>
-                        )
-                      }
-                      if (!selectedConv.archivada) {
-                        return (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-bold bg-amber-950/80 text-amber-300 border border-amber-800/60 shrink-0">
-                            <UserPlus size={10} className="text-amber-400" />
-                            <span>Sin Asignar</span>
-                          </span>
-                        )
-                      }
-                      return null
-                    })()}
-                  </div>
-                </div>
-              </div>
-
-              {/* Acciones Rápidas y Menú de la Cabecera */}
-              <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap justify-end shrink-0 max-w-full">
-                {/* Botón Tomar Conversación */}
-                {(!selectedConv.asignado_a_usuario_id || selectedConv.asignado_a_usuario_id !== currentUserId) && !selectedConv.archivada && (
-                  <button
-                    type="button"
-                    onClick={handleTomarConversacion}
-                    disabled={tomandoCaso}
-                    className="px-2 sm:px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1 sm:gap-1.5 transition-all shadow-sm shadow-blue-600/30 disabled:opacity-50 shrink-0 cursor-pointer"
-                    title="Asignarme este paciente para atenderlo de forma exclusiva"
-                  >
-                    <UserCheck size={13} />
-                    <span className="hidden md:inline">{tomandoCaso ? 'Tomando...' : 'Tomar Caso'}</span>
-                  </button>
-                )}
-
-                {/* Switch de Atención Humano / Copiloto / Autónomo */}
-                <ToggleHuman
-                  conversacionId={selectedConv.id}
-                  botDisabled={selectedConv.bot_disabled}
-                  modoAtencion={selectedConv.metadata_json?.modo_atencion}
-                  onToggle={(disabled) => {
-                    setConversaciones((prev) =>
-                      prev.map((c) => (c.id === selectedConv.id ? { ...c, bot_disabled: disabled } : c))
-                    )
-                  }}
-                  onModoChange={(modo) => {
-                    setConversaciones((prev) =>
-                      prev.map((c) =>
-                        c.id === selectedConv.id
-                          ? {
-                              ...c,
-                              bot_disabled: modo === 'humano',
-                              metadata_json: { ...c.metadata_json, modo_atencion: modo },
-                            }
-                          : c
-                      )
-                    )
-                  }}
-                />
-
-                {/* Toggle de Sidebar Ficha 360 */}
-                <button
-                  type="button"
-                  onClick={() => setShowPatientSidebar(!showPatientSidebar)}
-                  className={`px-2 sm:px-2.5 py-1.5 rounded-xl text-xs font-semibold transition-all border flex items-center gap-1.5 shrink-0 cursor-pointer ${
-                    showPatientSidebar
-                      ? 'bg-blue-600 text-white border-blue-500 shadow-sm shadow-blue-600/30'
-                      : 'text-slate-300 hover:text-white border-slate-700/80 hover:bg-slate-800/80 bg-[#131d35]'
-                  }`}
-                  title={showPatientSidebar ? "Ocultar Ficha 360°" : "Ver Ficha 360° del Paciente"}
-                >
-                  <ShieldCheck size={15} className={showPatientSidebar ? "text-white" : "text-blue-400"} />
-                  <span className="hidden xl:inline text-[11px]">Ficha 360°</span>
-                </button>
-
-                {/* Menú Desplegable '...' de Acciones Secundarias */}
-                <div className="relative" ref={headerMenuRef}>
-                  <button
-                    type="button"
-                    onClick={() => setShowHeaderMenu(!showHeaderMenu)}
-                    className={`p-1.5 rounded-xl text-xs transition-colors border shrink-0 cursor-pointer ${
-                      showHeaderMenu 
-                        ? 'bg-slate-700 text-white border-slate-600 shadow-sm' 
-                        : 'text-slate-400 hover:text-slate-200 border-slate-700/60 hover:bg-slate-800/60 bg-[#131d35]'
-                    }`}
-                    title="Más acciones de la conversación"
-                  >
-                    <MoreVertical size={16} />
-                  </button>
-
-                  {showHeaderMenu && (
-                    <div className="absolute right-0 mt-2 w-56 bg-[#131d35] border border-slate-700/80 rounded-2xl shadow-2xl py-1 z-30 text-xs animate-fadeIn divide-y divide-slate-800/80">
-                      <div className="px-1 py-1 space-y-0.5">
-                        {/* Resumir con IA */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowHeaderMenu(false)
-                            handleCopilotResumir()
-                          }}
-                          disabled={copilotLoading === 'resumir'}
-                          className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-purple-300 hover:bg-purple-950/50 hover:text-purple-200 transition-colors text-left disabled:opacity-50 cursor-pointer"
-                        >
-                          {copilotLoading === 'resumir' ? <Loader2 size={14} className="animate-spin text-purple-400 shrink-0" /> : <Sparkles size={14} className="text-purple-400 shrink-0" />}
-                          <div className="flex flex-col min-w-0">
-                            <span className="font-semibold text-[11.5px]">Resumir Chat con IA</span>
-                            <span className="text-[10px] text-slate-400">Resumen con Gemini</span>
-                          </div>
-                        </button>
-
-                        {/* Abrir Expediente del Paciente */}
-                        {currentPaciente?.id && (
-                          <a
-                            href={`/pacientes?id=${currentPaciente.id}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={() => setShowHeaderMenu(false)}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-blue-300 hover:bg-blue-950/50 hover:text-blue-200 transition-colors text-left cursor-pointer"
-                          >
-                            <FolderOpen size={14} className="text-blue-400 shrink-0" />
-                            <div className="flex flex-col min-w-0">
-                              <span className="font-semibold text-[11.5px] flex items-center gap-1">
-                                <span>Abrir Expediente</span>
-                                <ExternalLink size={10} className="text-blue-400" />
-                              </span>
-                              <span className="text-[10px] text-slate-400">Ver ficha en Módulo Pacientes</span>
-                            </div>
-                          </a>
-                        )}
-
-                        {/* Derivar Conversación */}
-                        {!selectedConv.archivada && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowHeaderMenu(false)
-                              handleOpenDerivarModal()
-                            }}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-indigo-300 hover:bg-indigo-950/50 hover:text-indigo-200 transition-colors text-left cursor-pointer"
-                          >
-                            <Share2 size={14} className="text-indigo-400 shrink-0" />
-                            <div className="flex flex-col min-w-0">
-                              <span className="font-semibold text-[11.5px]">Derivar Paciente</span>
-                              <span className="text-[10px] text-slate-400">Transferir a colega</span>
-                            </div>
-                          </button>
-                        )}
-
-                        {/* Alternar Modo Nota Interna */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowHeaderMenu(false)
-                            setIsInternalNote(!isInternalNote)
-                            setTimeout(() => messageInputRef.current?.focus(), 50)
-                          }}
-                          className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl transition-colors text-left cursor-pointer ${
-                            isInternalNote 
-                              ? 'bg-amber-950/50 text-amber-300' 
-                              : 'text-amber-400 hover:bg-amber-950/40 hover:text-amber-300'
-                          }`}
-                        >
-                          <Lock size={14} className="text-amber-400 shrink-0" />
-                          <div className="flex flex-col min-w-0">
-                            <span className="font-semibold text-[11.5px]">{isInternalNote ? 'Volver a WhatsApp' : 'Nota Interna Médica'}</span>
-                            <span className="text-[10px] text-slate-400">{isInternalNote ? 'Modo nota activo' : 'Privada para el equipo'}</span>
-                          </div>
-                        </button>
-                      </div>
-
-                      <div className="px-1 py-1">
-                        {/* Finalizar Atención o Reabrir */}
-                        {!selectedConv.archivada ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowHeaderMenu(false)
-                              handleFinalizarConversacion()
-                            }}
-                            disabled={finalizandoCaso}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-rose-300 hover:bg-rose-950/50 hover:text-rose-200 transition-colors text-left disabled:opacity-50 cursor-pointer"
-                          >
-                            <CheckCircle2 size={14} className="text-emerald-400 shrink-0" />
-                            <div className="flex flex-col min-w-0">
-                              <span className="font-semibold text-[11.5px]">{finalizandoCaso ? 'Finalizando...' : 'Finalizar Atención'}</span>
-                              <span className="text-[10px] text-slate-400">Archivar y reactivar bot</span>
-                            </div>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowHeaderMenu(false)
-                              handleToggleArchivar(selectedConv.id, true)
-                            }}
-                            className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-slate-300 hover:bg-slate-800 hover:text-slate-100 transition-colors text-left cursor-pointer"
-                          >
-                            <ArchiveRestore size={14} className="text-slate-400 shrink-0" />
-                            <div className="flex flex-col min-w-0">
-                              <span className="font-semibold text-[11.5px]">Reabrir Conversación</span>
-                              <span className="text-[10px] text-slate-400">Mover a activos</span>
-                            </div>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
+            <ChatActiveHeader
+              selectedConv={selectedConv}
+              currentPaciente={currentPaciente}
+              currentUserId={currentUserId}
+              operadorHeader={resolveOperadorAsignado(selectedConv.asignado_a_usuario_id, selectedConv.asignado_a)}
+              metaWindow={metaWindow}
+              tomandoCaso={tomandoCaso}
+              finalizandoCaso={finalizandoCaso}
+              copilotLoading={copilotLoading}
+              showPatientSidebar={showPatientSidebar}
+              showHeaderMenu={showHeaderMenu}
+              headerMenuRef={headerMenuRef}
+              isInternalNote={isInternalNote}
+              onBackMobile={() => setSelectedConvId(null)}
+              onOpenHistoriaClinica={(p) => setSelectedPacienteHistoriaClinica(p)}
+              onOpenTemplateModal={() => setShowTemplateModal(true)}
+              onTomarConversacion={handleTomarConversacion}
+              onBotToggle={(disabled) => {
+                setConversaciones((prev) =>
+                  prev.map((c) => (c.id === selectedConv.id ? { ...c, bot_disabled: disabled } : c))
+                )
+              }}
+              onModoChange={(modo) => {
+                setConversaciones((prev) =>
+                  prev.map((c) =>
+                    c.id === selectedConv.id
+                      ? {
+                          ...c,
+                          bot_disabled: modo === 'humano',
+                          metadata_json: { ...c.metadata_json, modo_atencion: modo },
+                        }
+                      : c
+                  )
+                )
+              }}
+              onTogglePatientSidebar={() => setShowPatientSidebar(!showPatientSidebar)}
+              onToggleHeaderMenu={() => setShowHeaderMenu(!showHeaderMenu)}
+              onCloseHeaderMenu={() => setShowHeaderMenu(false)}
+              onCopilotResumir={handleCopilotResumir}
+              onOpenDerivarModal={handleOpenDerivarModal}
+              onToggleInternalNote={() => {
+                setIsInternalNote(!isInternalNote)
+                setTimeout(() => messageInputRef.current?.focus(), 50)
+              }}
+              onFinalizarConversacion={handleFinalizarConversacion}
+              onReabrirConversacion={() => handleToggleArchivar(selectedConv.id, true)}
+            />
 
             {/* Banner Clínico de Alerta Quirúrgica */}
             {selectedConv.estado_gestion === 'URGENCIA_POSTQUIRURGICA' && (
@@ -3183,33 +2856,12 @@ export default function ChatInbox() {
                           const isOperator = msg.emisor === 'operador'
                           const isBot = msg.emisor === 'bot'
                           const isSystem = msg.metadata_json?.sistema === true
-                          const tipoEvento = String(msg.metadata_json?.tipo_evento || '')
-                          const isAuditEvent = ['ASIGNACION_TOMADA', 'DERIVACION_INTERNA', 'CASO_FINALIZADO'].includes(tipoEvento)
-                          const isInternal = !isAuditEvent && Boolean(
-                            msg.metadata_json?.is_internal_note ||
-                            msg.metadata_json?.es_nota_interna ||
-                            msg.metadata_json?.tipo === 'nota_interna'
-                          )
+                          const isAuditEvent = isAuditEventMessage(msg)
+                          const isInternal = isInternalNoteMessage(msg)
                           const fullDateTooltip = formatFullDateTimeTooltip(msg.created_at)
 
                           if (isAuditEvent) {
-                            return (
-                              <div key={msg.id} className="flex justify-center my-2 px-2">
-                                <div
-                                  className="max-w-lg w-fit rounded-xl px-3.5 py-2 bg-indigo-950/50 border border-indigo-500/35 text-indigo-100 text-[11px] shadow-xs flex flex-col items-center gap-1 text-center"
-                                  title={fullDateTooltip}
-                                >
-                                  <div className="flex items-center gap-1.5 text-[9.5px] font-bold uppercase tracking-wider text-indigo-300/90">
-                                    <Lock size={11} className="text-indigo-400 shrink-0" />
-                                    <span>Evento interno del equipo · No enviado al paciente</span>
-                                    <span className="font-mono text-indigo-300/70">
-                                      · {new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                                    </span>
-                                  </div>
-                                  <span className="text-slate-100 leading-snug">{msg.contenido}</span>
-                                </div>
-                              </div>
-                            )
+                            return <ChatAuditEventPill key={msg.id} msg={msg} fullDateTooltip={fullDateTooltip} />
                           }
 
                           if (isSystem) {

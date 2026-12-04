@@ -23,6 +23,7 @@ from app.services.whatsapp_cloud.client import (
     get_whatsapp_app_secret
 )
 from app.services.whatsapp_cloud.worker import process_meta_webhook_payload, record_outbound_audit_message
+from app.services.whatsapp_cloud.inbox import enqueue_webhook_event, process_inbox_event
 from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
 
 from app.services.whatsapp_cloud.templates import templates_router
@@ -133,8 +134,10 @@ async def receive_webhook_event(
         logger.error("[Meta Webhook] Error decodificando payload JSON.")
         return Response(content="INVALID_JSON", status_code=status.HTTP_400_BAD_REQUEST)
 
-    # Despachar al worker en segundo plano (asíncrono desacoplado)
-    background_tasks.add_task(process_meta_webhook_payload, payload)
+    # Persistir evento crudo en cola durable antes de responder 200 OK y despachar si no es duplicado
+    enq = enqueue_webhook_event(raw_body, payload)
+    if not enq.get("duplicate"):
+        background_tasks.add_task(process_inbox_event, enq.get("event_id"), payload)
 
     # Registro de auditoría inmediata en system_logs
     try:
