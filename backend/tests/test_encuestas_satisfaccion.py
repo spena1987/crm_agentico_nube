@@ -25,7 +25,7 @@ from app.services.whatsapp_cloud.client import InvalidParameterError, RateLimitE
 client = TestClient(app)
 
 
-def _make_jwt(sub: str = "user-uuid-1", role: str = "authenticated") -> str:
+def _make_jwt(sub: str = "00000000-0000-4000-8000-000000000099", role: str = "authenticated") -> str:
     payload = {
         "sub": sub,
         "email": "admin@clinica.test",
@@ -597,8 +597,8 @@ def test_endpoints_publicos_y_rbac():
         {"id": 4, "envio_id": "e1", "origen": "geclisa", "flujo_tipo": "geclisa", "turno_id": 780, "ficha_id": 999, "unidad_negocio": "asesoramiento", "servicio_id": 130, "servicio_nombre": "Asesoramiento", "sede_canonica": "Mitre 540", "profesional_canonico": "ASESORAMIENTO", "fecha_turno": "2026-11-26", "horario_turno": "11:30", "click_count": 0},
     ]
     fake_db.tables["usuarios_perfil"] = [
-        {"id": "user-sin-permiso", "nombre_completo": "Recep", "email": "r@test.com", "activo": True, "rol_id": "rol-recep", "roles": {"codigo": "recepcion", "nombre": "Recepción"}},
-        {"id": "user-admin", "nombre_completo": "Admin", "email": "a@test.com", "activo": True, "rol_id": "rol-admin", "roles": {"codigo": "admin", "nombre": "Admin"}},
+        {"id": "00000000-0000-4000-8000-000000000001", "nombre_completo": "Recep", "email": "r@test.com", "activo": True, "rol_id": "rol-recep", "roles": {"codigo": "recepcion", "nombre": "Recepción"}},
+        {"id": "00000000-0000-4000-8000-000000000002", "nombre_completo": "Admin", "email": "a@test.com", "activo": True, "rol_id": "rol-admin", "roles": {"codigo": "admin", "nombre": "Admin"}},
     ]
 
     with patch.object(enc_svc, "supabase", fake_db), \
@@ -633,18 +633,18 @@ def test_endpoints_publicos_y_rbac():
         r_exp = client.post("/api/encuestas-publico/tok-exp/click", json={"turno_id": 777})
         assert r_exp.status_code == 410
 
-        # Token anon -> 403
-        tok_anon = _make_jwt(sub="anon-sub", role="anon")
+        # Token anon -> 401 (rechazado directamente por middleware JWT)
+        tok_anon = _make_jwt(sub="00000000-0000-4000-8000-000000000000", role="anon")
         r_anon = client.get("/api/encuestas/envios", headers={"Authorization": f"Bearer {tok_anon}"})
-        assert r_anon.status_code == 403
+        assert r_anon.status_code == 401
 
         # Usuario sin permiso -> 403
-        tok_recep = _make_jwt(sub="user-sin-permiso", role="authenticated")
+        tok_recep = _make_jwt(sub="00000000-0000-4000-8000-000000000001", role="authenticated")
         r_recep = client.get("/api/encuestas/envios", headers={"Authorization": f"Bearer {tok_recep}"})
         assert r_recep.status_code == 403
 
         # Admin -> 200
-        tok_admin = _make_jwt(sub="user-admin", role="authenticated")
+        tok_admin = _make_jwt(sub="00000000-0000-4000-8000-000000000002", role="authenticated")
         r_admin = client.get("/api/encuestas/envios", headers={"Authorization": f"Bearer {tok_admin}"})
         assert r_admin.status_code == 200
 
@@ -761,8 +761,8 @@ def test_despacho_d30_cuatro_variables_meta_y_rbac_dual():
     ]
     fake_db.tables["turnos_quirofano"] = [{"id": "qx-1", "excluir_encuesta": False}]
     fake_db.tables["usuarios_perfil"] = [
-        {"id": "user-qx", "nombre_completo": "Coord Qx", "email": "qx@test.com", "activo": True, "rol_id": "rol-qx", "roles": {"codigo": "coordinador_qx", "nombre": "Coord Qx"}},
-        {"id": "user-nom", "nombre_completo": "Admin Nom", "email": "nom@test.com", "activo": True, "rol_id": "rol-nom", "roles": {"codigo": "config_nom", "nombre": "Config Nom"}},
+        {"id": "00000000-0000-4000-8000-000000000003", "nombre_completo": "Coord Qx", "email": "qx@test.com", "activo": True, "rol_id": "rol-qx", "roles": {"codigo": "coordinador_qx", "nombre": "Coord Qx"}},
+        {"id": "00000000-0000-4000-8000-000000000004", "nombre_completo": "Admin Nom", "email": "nom@test.com", "activo": True, "rol_id": "rol-nom", "roles": {"codigo": "config_nom", "nombre": "Config Nom"}},
     ]
     fake_db.tables["rol_permisos"] = [
         {"rol_id": "rol-qx", "modulo_codigo": "programacion-quirurgica", "accion": "editar", "permitido": True},
@@ -787,7 +787,7 @@ def test_despacho_d30_cuatro_variables_meta_y_rbac_dual():
         assert call_kwargs["components"][1]["parameters"][0]["text"] == "tok-d30-1"
 
         # RBAC dual: coordinador_qx puede excluir turno; config_nom puede editar practicas-codigo
-        tok_qx = _make_jwt(sub="user-qx", role="authenticated")
+        tok_qx = _make_jwt(sub="00000000-0000-4000-8000-000000000003", role="authenticated")
         r_excl = client.post(
             "/api/encuestas/quirofano/qx-1/exclusion",
             headers={"Authorization": f"Bearer {tok_qx}"},
@@ -796,7 +796,7 @@ def test_despacho_d30_cuatro_variables_meta_y_rbac_dual():
         assert r_excl.status_code == 200
         assert fake_db.tables["turnos_quirofano"][0]["excluir_encuesta"] is True
 
-        tok_nom = _make_jwt(sub="user-nom", role="authenticated")
+        tok_nom = _make_jwt(sub="00000000-0000-4000-8000-000000000004", role="authenticated")
         r_cod = client.put(
             "/api/encuestas/practicas-codigo",
             headers={"Authorization": f"Bearer {tok_nom}"},

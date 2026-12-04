@@ -36,7 +36,7 @@ os.environ["SUPABASE_JWT_SECRET"] = TEST_JWT_SECRET
 os.environ["WEBHOOK_SECRET"] = "test_webhook_token_123"
 os.environ["META_WA_APP_SECRET"] = "test_meta_app_secret_audit_2026"
 
-from app.main import app
+from app.main import app, _dep_chat_write
 from app.auth import decode_supabase_jwt
 from app.services.whatsapp_cloud.security import verify_meta_signature, PHIMaskingFilter
 
@@ -45,7 +45,7 @@ client = TestClient(app)
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 def make_auth_token(
-    user_id: str = "audit-user-uuid-001",
+    user_id: str = "00000000-0000-4000-8000-000000000001",
     email: str = "auditor@clinica.com",
     role: str = "authenticated",
     exp_offset: int = 9999999999
@@ -149,22 +149,24 @@ class TestSQLiXSSInjection:
         XSS en el campo 'mensaje' de notas internas del operador.
         Comportamiento Esperado: La nota se almacena como texto plano (JSON), no como HTML.
         """
-        with patch("app.main.guardar_mensaje") as mock_guardar:
-            mock_guardar.return_value = {"id": "msg-test-uuid", "contenido": "<script>evil()</script>"}
-            res = client.post(
-                "/api/whatsapp/send-message",
-                json={
-                    "mensaje": "<script>alert('XSS en nota interna')</script>",
-                    "conversacion_id": "conv-test-uuid-001",
-                    "is_internal_note": True
-                },
-                headers=AUTH_HEADERS
-            )
-            assert res.status_code in [200, 400]
-            ct = res.headers.get("content-type", "")
-            assert "application/json" in ct
-            # No debe haber X-Content-Type-Options: nosniff ausente
-            # (aplicable a rutas de descarga de archivos)
+        app.dependency_overrides[_dep_chat_write] = lambda: "Auditor Test"
+        try:
+            with patch("app.main.guardar_mensaje") as mock_guardar:
+                mock_guardar.return_value = {"id": "msg-test-uuid", "contenido": "<script>evil()</script>"}
+                res = client.post(
+                    "/api/whatsapp/send-message",
+                    json={
+                        "mensaje": "<script>alert('XSS en nota interna')</script>",
+                        "conversacion_id": "conv-test-uuid-001",
+                        "is_internal_note": True
+                    },
+                    headers=AUTH_HEADERS
+                )
+                assert res.status_code in [200, 400]
+                ct = res.headers.get("content-type", "")
+                assert "application/json" in ct
+        finally:
+            app.dependency_overrides.pop(_dep_chat_write, None)
 
 
 # ════════════════════════════════════════════════════════════════════════════
