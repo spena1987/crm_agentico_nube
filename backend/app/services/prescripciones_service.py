@@ -957,7 +957,16 @@ def _emitir_indicacion_o_certificado_geclisa(
     estado_final = "emitida_electronica" if es_electronica else "emitida_fallback_local"
     storage_path = None
     try:
-        pdf_bytes = geclisa_client.obtener_pdf_indicacion_geclisa(im_id, token_override=token)
+        row_for_pdf = dict(row)
+        row_for_pdf["geclisa_im_id"] = im_id
+        pdf_bytes = _resolver_pdf_indicacion(
+            row_for_pdf,
+            link_electronico=link_elec,
+            es_electronica=es_electronica,
+            physician=physician,
+            pac_ctx=pac_ctx,
+            token_override=token,
+        )
         if pdf_bytes:
             if not es_electronica:
                 pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
@@ -1045,7 +1054,15 @@ def _completar_estado_y_artefactos_indicacion_reconciliada(
     sb = _require_supabase()
     storage_path = row.get("pdf_storage_path")
     if not storage_path:
-        pdf_bytes = geclisa_client.obtener_pdf_indicacion_geclisa(im_id, token_override=token)
+        row_for_pdf = dict(row)
+        row_for_pdf["geclisa_im_id"] = im_id
+        pdf_bytes = _resolver_pdf_indicacion(
+            row_for_pdf,
+            link_electronico=link,
+            es_electronica=True,
+            physician=physician,
+            token_override=token,
+        )
         if pdf_bytes:
             storage_path = _upload_pdf_to_storage(row["id"], pdf_bytes)
     res_u = (
@@ -1098,8 +1115,13 @@ def obtener_pdf_bytes(prescripcion_id: str, usuario_perfil_id: Optional[str] = N
     pdf_bytes: Optional[bytes] = None
     if row["tipo"] == "receta" and row.get("geclisa_receta_id"):
         pdf_bytes = geclisa_client.obtener_pdf_receta(int(row["geclisa_receta_id"]), token_override=token_override)
-    elif row["tipo"] in ("indicacion", "certificado") and row.get("geclisa_im_id"):
-        pdf_bytes = geclisa_client.obtener_pdf_indicacion_geclisa(int(row["geclisa_im_id"]), token_override=token_override)
+    elif row["tipo"] in ("indicacion", "certificado"):
+        pdf_bytes = _resolver_pdf_indicacion(
+            row,
+            link_electronico=row.get("link_electronico"),
+            es_electronica=(row["estado"] == "emitida_electronica"),
+            token_override=token_override,
+        )
 
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="El PDF oficial aún no está disponible para este documento.")
@@ -1479,3 +1501,112 @@ def _proyectar_estado_quirurgico(row: Dict[str, Any]) -> None:
                 ).eq("id", asesoria_id).execute()
     except Exception as exc:
         logger.debug(f"Aviso proyectando estado quirúrgico para prescripción {row.get('id')}: {exc}")
+
+
+def _descargar_pdf_desde_link(url: Optional[str]) -> Optional[bytes]:
+    url_clean = (url or "").strip()
+    if not (url_clean.startswith("http://") or url_clean.startswith("https://")):
+        return None
+    try:
+        resp = requests.get(url_clean, timeout=15)
+        if resp.ok and resp.content and resp.content.startswith(b"%PDF"):
+            return resp.content
+        logger.warning(f"Descarga de link electrónico no devolvió PDF válido (HTTP {resp.status_code}): {url_clean}")
+    except Exception as exc:
+        logger.warning(f"No se pudo descargar PDF desde link electrónico {url_clean}: {exc}")
+    return None
+
+
+def _generar_pdf_indicacion_centrovision(
+    row: Dict[str, Any],
+    physician: Optional[PhysicianContext] = None,
+    pac_ctx: Optional[Dict[str, Any]] = None,
+    es_fallback_local: bool = False,
+) -> Optional[bytes]:
+    try:
+        from app.services.indicaciones_pdf_service import generar_pdf_indicacion_medica
+
+        pac = dict((pac_ctx or {}).get("paciente") or {})
+        if not pac and supabase and row.get("paciente_id"):
+            p_res = supabase.table("pacientes").select("nombre, dni, obra_social").eq("id", row["paciente_id"]).limit(1).execute()
+            if p_res.data:
+                pac = p_res.data[0]
+
+        med_id = physician.prestador_id if physician else (row.get("firmado_por_medico_id") or row.get("prestador_asignado_id"))
+        med_nombre = physician.nombre_completo if physician else None
+        med_matricula = physician.matricula if physician else None
+        med_esp = "Especialista en Oftalmología"
+
+        if (not med_nombre or not med_matricula) and supabase and med_id:
+            pr_res = (
+                supabase.table("prestadores")
+                .select("nombre_apellido, matricula, especialidad")
+                .eq("id", med_id)
+                .limit(1)
+                .execute()
+            )
+            if pr_res.data:
+                pr = pr_res.data[0]
+                med_nombre = med_nombre or pr.get("nombre_apellido")
+                med_matricula = med_matricula or pr.get("matricula")
+                if pr.get("especialidad"):
+                    med_esp = pr["especialidad"]
+
+        titulo = row.get("titulo_documento") or _default_titulo(row.get("tipo") or "indicacion")
+        im_id = row.get("geclisa_im_id")
+        datos_emision = {
+            "id": row.get("id") or str(uuid.uuid4()),
+            "geclisa_im_id": im_id,
+            "paciente_nombre": pac.get("nombre") or pac.get("nombre_completo") or "Paciente",
+            "paciente_dni": pac.get("dni") or (pac_ctx or {}).get("dni") or "-",
+            "paciente_obra_social": row.get("os_plan") or pac.get("obra_social") or "-",
+            "paciente_afiliado": row.get("nro_afiliado") or "-",
+            "practica_nombre": titulo,
+            "medico_id": med_id,
+            "medico_nombre": med_nombre or "Médico Oftalmólogo",
+            "medico_matricula": med_matricula or "",
+            "medico_especialidad": med_esp,
+            "modulos": [
+                {
+                    "titulo": titulo,
+                    "cuerpo_indicaciones": row.get("texto_indicacion") or "",
+                    "geclisa_im_id": im_id,
+                }
+            ],
+        }
+        res_pdf = generar_pdf_indicacion_medica(
+            datos_emision,
+            guardar_en_disco=False,
+            es_fallback_local=es_fallback_local,
+        )
+        return res_pdf.get("pdf_bytes")
+    except Exception as exc:
+        logger.warning(f"Error generando PDF Centrovisión para indicación {row.get('id')}: {exc}")
+        return None
+
+
+def _resolver_pdf_indicacion(
+    row: Dict[str, Any],
+    link_electronico: Optional[str] = None,
+    es_electronica: bool = False,
+    physician: Optional[PhysicianContext] = None,
+    pac_ctx: Optional[Dict[str, Any]] = None,
+    token_override: Optional[str] = None,
+) -> Optional[bytes]:
+    if es_electronica and link_electronico:
+        qb_bytes = _descargar_pdf_desde_link(link_electronico)
+        if qb_bytes:
+            return qb_bytes
+
+    cv_bytes = _generar_pdf_indicacion_centrovision(
+        row,
+        physician=physician,
+        pac_ctx=pac_ctx,
+        es_fallback_local=not es_electronica,
+    )
+    if cv_bytes:
+        return cv_bytes
+
+    if row.get("geclisa_im_id"):
+        return geclisa_client.obtener_pdf_indicacion_geclisa(int(row["geclisa_im_id"]), token_override=token_override)
+    return None

@@ -825,3 +825,48 @@ def test_despachar_prescripcion_whatsapp_usa_conversacion_id_de_dict():
         assert mock_save_msg.call_args.kwargs["conversacion_id"] == conv_uuid
         assert mock_save_msg.call_args.kwargs["metadata_json"]["line"] == "estudios"
         assert mock_save_msg.call_args.kwargs["metadata_json"]["phone_number_id"] == "1414762618382779"
+
+
+def test_resolver_pdf_indicacion_prioriza_qbitos_y_fallback_centrovision():
+    phys = _make_physician_ctx()
+    pac_id = str(uuid.uuid4())
+    row = {
+        "id": str(uuid.uuid4()),
+        "tipo": "indicacion",
+        "estado": "emitida_electronica",
+        "paciente_id": pac_id,
+        "prestador_asignado_id": phys.prestador_id,
+        "geclisa_im_id": 612165,
+        "titulo_documento": "INDICACIONES POSTQX",
+        "texto_indicacion": "Reposo relativo 48 hs.",
+    }
+    qb_pdf = _make_sample_pdf_bytes()
+    cv_pdf = _make_sample_pdf_bytes()
+
+    with patch.object(svc, "_descargar_pdf_desde_link", return_value=qb_pdf) as mock_dl, \
+         patch.object(svc, "_generar_pdf_indicacion_centrovision", return_value=cv_pdf) as mock_cv, \
+         patch.object(svc.geclisa_client, "obtener_pdf_indicacion_geclisa") as mock_geclisa_pdf:
+        res_elec = svc._resolver_pdf_indicacion(
+            row,
+            link_electronico="https://prescriptions.qbitos.com/abc.pdf",
+            es_electronica=True,
+            physician=phys,
+        )
+        assert res_elec == qb_pdf
+        mock_dl.assert_called_once_with("https://prescriptions.qbitos.com/abc.pdf")
+        mock_cv.assert_not_called()
+        mock_geclisa_pdf.assert_not_called()
+
+    with patch.object(svc, "_descargar_pdf_desde_link") as mock_dl2, \
+         patch.object(svc, "_generar_pdf_indicacion_centrovision", return_value=cv_pdf) as mock_cv2, \
+         patch.object(svc.geclisa_client, "obtener_pdf_indicacion_geclisa") as mock_geclisa_pdf2:
+        res_fb = svc._resolver_pdf_indicacion(
+            row,
+            link_electronico=None,
+            es_electronica=False,
+            physician=phys,
+        )
+        assert res_fb == cv_pdf
+        mock_dl2.assert_not_called()
+        mock_cv2.assert_called_once()
+        mock_geclisa_pdf2.assert_not_called()
