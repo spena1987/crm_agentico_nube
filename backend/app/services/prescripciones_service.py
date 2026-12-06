@@ -1237,43 +1237,22 @@ def despachar_prescripcion_whatsapp(
     es_fallback = row["estado"] == "emitida_fallback_local"
     link_elec = row.get("link_electronico") or ""
 
-    from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_cloud_credentials
+    from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_estudios_credentials
     from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
 
-    phone_id, wa_token = get_whatsapp_cloud_credentials()
+    phone_id, wa_token = get_whatsapp_estudios_credentials()
     if not phone_id or not wa_token:
-        err = "Credenciales de Meta WhatsApp Cloud API no configuradas."
+        err = "Credenciales de Meta WhatsApp Cloud API para Línea Estudios 2 no configuradas."
         sb.table("prescripciones_electronicas").update({"whatsapp_status": "fallido", "whatsapp_error": err}).eq("id", prescripcion_id).execute()
         return {"success": False, "error": err}
 
     norm_meta_phone = normalize_to_meta_e164(tel_norm)
-    win_info = check_patient_24h_window(row["paciente_id"], tel_norm)
-    is_open = bool(win_info.get("is_open", False))
     cfg = get_prescripciones_config()
 
     async def _send_flow():
-        client = WhatsAppCloudClient(phone_number_id=phone_id, access_token=wa_token)
+        client = WhatsAppCloudClient(phone_number_id=phone_id, access_token=wa_token, line="estudios")
         try:
             media_id = await client.upload_media_bytes(pdf_bytes, pdf_filename, mime_type="application/pdf")
-            if is_open:
-                if es_fallback:
-                    caption = (
-                        f"Hola {pac_nombre}. Te enviamos tu {tipo_label} emitida por {med_nombre}. "
-                        "AVISO IMPORTANTE: este documento fue emitido como registro interno SIN VALIDEZ DE RECETA ELECTRÓNICA (Ley 27.553)."
-                    )
-                else:
-                    caption = (
-                        f"Hola {pac_nombre}. Te enviamos tu {tipo_label} emitida por {med_nombre}."
-                        + (f" Link electrónico oficial: {link_elec}" if link_elec else "")
-                    )
-                send_res = await client.send_document_by_id(
-                    to_phone=norm_meta_phone,
-                    media_id=media_id,
-                    filename=pdf_filename,
-                    caption=caption[:1024],
-                )
-                return {"mode": "window_open_document", "wamid": send_res.get("wamid"), "caption": caption}
-
             if es_fallback:
                 tpl_name = cfg["wa_template_fallback"]
                 comps = [
@@ -1346,6 +1325,8 @@ def despachar_prescripcion_whatsapp(
                     "tipo": "documento",
                     "prescripcion_id": prescripcion_id,
                     "provider": "meta_cloud_api",
+                    "line": "estudios",
+                    "phone_number_id": phone_id,
                     "wamid": wamid,
                     "mode": send_out.get("mode"),
                     "operador_id": operador_id,
@@ -1372,26 +1353,19 @@ def _despachar_aviso_anulacion_whatsapp(row: Dict[str, Any], motivo: str) -> Dic
     tipo_label = {"receta": "Receta Electrónica", "indicacion": "Indicación Médica", "certificado": "Certificado Médico"}.get(row["tipo"], "Prescripción")
     fecha_str = str(row.get("created_at") or "")[:10]
 
-    from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_cloud_credentials
+    from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_estudios_credentials
     from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
 
-    phone_id, wa_token = get_whatsapp_cloud_credentials()
+    phone_id, wa_token = get_whatsapp_estudios_credentials()
     if not phone_id or not wa_token:
-        return {"success": False, "error": "Meta Cloud API no configurada; avisar telefónicamente."}
+        return {"success": False, "error": "Meta Cloud API para Línea Estudios 2 no configurada; avisar telefónicamente."}
 
     norm_meta = normalize_to_meta_e164(tel_norm)
-    win = check_patient_24h_window(row["paciente_id"], tel_norm)
     cfg = get_prescripciones_config()
 
     async def _send_cancel():
-        client = WhatsAppCloudClient(phone_number_id=phone_id, access_token=wa_token)
+        client = WhatsAppCloudClient(phone_number_id=phone_id, access_token=wa_token, line="estudios")
         try:
-            if win.get("is_open"):
-                txt = (
-                    f"Hola {pac_nombre}. Le informamos que su {tipo_label} emitida el {fecha_str} "
-                    f"fue ANULADA por el profesional (Motivo: {motivo}). Por favor no la utilice."
-                )
-                return await client.send_text(to_phone=norm_meta, text=txt)
             return await client.send_template(
                 to_phone=norm_meta,
                 template_name=cfg["wa_template_anulacion"],
