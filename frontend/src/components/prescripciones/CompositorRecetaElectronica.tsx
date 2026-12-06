@@ -71,6 +71,7 @@ export default function CompositorRecetaElectronica({
   const [habilitacion, setHabilitacion] = useState<HabilitacionResponse | null>(null)
   const [selectedPlanIdx, setSelectedPlanIdx] = useState<number>(0)
   const [esParticular, setEsParticular] = useState(false)
+  const [forzarMedicacionActiva, setForzarMedicacionActiva] = useState(false)
   const [diagnostico, setDiagnostico] = useState(diagnosticoInicial)
   const [espId, setEspId] = useState<number>(37)
   const [enviarWhatsapp, setEnviarWhatsapp] = useState(true)
@@ -195,7 +196,10 @@ export default function CompositorRecetaElectronica({
         os_plan: esParticular ? 'PARTICULAR' : planActual?.obra_social || '',
         nro_afiliado: esParticular ? '' : planActual?.nro_afiliado || '',
         esp_id: espId,
-        detalle_medicamentos: items,
+        detalle_medicamentos: items.map((it) => ({
+          ...it,
+          forzarNuevoRegistroMedicacionActiva: forzarMedicacionActiva,
+        })),
         enviar_whatsapp: enviarWhatsapp,
         telefono_confirmado: enviarWhatsapp ? telefonoConfirmado : null,
       })
@@ -206,6 +210,7 @@ export default function CompositorRecetaElectronica({
         )
       }
       setItems([])
+      setForzarMedicacionActiva(false)
       setIdemKey(newIdempotencyKey())
       onEmitida(res)
     } catch (err: any) {
@@ -263,7 +268,21 @@ export default function CompositorRecetaElectronica({
       )}
 
       {errorMsg && (
-        <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">{errorMsg}</div>
+        <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1.5">
+          <div>{errorMsg}</div>
+          {errorMsg.toLowerCase().includes('renovar la medicación activa') && !forzarMedicacionActiva && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-red-200/70 text-amber-900">
+              <span>El paciente ya tiene este medicamento activo emitido hoy. Podés forzar un nuevo registro si corresponde clínicamente.</span>
+              <button
+                type="button"
+                onClick={() => setForzarMedicacionActiva(true)}
+                className="rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700"
+              >
+                Activar &quot;Forzar nuevo registro&quot;
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Cobertura y Diagnóstico */}
@@ -458,6 +477,17 @@ export default function CompositorRecetaElectronica({
           <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
             <input type="checkbox" checked={enviarWhatsapp} onChange={(e) => setEnviarWhatsapp(e.target.checked)} />
             Enviar por WhatsApp al emitir
+          </label>
+          <label
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700"
+            title="Activar si Geclisa bloquea la emisión porque el mismo medicamento ya figura como medicación activa hoy"
+          >
+            <input
+              type="checkbox"
+              checked={forzarMedicacionActiva}
+              onChange={(e) => setForzarMedicacionActiva(e.target.checked)}
+            />
+            Forzar nuevo registro (si ya está activo hoy)
           </label>
           {enviarWhatsapp && (
             <input

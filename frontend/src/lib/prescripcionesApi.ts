@@ -40,6 +40,7 @@ export interface RecetaMedicamentoPayloadItem {
   dosis: string
   madId?: number
   madDescripcion?: string
+  forzarNuevoRegistroMedicacionActiva?: boolean
   observaciones?: string
 }
 
@@ -281,7 +282,7 @@ export const prescripcionesApi = {
     const res = await apiFetch('/api/prescripciones/emitir', {
       method: 'POST',
       body: JSON.stringify(payload),
-      timeoutMs: 30000,
+      timeoutMs: 65000,
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow(res)
@@ -299,7 +300,7 @@ export const prescripcionesApi = {
     const res = await apiFetch(`/api/prescripciones/${id}/firmar`, {
       method: 'POST',
       body: JSON.stringify(payload),
-      timeoutMs: 30000,
+      timeoutMs: 65000,
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow(res)
@@ -312,7 +313,7 @@ export const prescripcionesApi = {
     const res = await apiFetch(`/api/prescripciones/${id}/anular`, {
       method: 'POST',
       body: JSON.stringify(payload),
-      timeoutMs: 25000,
+      timeoutMs: 45000,
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow(res)
@@ -322,7 +323,7 @@ export const prescripcionesApi = {
     const res = await apiFetch(`/api/prescripciones/${id}/enviar-whatsapp`, {
       method: 'POST',
       body: JSON.stringify({ telefono_confirmado: telefonoConfirmado || null }),
-      timeoutMs: 30000,
+      timeoutMs: 45000,
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow(res)

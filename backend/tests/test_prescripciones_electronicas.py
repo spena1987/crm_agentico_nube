@@ -646,8 +646,36 @@ def test_emitir_receta_envia_mad_id_y_mad_descripcion():
         assert det["madId"] == 3
         assert det["madDescripcion"] == "5 días"
         assert det["frecuencia"] == "1c/8 hs"
+        assert det["forzarNuevoRegistroMedicacionActiva"] is False
         assert svc._normalizar_frecuencia_geclisa("1c/12hs") == "1c/12hs"
         assert svc._normalizar_frecuencia_geclisa("Cada 6 horas") == "1c/6hs"
+
+        out2 = svc.emitir_directo(
+            {
+                "tipo": "receta",
+                "origen": "historia_clinica",
+                "paciente_id": pac_id,
+                "idempotency_key": str(uuid.uuid4()),
+                "diagnostico": "Migraña",
+                "detalle_medicamentos": [
+                    {
+                        "nroreg": 12345,
+                        "generico": "Ibuprofeno",
+                        "presentacion": "600 mg",
+                        "cant": 1,
+                        "dosis": "1 cápsula",
+                        "frecuencia": "1c/8 hs",
+                        "madId": 3,
+                        "madDescripcion": "5 días",
+                        "forzarNuevoRegistroMedicacionActiva": True,
+                    }
+                ],
+                "enviar_whatsapp": False,
+            },
+            physician=phys,
+        )
+        assert out2["prescripcion"]["estado"] == "emitida_electronica"
+        assert captured_dto["payload"]["detalle"][0]["forzarNuevoRegistroMedicacionActiva"] is True
 
 
 def test_emitir_receta_paso2_rechazo_qbi2_guarda_motivo_exacto():

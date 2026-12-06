@@ -731,6 +731,9 @@ def _emitir_receta_geclisa(
                 "dosis": str(item.get("dosis") or "").strip(),
                 "madId": mad_id,
                 "madDescripcion": mad_desc,
+                "forzarNuevoRegistroMedicacionActiva": bool(
+                    item.get("forzarNuevoRegistroMedicacionActiva") or row.get("reemplaza_a_id")
+                ),
                 "observaciones": str(item.get("observaciones") or "").strip(),
             }
         )
