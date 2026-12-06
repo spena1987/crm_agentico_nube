@@ -769,3 +769,53 @@ def test_crear_borrador_particular_no_hereda_plan_por_defecto():
         assert created["plan_id"] is None
         assert created["os_plan"] == "PARTICULAR"
         assert created["nro_afiliado"] == ""
+
+
+def test_despachar_prescripcion_whatsapp_usa_conversacion_id_de_dict():
+    pac_id = str(uuid.uuid4())
+    presc_id = str(uuid.uuid4())
+    conv_uuid = str(uuid.uuid4())
+    fake_sb = _FakeSupabase(
+        {
+            "prescripciones_electronicas": [
+                {
+                    "id": presc_id,
+                    "tipo": "receta",
+                    "estado": "emitida_electronica",
+                    "paciente_id": pac_id,
+                    "link_electronico": "https://prescriptions.qbitos.com/test.pdf",
+                    "pacientes": {"id": pac_id, "nombre": "Juan Test", "telefono": "5492614703230"},
+                    "prestadores": {"nombre_apellido": "Dra. Susana Mauro"},
+                }
+            ]
+        }
+    )
+
+    class _FakeWaClient:
+        def __init__(self, phone_number_id, access_token):
+            self.phone_number_id = phone_number_id
+            self.access_token = access_token
+
+        async def upload_media_bytes(self, pdf_bytes, pdf_filename, mime_type="application/pdf"):
+            return "media-123"
+
+        async def send_document_by_id(self, to_phone, media_id, filename, caption=""):
+            return {"wamid": "wamid.test.1"}
+
+        async def close(self):
+            return None
+
+    with patch.object(svc, "supabase", fake_sb), \
+         patch.object(svc, "obtener_pdf_bytes", return_value=(b"%PDF-1.4", "receta_test.pdf")), \
+         patch.object(svc, "get_or_create_conversacion", return_value={"id": conv_uuid}) as mock_conv, \
+         patch.object(svc, "check_patient_24h_window", return_value={"is_open": True}), \
+         patch.object(svc, "get_prescripciones_config", return_value={"wa_template_valida": "t1", "wa_template_fallback": "t2"}), \
+         patch.object(svc, "guardar_mensaje") as mock_save_msg, \
+         patch("app.services.whatsapp_cloud.client.get_whatsapp_cloud_credentials", return_value=("phone-1", "tok-1")), \
+         patch("app.services.whatsapp_cloud.client.WhatsAppCloudClient", _FakeWaClient):
+        out = svc.despachar_prescripcion_whatsapp(presc_id, telefono_override="5492614703230")
+        assert out["success"] is True
+        assert out["wamid"] == "wamid.test.1"
+        mock_conv.assert_called_once_with(pac_id)
+        mock_save_msg.assert_called_once()
+        assert mock_save_msg.call_args.kwargs["conversacion_id"] == conv_uuid

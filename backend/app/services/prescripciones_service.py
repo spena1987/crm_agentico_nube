@@ -1229,7 +1229,8 @@ def despachar_prescripcion_whatsapp(
         return {"success": False, "error": "El paciente no tiene un teléfono WhatsApp válido."}
 
     pdf_bytes, pdf_filename = obtener_pdf_bytes(prescripcion_id, usuario_perfil_id=operador_id)
-    conv_id = get_or_create_conversacion(row["paciente_id"], tel_norm)
+    conv = get_or_create_conversacion(row["paciente_id"])
+    conv_id = conv.get("id") if isinstance(conv, dict) else conv
     pac_nombre = (pac.get("nombre") or pac.get("nombre_completo") or "Paciente").strip()
     med_nombre = ((row.get("prestadores") or {}).get("nombre_apellido") or "Médico Oftalmólogo").strip()
     tipo_label = {"receta": "Receta Electrónica", "indicacion": "Indicación Médica", "certificado": "Certificado Médico"}.get(row["tipo"], "Documento Médico")

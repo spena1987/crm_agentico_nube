@@ -4,9 +4,11 @@ import React, { useState } from 'react'
 import {
   AlertTriangle,
   Ban,
+  Check,
   CheckCircle2,
   Clock,
   Copy,
+  ExternalLink,
   FileText,
   RefreshCw,
   Send,
@@ -40,7 +42,21 @@ export default function HistorialPrescripcionesPaciente({
   onSolicitarLoginGeclisa,
 }: HistorialPrescripcionesPacienteProps) {
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
+
+  const handleCopyLink = async (p: PrescripcionElectronica) => {
+    const url = p.link_electronico || ''
+    if (!url) return
+    try {
+      await navigator.clipboard.writeText(url)
+      setCopiedId(p.id)
+      setMsg(`Link electrónico copiado: ${url}`)
+      setTimeout(() => setCopiedId((prev) => (prev === p.id ? null : prev)), 2500)
+    } catch {
+      window.prompt('Copiá el link electrónico:', url)
+    }
+  }
 
   const filtradas = soloTipos
     ? prescripciones.filter((p) => soloTipos.includes(p.tipo))
@@ -159,13 +175,32 @@ export default function HistorialPrescripcionesPaciente({
                       </button>
                     )}
                     {p.link_electronico && p.estado === 'emitida_electronica' && (
-                      <button
-                        type="button"
-                        onClick={() => navigator.clipboard?.writeText(p.link_electronico || '')}
-                        className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100"
-                      >
-                        <Copy className="h-3.5 w-3.5" /> Link
-                      </button>
+                      <>
+                        <a
+                          href={p.link_electronico}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" /> Link
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyLink(p)}
+                          title="Copiar link electrónico"
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          {copiedId === p.id ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-600" /> Copiado
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" /> Copiar
+                            </>
+                          )}
+                        </button>
+                      </>
                     )}
                     {(p.estado === 'emitida_electronica' || p.estado === 'emitida_fallback_local') && (
                       <>
