@@ -177,11 +177,16 @@ def test_reemision_quirofano_anexa_version_y_detecta_conflicto():
         }
     ]
 
+    q_presc = MagicMock()
+    q_presc.select.return_value.eq.return_value.neq.return_value.limit.return_value.execute.return_value.data = []
+
     def table_router(name):
         if name == "turnos_quirofano":
             return q_turnos
         if name == "emisiones_indicaciones_geclisa":
             return q_emision
+        if name == "prescripciones_electronicas":
+            return q_presc
         return MagicMock()
 
     mock_sb.table.side_effect = table_router

@@ -905,7 +905,7 @@ def _append_version_emision(
             .limit(1)
             .execute()
         )
-        if res_pe.data:
+        if res_pe and isinstance(res_pe.data, list) and len(res_pe.data) > 0:
             return {
                 "success": False,
                 "status_code": 409,
@@ -1736,7 +1736,7 @@ def preparar_indicaciones_postqx_turno(turno_id: str) -> Dict[str, Any]:
                     .limit(1)
                     .execute()
                 )
-            if res_pe.data:
+            if res_pe and isinstance(res_pe.data, list) and len(res_pe.data) > 0:
                 prescripcion_electronica = res_pe.data[0]
         except Exception as e_pe:
             logger.warning(f"Aviso cargando prescripcion electronica del turno {turno_id}: {e_pe}")
