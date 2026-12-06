@@ -714,6 +714,8 @@ def _emitir_receta_geclisa(
 
     detalle_dto = []
     for item in meds:
+        mad_id = int(item.get("madId") or 4)
+        mad_desc = str(item.get("madDescripcion") or ("7 días" if not item.get("madId") else "")).strip()
         detalle_dto.append(
             {
                 "nroreg": float(item.get("nroreg") or 0),
@@ -723,6 +725,8 @@ def _emitir_receta_geclisa(
                 "sugerencia": str(item.get("sugerencia") or "").strip(),
                 "frecuencia": str(item.get("frecuencia") or "").strip(),
                 "dosis": str(item.get("dosis") or "").strip(),
+                "madId": mad_id,
+                "madDescripcion": mad_desc,
                 "observaciones": str(item.get("observaciones") or "").strip(),
             }
         )

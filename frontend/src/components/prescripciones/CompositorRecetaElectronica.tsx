@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import {
+  DuracionMedicacionItem,
   HabilitacionResponse,
   MedicamentoBuscarItem,
   newIdempotencyKey,
@@ -21,6 +22,22 @@ import {
   RecetaMedicamentoPayloadItem,
   SesionGeclisaEstado,
 } from '@/lib/prescripcionesApi'
+
+const DEFAULT_DURACIONES: DuracionMedicacionItem[] = [
+  { madId: 1, madDescripcion: '1 día' },
+  { madId: 2, madDescripcion: '3 días' },
+  { madId: 3, madDescripcion: '5 días' },
+  { madId: 4, madDescripcion: '7 días' },
+  { madId: 5, madDescripcion: '10 días' },
+  { madId: 6, madDescripcion: '14 días' },
+  { madId: 7, madDescripcion: '21 días' },
+  { madId: 8, madDescripcion: '30 días' },
+  { madId: 9, madDescripcion: '60 días' },
+  { madId: 10, madDescripcion: '90 días' },
+  { madId: 11, madDescripcion: '180 días' },
+  { madId: 12, madDescripcion: '365 días' },
+  { madId: 13, madDescripcion: 'Crónico' },
+]
 
 interface CompositorRecetaElectronicaProps {
   pacienteId: string
@@ -57,6 +74,7 @@ export default function CompositorRecetaElectronica({
   const [resultadosMed, setResultadosMed] = useState<MedicamentoBuscarItem[]>([])
 
   const [items, setItems] = useState<RecetaMedicamentoPayloadItem[]>([])
+  const [duraciones, setDuraciones] = useState<DuracionMedicacionItem[]>(DEFAULT_DURACIONES)
   const [idemKey, setIdemKey] = useState<string>(() => newIdempotencyKey())
   const [emitiendo, setEmitiendo] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -65,6 +83,17 @@ export default function CompositorRecetaElectronica({
   useEffect(() => {
     setTelefonoConfirmado(pacienteTelefono || '')
   }, [pacienteTelefono])
+
+  useEffect(() => {
+    prescripcionesApi
+      .listarDuracionesMedicacion()
+      .then((res) => {
+        if (Array.isArray(res.items) && res.items.length > 0) {
+          setDuraciones(res.items)
+        }
+      })
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     if (!pacienteDni) return
@@ -92,6 +121,7 @@ export default function CompositorRecetaElectronica({
   }
 
   const handleAgregarMed = (med: MedicamentoBuscarItem) => {
+    const defDur = duraciones.find((d) => d.madId === 4) || duraciones[0] || { madId: 4, madDescripcion: '7 días' }
     setItems((prev) => [
       ...prev,
       {
@@ -102,6 +132,8 @@ export default function CompositorRecetaElectronica({
         cant: 1,
         dosis: '1 gota',
         frecuencia: 'Cada 8 horas',
+        madId: defDur.madId,
+        madDescripcion: defDur.madDescripcion,
         observaciones: '',
       },
     ])
@@ -341,7 +373,7 @@ export default function CompositorRecetaElectronica({
                   <Trash2 className="h-4 w-4" />
                 </button>
               </div>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
                 <input
                   type="number"
                   min={1}
@@ -364,11 +396,30 @@ export default function CompositorRecetaElectronica({
                   placeholder="Frecuencia (ej: c/ 8 hs)"
                   className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                 />
+                <select
+                  value={it.madId || 4}
+                  onChange={(e) => {
+                    const madId = Number(e.target.value)
+                    const found = duraciones.find((d) => d.madId === madId)
+                    handleUpdateItem(idx, {
+                      madId,
+                      madDescripcion: found?.madDescripcion || '',
+                    })
+                  }}
+                  title="Duración del tratamiento (obligatorio Geclisa)"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  {duraciones.map((d) => (
+                    <option key={d.madId} value={d.madId}>
+                      Duración: {d.madDescripcion}
+                    </option>
+                  ))}
+                </select>
                 <input
                   type="text"
                   value={it.observaciones || ''}
                   onChange={(e) => handleUpdateItem(idx, { observaciones: e.target.value })}
-                  placeholder="Obs. (ej: AO x 7 días)"
+                  placeholder="Obs. (ej: AO)"
                   className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                 />
               </div>

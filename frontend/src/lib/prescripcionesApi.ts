@@ -17,6 +17,13 @@ export interface MedicamentoBuscarItem {
   tipoCoincidencia?: string
 }
 
+export interface DuracionMedicacionItem {
+  madId: number
+  madDescripcion: string
+  madDias?: number | null
+  madObservaciones?: string | null
+}
+
 export interface RecetaMedicamentoPayloadItem {
   nroreg: number
   generico: string
@@ -25,6 +32,8 @@ export interface RecetaMedicamentoPayloadItem {
   sugerencia: string
   frecuencia: string
   dosis: string
+  madId?: number
+  madDescripcion?: string
   observaciones?: string
 }
 
@@ -183,6 +192,11 @@ export const prescripcionesApi = {
     if (osId) params.set('os_id', String(osId))
     const res = await apiFetch(`/api/prescripciones/medicamentos/buscar?${params.toString()}`)
     return parseJsonOrThrow(res)
+  },
+
+  async listarDuracionesMedicacion(): Promise<{ items: DuracionMedicacionItem[] }> {
+    const res = await apiFetch('/api/prescripciones/medicamentos/duraciones')
+    return parseJsonOrThrow<{ items: DuracionMedicacionItem[] }>(res)
   },
 
   async getHabilitacion(params: {

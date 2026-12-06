@@ -80,6 +80,7 @@ class GeclisaClient:
         self._pe_prestadores_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_componentes_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_plantillas_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
+        self._pe_duraciones_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_cache_ttl: float = 600.0
 
     def _do_request(self, method: str, url: str, **kwargs) -> requests.Response:
@@ -2515,6 +2516,42 @@ class GeclisaClient:
         resp = self._do_request("GET", url, headers=self._get_headers(), params=params, timeout=15)
         resp.raise_for_status()
         return resp.json()
+
+    DEFAULT_DURACIONES_MEDICACION: List[Dict[str, Any]] = [
+        {"madId": 1, "madDescripcion": "1 día", "madDias": 1, "madObservaciones": "Uso puntual / dosis única"},
+        {"madId": 2, "madDescripcion": "3 días", "madDias": 3, "madObservaciones": "Tratamientos muy cortos, analgesia inicial"},
+        {"madId": 3, "madDescripcion": "5 días", "madDias": 5, "madObservaciones": "Antibióticos cortos"},
+        {"madId": 4, "madDescripcion": "7 días", "madDias": 7, "madObservaciones": "Tratamiento estándar frecuente"},
+        {"madId": 5, "madDescripcion": "10 días", "madDias": 10, "madObservaciones": "Antibióticos clásicos"},
+        {"madId": 6, "madDescripcion": "14 días", "madDias": 14, "madObservaciones": "Tratamientos subagudos"},
+        {"madId": 7, "madDescripcion": "21 días", "madDias": 21, "madObservaciones": "Tratamientos prolongados subagudos"},
+        {"madId": 8, "madDescripcion": "30 días", "madDias": 30, "madObservaciones": "Tratamiento mensual"},
+        {"madId": 9, "madDescripcion": "60 días", "madDias": 60, "madObservaciones": "Tratamientos prolongados"},
+        {"madId": 10, "madDescripcion": "90 días", "madDias": 90, "madObservaciones": "Tratamiento trimestral"},
+        {"madId": 11, "madDescripcion": "180 días", "madDias": 180, "madObservaciones": "Tratamientos prolongados / mantenimiento"},
+        {"madId": 12, "madDescripcion": "365 días", "madDias": 365, "madObservaciones": "Tratamiento anual con control"},
+        {"madId": 13, "madDescripcion": "Crónico", "madDias": None, "madObservaciones": "Deja abierta la fecha de vigencia"},
+    ]
+
+    def listar_duraciones_medicacion(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
+        if (
+            not force_refresh
+            and self._pe_duraciones_cache["data"] is not None
+            and now < self._pe_duraciones_cache["expires_at"]
+        ):
+            return self._pe_duraciones_cache["data"]
+        try:
+            url = f"{self.base_url}/api/MedicacionActiva/duraciones"
+            resp = self._do_request("GET", url, headers=self._get_headers(), timeout=15)
+            resp.raise_for_status()
+            data = resp.json() or []
+            if isinstance(data, list) and len(data) > 0:
+                self._pe_duraciones_cache = {"data": data, "expires_at": now + 900.0}
+                return data
+        except Exception as exc:
+            logger.warning(f"No se pudo consultar catálogo de duraciones Geclisa; usando fallback estándar: {exc}")
+        return list(self.DEFAULT_DURACIONES_MEDICACION)
 
     def listar_prestadores_prescripcion_electronica(
         self,

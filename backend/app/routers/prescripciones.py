@@ -178,6 +178,16 @@ def buscar_medicamentos(
         raise HTTPException(status_code=502, detail=f"Error consultando vademécum Geclisa: {exc}")
 
 
+@router.get("/medicamentos/duraciones")
+def listar_duraciones_medicacion(
+    _: str = Depends(require_module_permission("prescripciones", "ver")),
+):
+    return _run_endpoint(
+        "listar duraciones de medicación",
+        lambda: {"items": geclisa_client.listar_duraciones_medicacion()},
+    )
+
+
 @router.get("/habilitacion")
 def verificar_habilitacion(
     paciente_dni: Optional[str] = Query(default=None),

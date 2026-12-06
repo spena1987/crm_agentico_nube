@@ -584,3 +584,60 @@ def test_crear_borrador_consulta_id_inexistente_se_anula_y_existente_se_conserva
             creador_id=str(uuid.uuid4()),
         )
         assert created_existing["consulta_id"] == existing_cid
+
+
+def test_emitir_receta_envia_mad_id_y_mad_descripcion():
+    phys = _make_physician_ctx()
+    pac_id = str(uuid.uuid4())
+    fake_sb = _FakeSupabase(
+        {
+            "pacientes": [{"id": pac_id, "nombre": "Juan Test", "dni": "33516799", "geclisa_ficha_id": 242646}],
+        }
+    )
+    sample_pdf = _make_sample_pdf_bytes()
+    captured_dto = {}
+
+    def _fake_crear_receta(dto, token=None):
+        captured_dto["payload"] = dto
+        return {"success": True, "receta_id": 901}
+
+    with patch.object(svc, "supabase", fake_sb), \
+         patch.object(svc.geclisa_physician_session_manager, "get_active_token", return_value="med-tok"), \
+         patch.object(svc, "_resolver_paciente_y_cobertura", return_value={
+             "paciente": {"id": pac_id, "obra_social": "SWISS MEDICAL"},
+             "ficha_id": 242646,
+             "td_id": 1,
+             "dni": "33516799",
+             "selected_plan": {"plan_id": 39, "obra_social": "SWISS MEDICAL", "nro_afiliado": "800006"},
+         }), \
+         patch.object(svc, "_obtener_watermark_receta", return_value=900), \
+         patch.object(svc.geclisa_client, "crear_receta", side_effect=_fake_crear_receta), \
+         patch.object(svc.geclisa_client, "obtener_links_receta", return_value=["https://apirecipe.qbitos.com/r/901"]), \
+         patch.object(svc.geclisa_client, "obtener_pdf_receta", return_value=sample_pdf):
+        out = svc.emitir_directo(
+            {
+                "tipo": "receta",
+                "origen": "historia_clinica",
+                "paciente_id": pac_id,
+                "idempotency_key": str(uuid.uuid4()),
+                "diagnostico": "Migraña",
+                "detalle_medicamentos": [
+                    {
+                        "nroreg": 12345,
+                        "generico": "Ibuprofeno",
+                        "presentacion": "600 mg",
+                        "cant": 1,
+                        "dosis": "1 cápsula",
+                        "frecuencia": "Cada 8 horas",
+                        "madId": 3,
+                        "madDescripcion": "5 días",
+                    }
+                ],
+                "enviar_whatsapp": False,
+            },
+            physician=phys,
+        )
+        assert out["prescripcion"]["estado"] == "emitida_electronica"
+        det = captured_dto["payload"]["detalle"][0]
+        assert det["madId"] == 3
+        assert det["madDescripcion"] == "5 días"
