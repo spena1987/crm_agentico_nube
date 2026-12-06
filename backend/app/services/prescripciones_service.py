@@ -354,7 +354,7 @@ def listar_prescripciones(
 ) -> Dict[str, Any]:
     sb = _require_supabase()
     q = sb.table("prescripciones_electronicas").select(
-        "*, pacientes(id, nombre_completo, dni, telefono, obra_social, plan_cobertura), "
+        "*, pacientes(id, nombre, dni, telefono, obra_social, plan_cobertura), "
         "prestadores!prescripciones_electronicas_prestador_asignado_id_fkey(id, nombre_apellido, matricula, geclisa_pre_id)"
     )
     if paciente_id and is_valid_uuid(paciente_id):
@@ -439,6 +439,16 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
     )
     selected_plan = ctx_pac.get("selected_plan") or {}
 
+    consulta_id_val = None
+    raw_consulta_id = data.get("consulta_id")
+    if raw_consulta_id and is_valid_uuid(raw_consulta_id):
+        try:
+            c_chk = sb.table("consultas_oftalmo").select("id").eq("id", raw_consulta_id).limit(1).execute()
+            if c_chk.data:
+                consulta_id_val = raw_consulta_id
+        except Exception:
+            consulta_id_val = None
+
     row_insert = {
         "tipo": tipo,
         "origen": origen,
@@ -446,7 +456,7 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
         "idempotency_key": idem_key,
         "version": 1,
         "paciente_id": paciente_id,
-        "consulta_id": data.get("consulta_id") if is_valid_uuid(data.get("consulta_id")) else None,
+        "consulta_id": consulta_id_val,
         "asesoria_id": data.get("asesoria_id") if is_valid_uuid(data.get("asesoria_id")) else None,
         "turno_quirofano_id": data.get("turno_quirofano_id") if is_valid_uuid(data.get("turno_quirofano_id")) else None,
         "reemplaza_a_id": data.get("reemplaza_a_id") if is_valid_uuid(data.get("reemplaza_a_id")) else None,
@@ -1136,7 +1146,7 @@ def despachar_prescripcion_whatsapp(
     sb = _require_supabase()
     res = (
         sb.table("prescripciones_electronicas")
-        .select("*, pacientes(id, nombre_completo, telefono), prestadores!prescripciones_electronicas_prestador_asignado_id_fkey(nombre_apellido)")
+        .select("*, pacientes(id, nombre, telefono), prestadores!prescripciones_electronicas_prestador_asignado_id_fkey(nombre_apellido)")
         .eq("id", prescripcion_id)
         .limit(1)
         .execute()
@@ -1159,7 +1169,7 @@ def despachar_prescripcion_whatsapp(
 
     pdf_bytes, pdf_filename = obtener_pdf_bytes(prescripcion_id, usuario_perfil_id=operador_id)
     conv_id = get_or_create_conversacion(row["paciente_id"], tel_norm)
-    pac_nombre = (pac.get("nombre_completo") or "Paciente").strip()
+    pac_nombre = (pac.get("nombre") or pac.get("nombre_completo") or "Paciente").strip()
     med_nombre = ((row.get("prestadores") or {}).get("nombre_apellido") or "Médico Oftalmólogo").strip()
     tipo_label = {"receta": "Receta Electrónica", "indicacion": "Indicación Médica", "certificado": "Certificado Médico"}.get(row["tipo"], "Documento Médico")
     es_fallback = row["estado"] == "emitida_fallback_local"
@@ -1289,14 +1299,14 @@ def despachar_prescripcion_whatsapp(
 
 def _despachar_aviso_anulacion_whatsapp(row: Dict[str, Any], motivo: str) -> Dict[str, Any]:
     sb = _require_supabase()
-    p_res = sb.table("pacientes").select("nombre_completo, telefono").eq("id", row["paciente_id"]).limit(1).execute()
+    p_res = sb.table("pacientes").select("nombre, telefono").eq("id", row["paciente_id"]).limit(1).execute()
     if not p_res.data:
         return {"success": False, "error": "Paciente sin datos de contacto."}
     tel_norm = normalize_phone_number(p_res.data[0].get("telefono"))
     if not tel_norm:
         return {"success": False, "error": "Teléfono inválido."}
 
-    pac_nombre = (p_res.data[0].get("nombre_completo") or "Paciente").strip()
+    pac_nombre = (p_res.data[0].get("nombre") or p_res.data[0].get("nombre_completo") or "Paciente").strip()
     tipo_label = {"receta": "Receta Electrónica", "indicacion": "Indicación Médica", "certificado": "Certificado Médico"}.get(row["tipo"], "Prescripción")
     fecha_str = str(row.get("created_at") or "")[:10]
 

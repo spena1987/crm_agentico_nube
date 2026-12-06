@@ -2,7 +2,8 @@
 Router REST FastAPI para Prescripciones Electrónicas (Geclisa API v3.25 — Ley 27.553).
 """
 
-from typing import Any, Dict, List, Optional
+import logging
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
@@ -12,7 +13,20 @@ from app.services.geclisa_auth_service import GeclisaAuthError, geclisa_physicia
 from app.services.geclisa_client import geclisa_client
 from app.services import prescripciones_service as svc
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/prescripciones", tags=["Prescripciones Electrónicas"])
+_T = TypeVar("_T")
+
+
+def _run_endpoint(action: str, fn: Callable[[], _T]) -> _T:
+    """Convierte excepciones no controladas en HTTPException para preservar cabeceras CORS."""
+    try:
+        return fn()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(f"[Prescripciones] Error no controlado en {action}: {exc}")
+        raise HTTPException(status_code=500, detail=f"Error interno al {action}: {exc}") from exc
 
 
 class SesionGeclisaLoginRequest(BaseModel):
@@ -202,13 +216,16 @@ def listar_prescripciones_api(
     include_legacy: bool = Query(default=True),
     _: str = Depends(require_module_permission("prescripciones", "ver")),
 ):
-    return svc.listar_prescripciones(
-        paciente_id=paciente_id,
-        consulta_id=consulta_id,
-        asesoria_id=asesoria_id,
-        estado=estado,
-        prestador_id=prestador_id,
-        include_legacy=include_legacy,
+    return _run_endpoint(
+        "listar prescripciones",
+        lambda: svc.listar_prescripciones(
+            paciente_id=paciente_id,
+            consulta_id=consulta_id,
+            asesoria_id=asesoria_id,
+            estado=estado,
+            prestador_id=prestador_id,
+            include_legacy=include_legacy,
+        ),
     )
 
 
@@ -219,20 +236,23 @@ def bandeja_firma_api(
     solo_mias: bool = Query(default=False),
     _: str = Depends(require_module_permission("prescripciones", "ver")),
 ):
-    target_prest = prestador_id
-    if solo_mias and not target_prest:
-        try:
-            phys = resolve_authenticated_physician(request)
-            target_prest = phys.prestador_id
-        except HTTPException:
-            target_prest = None
-    data = svc.listar_prescripciones(
-        estado="borrador_pendiente",
-        prestador_id=target_prest,
-        include_legacy=False,
-    )
-    items = data["prescripciones"]
-    return {"items": items, "total": len(items)}
+    def _exec():
+        target_prest = prestador_id
+        if solo_mias and not target_prest:
+            try:
+                phys = resolve_authenticated_physician(request)
+                target_prest = phys.prestador_id
+            except HTTPException:
+                target_prest = None
+        data = svc.listar_prescripciones(
+            estado="borrador_pendiente",
+            prestador_id=target_prest,
+            include_legacy=False,
+        )
+        items = data["prescripciones"]
+        return {"items": items, "total": len(items)}
+
+    return _run_endpoint("consultar bandeja de firma", _exec)
 
 
 @router.post("/borradores", status_code=201)
@@ -242,7 +262,10 @@ def crear_borrador_api(
     _: str = Depends(require_module_permission("prescripciones", "crear_borrador")),
 ):
     uid = _get_actor_uid(request)
-    created = svc.crear_borrador(payload.model_dump(), creador_id=uid)
+    created = _run_endpoint(
+        "crear borrador",
+        lambda: svc.crear_borrador(payload.model_dump(), creador_id=uid),
+    )
     return {"prescripcion": created}
 
 
@@ -254,38 +277,50 @@ def actualizar_borrador_api(
     _: str = Depends(require_module_permission("prescripciones", "crear_borrador")),
 ):
     uid = _get_actor_uid(request)
-    updated = svc.actualizar_borrador(prescripcion_id, payload.model_dump(exclude_unset=True), actor_id=uid)
+    updated = _run_endpoint(
+        "actualizar borrador",
+        lambda: svc.actualizar_borrador(prescripcion_id, payload.model_dump(exclude_unset=True), actor_id=uid),
+    )
     return {"prescripcion": updated}
 
 
 @router.post("/emitir")
 def emitir_directo_api(payload: EmitirDirectoRequest, request: Request):
     physician = resolve_authenticated_physician(request)
-    return svc.emitir_directo(payload.model_dump(), physician=physician)
+    return _run_endpoint(
+        "emitir prescripción",
+        lambda: svc.emitir_directo(payload.model_dump(), physician=physician),
+    )
 
 
 @router.post("/{prescripcion_id}/firmar")
 def firmar_borrador_api(prescripcion_id: str, payload: FirmarBorradorRequest, request: Request):
     physician = resolve_authenticated_physician(request)
-    return svc.firmar_borrador(
-        prescripcion_id=prescripcion_id,
-        expected_version=payload.expected_version,
-        enviar_whatsapp=payload.enviar_whatsapp,
-        physician=physician,
-        telefono_confirmado=payload.telefono_confirmado,
-        confirmado_reasignacion=payload.confirmado_reasignacion,
+    return _run_endpoint(
+        "firmar borrador",
+        lambda: svc.firmar_borrador(
+            prescripcion_id=prescripcion_id,
+            expected_version=payload.expected_version,
+            enviar_whatsapp=payload.enviar_whatsapp,
+            physician=physician,
+            telefono_confirmado=payload.telefono_confirmado,
+            confirmado_reasignacion=payload.confirmado_reasignacion,
+        ),
     )
 
 
 @router.post("/{prescripcion_id}/anular")
 def anular_prescripcion_api(prescripcion_id: str, payload: AnularPrescripcionRequest, request: Request):
     physician = resolve_authenticated_physician(request)
-    return svc.anular_prescripcion(
-        prescripcion_id=prescripcion_id,
-        expected_version=payload.expected_version,
-        motivo=payload.motivo,
-        notificar_whatsapp=payload.notificar_whatsapp,
-        physician=physician,
+    return _run_endpoint(
+        "anular prescripción",
+        lambda: svc.anular_prescripcion(
+            prescripcion_id=prescripcion_id,
+            expected_version=payload.expected_version,
+            motivo=payload.motivo,
+            notificar_whatsapp=payload.notificar_whatsapp,
+            physician=physician,
+        ),
     )
 
 
@@ -301,11 +336,14 @@ def enviar_whatsapp_api(
     ),
 ):
     uid = _get_actor_uid(request)
-    return svc.despachar_prescripcion_whatsapp(
-        prescripcion_id=prescripcion_id,
-        telefono_override=payload.telefono_confirmado,
-        operador_id=uid,
-        operador_nombre=operador_nombre,
+    return _run_endpoint(
+        "enviar WhatsApp",
+        lambda: svc.despachar_prescripcion_whatsapp(
+            prescripcion_id=prescripcion_id,
+            telefono_override=payload.telefono_confirmado,
+            operador_id=uid,
+            operador_nombre=operador_nombre,
+        ),
     )
 
 

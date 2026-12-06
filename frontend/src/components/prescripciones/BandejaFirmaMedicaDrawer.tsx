@@ -151,7 +151,7 @@ export default function BandejaFirmaMedicaDrawer({
         {
           id: emitted.id,
           titulo: emitted.titulo_documento || TIPO_LABELS[emitted.tipo],
-          paciente: item.pacientes?.nombre_completo || 'Paciente',
+          paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
           status:
             emitted.estado === 'emitida_fallback_local'
               ? 'emitida_fallback_local'
@@ -216,7 +216,7 @@ export default function BandejaFirmaMedicaDrawer({
         results.push({
           id: emitted.id,
           titulo: emitted.titulo_documento || TIPO_LABELS[emitted.tipo],
-          paciente: item.pacientes?.nombre_completo || 'Paciente',
+          paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
           status:
             emitted.estado === 'emitida_fallback_local'
               ? 'emitida_fallback_local'
@@ -232,7 +232,7 @@ export default function BandejaFirmaMedicaDrawer({
           results.push({
             id: item.id,
             titulo: item.titulo_documento || TIPO_LABELS[item.tipo],
-            paciente: item.pacientes?.nombre_completo || 'Paciente',
+            paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
             status: 'error',
             message: 'Sesión Geclisa expirada. Reintentá tras iniciar sesión.',
             pdfAvailable: false,
@@ -243,7 +243,7 @@ export default function BandejaFirmaMedicaDrawer({
         results.push({
           id: item.id,
           titulo: item.titulo_documento || TIPO_LABELS[item.tipo],
-          paciente: item.pacientes?.nombre_completo || 'Paciente',
+          paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
           status: 'error',
           message: err?.message || 'Error al emitir.',
           pdfAvailable: false,
@@ -489,7 +489,7 @@ export default function BandejaFirmaMedicaDrawer({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="text-xs font-bold text-[var(--foreground)]">
-                              {item.pacientes?.nombre_completo || 'Paciente'}
+                              {item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente'}
                             </span>
                             {item.pacientes?.dni && (
                               <span className="text-[11px] text-[var(--secondary)]">

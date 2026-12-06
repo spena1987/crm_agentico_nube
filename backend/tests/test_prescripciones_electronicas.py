@@ -540,3 +540,47 @@ def test_firmar_borrador_reasignado_requiere_confirmacion():
                 confirmado_reasignacion=False,
             )
         assert exc.value.status_code == 409
+
+
+def test_crear_borrador_consulta_id_inexistente_se_anula_y_existente_se_conserva():
+    phys = _make_physician_ctx()
+    pac_id = str(uuid.uuid4())
+    existing_cid = str(uuid.uuid4())
+    missing_cid = str(uuid.uuid4())
+    fake_sb = _FakeSupabase(
+        {
+            "pacientes": [{"id": pac_id, "nombre": "Juan Test", "dni": "33516799"}],
+            "consultas_oftalmo": [{"id": existing_cid}],
+        }
+    )
+    with patch.object(svc, "supabase", fake_sb), \
+         patch.object(svc, "_resolver_paciente_y_cobertura", return_value={
+             "paciente": {"id": pac_id, "obra_social": "SWISS MEDICAL"},
+             "ficha_id": 242646,
+             "selected_plan": {},
+         }):
+        created_missing = svc.crear_borrador(
+            {
+                "tipo": "receta",
+                "origen": "historia_clinica",
+                "paciente_id": pac_id,
+                "consulta_id": missing_cid,
+                "prestador_asignado_id": phys.prestador_id,
+                "detalle_medicamentos": [{"nroreg": 123, "generico": "ibuprofeno"}],
+            },
+            creador_id=str(uuid.uuid4()),
+        )
+        assert created_missing["consulta_id"] is None
+
+        created_existing = svc.crear_borrador(
+            {
+                "tipo": "receta",
+                "origen": "historia_clinica",
+                "paciente_id": pac_id,
+                "consulta_id": existing_cid,
+                "prestador_asignado_id": phys.prestador_id,
+                "detalle_medicamentos": [{"nroreg": 123, "generico": "ibuprofeno"}],
+            },
+            creador_id=str(uuid.uuid4()),
+        )
+        assert created_existing["consulta_id"] == existing_cid

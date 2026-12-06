@@ -106,6 +106,7 @@ export interface PrescripcionElectronica {
   updated_at?: string
   pacientes?: {
     id: string
+    nombre?: string
     nombre_completo?: string
     dni?: string
     telefono?: string
