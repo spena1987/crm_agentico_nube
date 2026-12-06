@@ -708,9 +708,13 @@ def _emitir_receta_geclisa(
     meds = row.get("detalle_medicamentos_json") or []
     _validar_items_receta(meds)
 
-    # Capturar watermark previo antes de POST /api/Recetas
-    watermark_id = _obtener_watermark_receta(ficha_id, physician.geclisa_pre_id, token)
-    sb.table("prescripciones_electronicas").update({"watermark_ultimo_id": watermark_id, "geclisa_ficha_id": ficha_id}).eq("id", row["id"]).execute()
+    # Capturar watermark previo antes de POST /api/Recetas (si Paso 1 aún no se ejecutó)
+    rec_id_existente = row.get("geclisa_receta_id")
+    if rec_id_existente:
+        rec_id = int(rec_id_existente)
+    else:
+        watermark_id = _obtener_watermark_receta(ficha_id, physician.geclisa_pre_id, token)
+        sb.table("prescripciones_electronicas").update({"watermark_ultimo_id": watermark_id, "geclisa_ficha_id": ficha_id}).eq("id", row["id"]).execute()
 
     detalle_dto = []
     for item in meds:
@@ -731,40 +735,70 @@ def _emitir_receta_geclisa(
             }
         )
 
-    receta_dto = {
-        "fichaId": ficha_id,
-        "preId": physician.geclisa_pre_id,
-        "recFecha": _now_ar().strftime("%Y-%m-%dT00:00:00"),
-        "tdId": pac_ctx.get("td_id") or 1,
-        "nroDoc": pac_ctx.get("dni") or "",
-        "osPlan": str(row.get("os_plan") or ""),
-        "nroAfil": str(row.get("nro_afiliado") or ""),
-        "diagnostico": str(row.get("diagnostico") or "Control oftalmológico"),
-        "planId": row.get("plan_id"),
-        "observaciones": f"CRM:{row['id'][:8]}",
-        "espId": esp_id,
-        "detalle": detalle_dto,
-    }
+    if not rec_id_existente:
+        receta_dto = {
+            "fichaId": ficha_id,
+            "preId": physician.geclisa_pre_id,
+            "recFecha": _now_ar().strftime("%Y-%m-%dT00:00:00"),
+            "tdId": pac_ctx.get("td_id") or 1,
+            "nroDoc": pac_ctx.get("dni") or "",
+            "osPlan": str(row.get("os_plan") or ""),
+            "nroAfil": str(row.get("nro_afiliado") or ""),
+            "diagnostico": str(row.get("diagnostico") or "Control oftalmológico"),
+            "planId": row.get("plan_id"),
+            "observaciones": f"CRM:{row['id'][:8]}",
+            "espId": esp_id,
+            "detalle": detalle_dto,
+        }
 
+        try:
+            res_post = geclisa_client.crear_receta(receta_dto, token=token)
+        except GeclisaUnauthorizedError:
+            geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
+            raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció. Volvé a iniciar sesión.")
+        except requests.exceptions.Timeout:
+            _marcar_error(row["id"], row["version"], "Timeout al emitir receta en Geclisa. Reintentá para conciliar sin duplicar.")
+            raise HTTPException(status_code=504, detail="Geclisa demoró en responder. Reintentá para verificar si la receta se registró.")
+        except Exception as exc:
+            _marcar_error(row["id"], row["version"], str(exc))
+            raise HTTPException(status_code=502, detail=f"Error comunicando con Geclisa: {exc}")
+
+        if not res_post.get("success") or not res_post.get("receta_id"):
+            err_txt = res_post.get("error") or "Geclisa rechazó el alta de la receta."
+            _marcar_error(row["id"], row["version"], err_txt)
+            raise HTTPException(status_code=502, detail=err_txt)
+
+        rec_id = int(res_post["receta_id"])
+        sb.table("prescripciones_electronicas").update({"geclisa_receta_id": rec_id, "geclisa_ficha_id": ficha_id}).eq("id", row["id"]).execute()
+
+    # Paso 2 para recetas: emitir electrónicamente contra QBI2/APIRecipe vía Geclisa
+    recipe_error: Optional[str] = None
+    recipe_extra_links: List[str] = []
     try:
-        res_post = geclisa_client.crear_receta(receta_dto, token=token)
+        res_recipe = geclisa_client.crear_receta_recipe(rec_id, token=token)
+        if res_recipe.get("success"):
+            recipe_extra_links = _extract_links_list(res_recipe.get("data"))
+        else:
+            recipe_error = f"QBI2/APIRecipe rechazó la emisión electrónica (HTTP {res_recipe.get('status_code')}): {res_recipe.get('error')}"
+            logger.warning(f"Receta {rec_id}: {recipe_error}")
     except GeclisaUnauthorizedError:
         geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
-        raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció. Volvé a iniciar sesión.")
+        raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció en la emisión electrónica.")
     except requests.exceptions.Timeout:
-        _marcar_error(row["id"], row["version"], "Timeout al emitir receta en Geclisa. Reintentá para conciliar sin duplicar.")
-        raise HTTPException(status_code=504, detail="Geclisa demoró en responder. Reintentá para verificar si la receta se registró.")
+        recipe_error = "Timeout del validador electrónico externo (crear-receta-recipe) tras guardar localmente en Geclisa."
+        logger.warning(f"Receta {rec_id}: {recipe_error}")
     except Exception as exc:
-        _marcar_error(row["id"], row["version"], str(exc))
-        raise HTTPException(status_code=502, detail=f"Error comunicando con Geclisa: {exc}")
+        recipe_error = f"Error invocando validador electrónico externo: {exc}"
+        logger.warning(f"Receta {rec_id}: {recipe_error}")
 
-    if not res_post.get("success") or not res_post.get("receta_id"):
-        err_txt = res_post.get("error") or "Geclisa rechazó el alta de la receta."
-        _marcar_error(row["id"], row["version"], err_txt)
-        raise HTTPException(status_code=502, detail=err_txt)
-
-    rec_id = int(res_post["receta_id"])
-    return _completar_estado_y_artefactos_receta(row, rec_id, physician, token)
+    return _completar_estado_y_artefactos_receta(
+        row,
+        rec_id,
+        physician,
+        token,
+        fallback_motivo_override=recipe_error,
+        extra_links=recipe_extra_links,
+    )
 
 
 def _completar_estado_y_artefactos_receta(
@@ -772,6 +806,8 @@ def _completar_estado_y_artefactos_receta(
     rec_id: int,
     physician: PhysicianContext,
     token: str,
+    fallback_motivo_override: Optional[str] = None,
+    extra_links: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     sb = _require_supabase()
     links_list: List[str] = []
@@ -784,9 +820,16 @@ def _completar_estado_y_artefactos_receta(
     except Exception as exc:
         logger.warning(f"Receta {rec_id} emitida, error obteniendo links: {exc}")
 
+    if not links_list and extra_links:
+        links_list = list(extra_links)
+
     es_electronica = len(links_list) > 0
     estado_final = "emitida_electronica" if es_electronica else "emitida_fallback_local"
-    fallback_motivo = None if es_electronica else "Geclisa registró la receta localmente sin link electrónico habilitado."
+    fallback_motivo = (
+        None
+        if es_electronica
+        else (fallback_motivo_override or "Geclisa registró la receta localmente sin link electrónico habilitado.")
+    )
 
     storage_path = None
     try:
@@ -1110,6 +1153,15 @@ def anular_prescripcion(
             del_res = geclisa_client.anular_receta(rec_id, token=token)
             if not del_res.get("success"):
                 raise HTTPException(status_code=409, detail=f"Geclisa rechazó DELETE de receta: {del_res.get('error')}")
+            if row["estado"] == "emitida_electronica":
+                try:
+                    rec_an = geclisa_client.anular_receta_recipe(rec_id, token=token)
+                    if not rec_an.get("success"):
+                        logger.warning(f"Receta {rec_id} anulada en Geclisa, aviso en anular-receta-recipe: {rec_an.get('error')}")
+                except GeclisaUnauthorizedError:
+                    raise
+                except Exception as exc:
+                    logger.warning(f"Aviso llamando anular-receta-recipe para receta {rec_id}: {exc}")
         elif row["tipo"] in ("indicacion", "certificado") and row.get("geclisa_im_id"):
             im_id = int(row["geclisa_im_id"])
             perm_ind = geclisa_client.validar_permiso_indicacion(im_id, token_override=token)

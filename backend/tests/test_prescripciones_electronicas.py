@@ -430,10 +430,12 @@ def test_anular_prescripcion_preserves_storage_pdf_and_marks_anulada():
          patch.object(svc.geclisa_physician_session_manager, "get_active_token", return_value="med-tok"), \
          patch.object(svc.geclisa_client, "validar_permiso_receta", return_value={"status_code": 200, "data": {"puedeEliminar": True}}), \
          patch.object(svc.geclisa_client, "anular_receta", return_value={"success": True, "status_code": 200}), \
+         patch.object(svc.geclisa_client, "anular_receta_recipe", return_value={"success": True, "status_code": 200}) as mock_anular_recipe, \
          patch.object(svc, "_despachar_aviso_anulacion_whatsapp", return_value={"success": True, "wamid": "wamid.1"}) as mock_wa:
         res = svc.anular_prescripcion(presc_id, expected_version=2, motivo="Cambio esquema", notificar_whatsapp=True, physician=phys)
         assert res["prescripcion"]["estado"] == "anulada"
         assert res["prescripcion"]["pdf_storage_path"] == "2026/12/x.pdf"
+        mock_anular_recipe.assert_called_once_with(777, token="med-tok")
         mock_wa.assert_called_once()
 
 
@@ -612,6 +614,7 @@ def test_emitir_receta_envia_mad_id_y_mad_descripcion():
          }), \
          patch.object(svc, "_obtener_watermark_receta", return_value=900), \
          patch.object(svc.geclisa_client, "crear_receta", side_effect=_fake_crear_receta), \
+         patch.object(svc.geclisa_client, "crear_receta_recipe", return_value={"success": True, "status_code": 200, "data": {}}) as mock_recipe, \
          patch.object(svc.geclisa_client, "obtener_links_receta", return_value=["https://apirecipe.qbitos.com/r/901"]), \
          patch.object(svc.geclisa_client, "obtener_pdf_receta", return_value=sample_pdf):
         out = svc.emitir_directo(
@@ -637,6 +640,7 @@ def test_emitir_receta_envia_mad_id_y_mad_descripcion():
             },
             physician=phys,
         )
+        mock_recipe.assert_called_once_with(901, token="med-tok")
         assert out["prescripcion"]["estado"] == "emitida_electronica"
         det = captured_dto["payload"]["detalle"][0]
         assert det["madId"] == 3
@@ -644,3 +648,53 @@ def test_emitir_receta_envia_mad_id_y_mad_descripcion():
         assert det["frecuencia"] == "1c/8 hs"
         assert svc._normalizar_frecuencia_geclisa("1c/12hs") == "1c/12hs"
         assert svc._normalizar_frecuencia_geclisa("Cada 6 horas") == "1c/6hs"
+
+
+def test_emitir_receta_paso2_rechazo_qbi2_guarda_motivo_exacto():
+    phys = _make_physician_ctx()
+    pac_id = str(uuid.uuid4())
+    fake_sb = _FakeSupabase(
+        {
+            "pacientes": [{"id": pac_id, "nombre": "Juan Test", "dni": "33516799", "geclisa_ficha_id": 242646}],
+        }
+    )
+    sample_pdf = _make_sample_pdf_bytes()
+    with patch.object(svc, "supabase", fake_sb), \
+         patch.object(svc.geclisa_physician_session_manager, "get_active_token", return_value="med-tok"), \
+         patch.object(svc, "_resolver_paciente_y_cobertura", return_value={
+             "paciente": {"id": pac_id, "obra_social": "SWISS MEDICAL"},
+             "ficha_id": 242646,
+             "td_id": 1,
+             "dni": "33516799",
+             "selected_plan": {"plan_id": 23, "obra_social": "SWISS MEDICAL", "nro_afiliado": "800006"},
+         }), \
+         patch.object(svc, "_obtener_watermark_receta", return_value=900), \
+         patch.object(svc.geclisa_client, "crear_receta", return_value={"success": True, "receta_id": 902}), \
+         patch.object(svc.geclisa_client, "crear_receta_recipe", return_value={"success": False, "status_code": 400, "error": "Falta REFEPS del profesional"}), \
+         patch.object(svc.geclisa_client, "obtener_links_receta", return_value=[]), \
+         patch.object(svc.geclisa_client, "obtener_pdf_receta", return_value=sample_pdf):
+        out = svc.emitir_directo(
+            {
+                "tipo": "receta",
+                "origen": "historia_clinica",
+                "paciente_id": pac_id,
+                "idempotency_key": str(uuid.uuid4()),
+                "diagnostico": "Migraña",
+                "detalle_medicamentos": [
+                    {
+                        "nroreg": 12345,
+                        "generico": "Ibuprofeno",
+                        "presentacion": "600 mg",
+                        "cant": 1,
+                        "dosis": "1 cápsula",
+                        "frecuencia": "1c/8 hs",
+                        "madId": 4,
+                        "madDescripcion": "7 días",
+                    }
+                ],
+                "enviar_whatsapp": False,
+            },
+            physician=phys,
+        )
+        assert out["prescripcion"]["estado"] == "emitida_fallback_local"
+        assert "Falta REFEPS del profesional" in (out["prescripcion"]["fallback_motivo"] or "")

@@ -2726,6 +2726,60 @@ class GeclisaClient:
             body = resp.text
         return {"status_code": resp.status_code, "data": body}
 
+    def crear_receta_recipe(self, receta_id: int, token: str) -> Dict[str, Any]:
+        """Paso 2 para recetas: emite electrónicamente la receta vía QBI2/APIRecipe en Geclisa."""
+        url = f"{self.base_url}/api/ObrasSociales/crear-receta-recipe"
+        headers = self._get_headers(token_override=token)
+        resp = self._do_request(
+            "POST",
+            url,
+            headers=headers,
+            params={"idReceta": int(receta_id)},
+            timeout=30,
+            allow_retry=False,
+        )
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("La sesión Geclisa del médico expiró o fue rechazada (HTTP 401).")
+        try:
+            body = resp.json() if resp.content else {}
+        except Exception:
+            body = resp.text
+        if resp.status_code in (200, 201):
+            return {"success": True, "status_code": resp.status_code, "data": body}
+        err_msg = None
+        if isinstance(body, dict):
+            err_msg = body.get("error") or body.get("message") or body.get("detail")
+        elif isinstance(body, str) and body.strip():
+            err_msg = body.strip()
+        return {
+            "success": False,
+            "status_code": resp.status_code,
+            "error": str(err_msg or resp.text or f"HTTP {resp.status_code}")[:500],
+            "data": body,
+        }
+
+    def anular_receta_recipe(self, receta_id: int, token: str) -> Dict[str, Any]:
+        """Anula el comprobante electrónico QBI2/APIRecipe asociado a una receta Geclisa."""
+        url = f"{self.base_url}/api/ObrasSociales/anular-receta-recipe"
+        headers = self._get_headers(token_override=token)
+        resp = self._do_request(
+            "DELETE",
+            url,
+            headers=headers,
+            params={"idReceta": int(receta_id)},
+            timeout=20,
+            allow_retry=False,
+        )
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code in (200, 204):
+            return {"success": True, "status_code": resp.status_code, "error": None}
+        return {
+            "success": False,
+            "status_code": resp.status_code,
+            "error": resp.text[:500] or f"HTTP {resp.status_code}",
+        }
+
     def anular_receta(self, receta_id: int, token: str) -> Dict[str, Any]:
         url = f"{self.base_url}/api/Recetas/{receta_id}"
         headers = self._get_headers(token_override=token)
