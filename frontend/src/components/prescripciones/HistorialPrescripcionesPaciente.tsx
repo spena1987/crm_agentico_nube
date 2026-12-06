@@ -1,0 +1,260 @@
+'use client'
+
+import React, { useState } from 'react'
+import {
+  AlertTriangle,
+  Ban,
+  CheckCircle2,
+  Clock,
+  Copy,
+  FileText,
+  RefreshCw,
+  Send,
+  XCircle,
+} from 'lucide-react'
+import { prescripcionesApi, PrescripcionElectronica } from '@/lib/prescripcionesApi'
+
+interface HistorialPrescripcionesPacienteProps {
+  prescripciones: PrescripcionElectronica[]
+  legacyIndicaciones?: any[]
+  legacyRecetas?: any[]
+  soloTipos?: Array<'receta' | 'indicacion' | 'certificado'>
+  onUpdated: () => void
+  onSolicitarLoginGeclisa: () => void
+}
+
+const ESTADO_BADGE: Record<string, { label: string; cls: string }> = {
+  borrador_pendiente: { label: 'Pendiente Firma', cls: 'bg-amber-100 text-amber-800 border-amber-200' },
+  emitida_electronica: { label: 'Emitida Electrónica', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  emitida_fallback_local: { label: 'Sin Validez Electrónica (Fallback)', cls: 'bg-orange-100 text-orange-900 border-orange-200' },
+  error_emision: { label: 'Error / Reconciliar', cls: 'bg-red-100 text-red-800 border-red-200' },
+  anulada: { label: 'Anulada', cls: 'bg-slate-200 text-slate-600 border-slate-300 line-through' },
+}
+
+export default function HistorialPrescripcionesPaciente({
+  prescripciones,
+  legacyIndicaciones = [],
+  legacyRecetas = [],
+  soloTipos,
+  onUpdated,
+  onSolicitarLoginGeclisa,
+}: HistorialPrescripcionesPacienteProps) {
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [msg, setMsg] = useState<string | null>(null)
+
+  const filtradas = soloTipos
+    ? prescripciones.filter((p) => soloTipos.includes(p.tipo))
+    : prescripciones
+
+  const handleOpenPdf = async (id: string) => {
+    setBusyId(id)
+    setMsg(null)
+    try {
+      await prescripcionesApi.abrirPdf(id)
+    } catch (err: any) {
+      setMsg(err?.message || 'Error abriendo PDF.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleEnviarWa = async (p: PrescripcionElectronica) => {
+    const tel = p.pacientes?.telefono || ''
+    const confirmado = window.prompt('Confirmar número de WhatsApp del paciente:', tel)
+    if (confirmado === null) return
+    setBusyId(p.id)
+    setMsg(null)
+    try {
+      const res = await prescripcionesApi.enviarWhatsapp(p.id, confirmado)
+      if (!res?.success) {
+        setMsg(res?.error || 'No se pudo enviar por WhatsApp.')
+      } else {
+        setMsg('Documento enviado por WhatsApp.')
+      }
+      onUpdated()
+    } catch (err: any) {
+      setMsg(err?.message || 'Error al enviar WhatsApp.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleAnular = async (p: PrescripcionElectronica) => {
+    const motivo = window.prompt('Motivo de anulación en Geclisa (obligatorio):')
+    if (!motivo || !motivo.trim()) return
+    setBusyId(p.id)
+    setMsg(null)
+    try {
+      const res = await prescripcionesApi.anular(p.id, {
+        expected_version: p.version,
+        motivo: motivo.trim(),
+        notificar_whatsapp: true,
+      })
+      if (res.whatsapp_anulacion && res.whatsapp_anulacion.success === false) {
+        setMsg(`Anulada en Geclisa, pero falló el aviso WhatsApp: ${res.whatsapp_anulacion.error}`)
+      } else {
+        setMsg('Prescripción anulada correctamente en Geclisa.')
+      }
+      onUpdated()
+    } catch (err: any) {
+      if (err?.status === 401) onSolicitarLoginGeclisa()
+      setMsg(err?.message || 'Error al anular prescripción.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const handleReintentar = async (p: PrescripcionElectronica) => {
+    setBusyId(p.id)
+    setMsg(null)
+    try {
+      await prescripcionesApi.firmarBorrador(p.id, {
+        expected_version: p.version,
+        enviar_whatsapp: true,
+      })
+      setMsg('Reintento / conciliación completada.')
+      onUpdated()
+    } catch (err: any) {
+      if (err?.status === 401) onSolicitarLoginGeclisa()
+      setMsg(err?.message || 'Error al reintentar.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      {msg && (
+        <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">{msg}</div>
+      )}
+
+      {filtradas.length === 0 ? (
+        <p className="text-xs text-slate-500 italic py-2">No hay registros en prescripciones electrónicas.</p>
+      ) : (
+        <div className="space-y-2.5">
+          {filtradas.map((p) => {
+            const badge = ESTADO_BADGE[p.estado] || ESTADO_BADGE.borrador_pendiente
+            const isBusy = busyId === p.id
+            return (
+              <div key={p.id} className="rounded-xl border border-slate-200 bg-white p-3 shadow-2xs space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold uppercase text-slate-800">{p.tipo}</span>
+                    <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
+                      {badge.label}
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      {new Date(p.created_at).toLocaleString('es-AR')}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(p.estado === 'emitida_electronica' || p.estado === 'emitida_fallback_local' || p.estado === 'anulada') && (p.geclisa_receta_id || p.geclisa_im_id) && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleOpenPdf(p.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        <FileText className="h-3.5 w-3.5" /> PDF
+                      </button>
+                    )}
+                    {p.link_electronico && p.estado === 'emitida_electronica' && (
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard?.writeText(p.link_electronico || '')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100"
+                      >
+                        <Copy className="h-3.5 w-3.5" /> Link
+                      </button>
+                    )}
+                    {(p.estado === 'emitida_electronica' || p.estado === 'emitida_fallback_local') && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleEnviarWa(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100"
+                        >
+                          <Send className="h-3.5 w-3.5" /> WhatsApp ({p.whatsapp_status})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleAnular(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100"
+                        >
+                          <Ban className="h-3.5 w-3.5" /> Anular
+                        </button>
+                      </>
+                    )}
+                    {p.estado === 'error_emision' && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleReintentar(p)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" /> Reintentar / Conciliar
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {p.tipo === 'receta' && p.detalle_medicamentos_json?.length > 0 && (
+                  <ul className="text-xs text-slate-700 list-disc pl-5 space-y-0.5">
+                    {p.detalle_medicamentos_json.map((m, i) => (
+                      <li key={i}>
+                        <span className="font-semibold">{m.generico}</span> {m.sugerencia ? `(${m.sugerencia})` : ''} — {m.presentacion} • {m.dosis} {m.frecuencia}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {p.texto_indicacion && (
+                  <p className="text-xs text-slate-700 whitespace-pre-line line-clamp-3">{p.texto_indicacion}</p>
+                )}
+
+                {p.fallback_motivo && p.estado === 'emitida_fallback_local' && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-orange-800">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{p.fallback_motivo}</span>
+                  </div>
+                )}
+
+                {p.ultimo_error && p.estado === 'error_emision' && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-red-700">
+                    <XCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{p.ultimo_error}</span>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Histórico solo lectura de tablas legadas */}
+      {legacyRecetas.length > 0 && (!soloTipos || soloTipos.includes('receta')) && (
+        <div className="pt-2 border-t border-slate-100 space-y-1.5">
+          <p className="text-[11px] font-semibold uppercase text-slate-400">Histórico previo (solo lectura)</p>
+          {legacyRecetas.map((r: any) => (
+            <div key={r.id} className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              <span className="font-semibold">{r.fecha}</span> • {r.diagnostico || 'Receta histórica CRM'}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {legacyIndicaciones.length > 0 && (!soloTipos || soloTipos.includes('indicacion')) && (
+        <div className="pt-2 border-t border-slate-100 space-y-1.5">
+          <p className="text-[11px] font-semibold uppercase text-slate-400">Indicaciones previas (solo lectura)</p>
+          {legacyIndicaciones.map((ind: any) => (
+            <div key={ind.id} className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              <span className="font-semibold">{ind.practica_nombre || 'Indicación histórica'}</span> • Geclisa #{ind.geclisa_im_id || '-'}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

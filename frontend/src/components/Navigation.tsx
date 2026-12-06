@@ -38,11 +38,14 @@ import {
   AlertCircle,
   Loader2,
   MessageSquareText,
-  ClipboardCheck
+  ClipboardCheck,
+  FileSignature
 } from 'lucide-react'
 
 import { apiFetch, BACKEND_URL } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
+import { prescripcionesApi } from '@/lib/prescripcionesApi'
+import BandejaFirmaMedicaDrawer from './prescripciones/BandejaFirmaMedicaDrawer'
 
 interface SubNavItem {
   code: string
@@ -131,6 +134,8 @@ export default function Navigation() {
 
   // Modal de autogestión de contraseña
   const [showPassModal, setShowPassModal] = useState(false)
+  const [showBandejaFirma, setShowBandejaFirma] = useState(false)
+  const [bandejaPendientesCount, setBandejaPendientesCount] = useState<number>(0)
   const [selfNewPass, setSelfNewPass] = useState('')
   const [selfConfirmPass, setSelfConfirmPass] = useState('')
   const [showSelfPass, setShowSelfPass] = useState(false)
@@ -328,6 +333,28 @@ export default function Navigation() {
       }
     }
   }, [])
+
+  useEffect(() => {
+    if (!user || (!isAdmin && !canAccess('prescripciones'))) return
+    let cancelled = false
+    const cargarPendientesFirma = () => {
+      prescripcionesApi
+        .bandejaFirma(true)
+        .then((resB) => {
+          if (!cancelled) setBandejaPendientesCount(resB.total || 0)
+        })
+        .catch(() => {})
+    }
+    cargarPendientesFirma()
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      cargarPendientesFirma()
+    }, 60000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [user, isAdmin, canAccess])
 
   const toggleCollapse = () => {
     const next = !isCollapsed
@@ -574,8 +601,39 @@ export default function Navigation() {
         </nav>
       </div>
 
-      {/* Footer del Sidebar con Usuario, Rol y Logout */}
-      <div className="p-3 border-t border-[var(--border)]">
+      {/* Footer del Sidebar con Bandeja de Firma, Usuario, Rol y Logout */}
+      <div className="p-3 border-t border-[var(--border)] space-y-2">
+        {(isAdmin || canAccess('prescripciones')) && (
+          <button
+            type="button"
+            onClick={() => {
+              setMobileOpen(false)
+              setShowBandejaFirma(true)
+            }}
+            className={`w-full flex items-center rounded-xl border border-blue-200 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 hover:bg-blue-100/80 dark:hover:bg-blue-900/40 transition-colors relative ${
+              isCollapsed ? 'p-2 justify-center' : 'px-3 py-2 justify-between gap-2'
+            }`}
+            title="Bandeja de Firma Médica (Prescripciones pendientes)"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <FileSignature size={16} className="shrink-0" />
+              {!isCollapsed && (
+                <span className="text-xs font-bold truncate">Bandeja Firma</span>
+              )}
+            </span>
+            {bandejaPendientesCount > 0 && (
+              <span
+                className={`${
+                  isCollapsed
+                    ? 'absolute -top-1 -right-1 text-[9px] px-1 min-w-[16px] h-4'
+                    : 'text-[10px] px-1.5 py-0.5'
+                } bg-amber-500 text-white font-bold rounded-full flex items-center justify-center`}
+              >
+                {bandejaPendientesCount > 99 ? '99+' : bandejaPendientesCount}
+              </span>
+            )}
+          </button>
+        )}
         <div className={`flex items-center rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-[var(--border)] transition-all ${
           isCollapsed ? 'p-1.5 justify-center' : 'p-2.5 justify-between gap-2'
         }`}>
@@ -787,6 +845,12 @@ export default function Navigation() {
           </div>
         </div>
       )}
+
+      <BandejaFirmaMedicaDrawer
+        isOpen={showBandejaFirma}
+        onClose={() => setShowBandejaFirma(false)}
+        onPendingCountChange={setBandejaPendientesCount}
+      />
     </>
   )
 }

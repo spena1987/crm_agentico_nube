@@ -32,6 +32,8 @@ import ModalResumenWhatsApp from './historia-clinica/whatsapp/ModalResumenWhatsA
 import ModalVideosWhatsApp from './historia-clinica/whatsapp/ModalVideosWhatsApp'
 import PrintContainer from './historia-clinica/print/PrintTemplates'
 import DrawerAccionesRapidas, { DrawerTab } from './historia-clinica/DrawerAccionesRapidas'
+import ModalSesionGeclisa from './prescripciones/ModalSesionGeclisa'
+import { prescripcionesApi, PrescripcionElectronica, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
 import { 
   PacienteData, 
   HistoriaClinicaOftalmo, 
@@ -99,6 +101,10 @@ export default function ModalHistoriaClinica({
   const [recetasAnteojos, setRecetasAnteojos] = useState<RecetaAnteojos[]>([])
   const [recetasFarmacos, setRecetasFarmacos] = useState<RecetaFarmacos[]>([])
   const [pedidosEstudios, setPedidosEstudios] = useState<PedidoEstudios[]>([])
+  const [prescripciones, setPrescripciones] = useState<PrescripcionElectronica[]>([])
+  const [legacyIndicaciones, setLegacyIndicaciones] = useState<any[]>([])
+  const [sesionGeclisa, setSesionGeclisa] = useState<SesionGeclisaEstado | null>(null)
+  const [modalSesionGeclisaOpen, setModalSesionGeclisaOpen] = useState(false)
 
   const [cargando, setCargando] = useState<boolean>(true)
   const [guardando, setGuardando] = useState<boolean>(false)
@@ -256,6 +262,20 @@ export default function ModalHistoriaClinica({
       setRecetasAnteojos(data.recetas_anteojos || [])
       setRecetasFarmacos(data.recetas_farmacos || [])
       setPedidosEstudios(data.pedidos_estudios || [])
+      setPrescripciones(data.prescripciones_electronicas || [])
+      try {
+        const pRes = await prescripcionesApi.listar({ paciente_id: pacienteId, include_legacy: true })
+        setPrescripciones(pRes.prescripciones || [])
+        setLegacyIndicaciones(pRes.legacy_indicaciones || [])
+      } catch {
+        // fallback silencioso si rol no tiene prescripciones:ver
+      }
+      try {
+        const sEst = await prescripcionesApi.getSesionEstado()
+        setSesionGeclisa(sEst)
+      } catch {
+        setSesionGeclisa(null)
+      }
 
       setUltimoGuardado(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
     } catch (err: any) {
@@ -1098,6 +1118,19 @@ export default function ModalHistoriaClinica({
                 <TabRecetasMedicamentos
                   paciente={pacienteData}
                   recetas={recetasFarmacos}
+                  consultaId={consultaActiva?.id}
+                  diagnosticoInicial={consultaActiva?.conducta?.dx_presuntivo || ''}
+                  prescripciones={prescripciones}
+                  sesionGeclisa={sesionGeclisa}
+                  onSolicitarLoginGeclisa={() => setModalSesionGeclisaOpen(true)}
+                  onRefreshPrescripciones={() => {
+                    if (paciente?.id) {
+                      prescripcionesApi.listar({ paciente_id: paciente.id, include_legacy: true }).then((r) => {
+                        setPrescripciones(r.prescripciones || [])
+                        setLegacyIndicaciones(r.legacy_indicaciones || [])
+                      }).catch(() => {})
+                    }
+                  }}
                   onAddReceta={handleAddRecetaFarmacos}
                   onDeleteReceta={handleDeleteRecetaFarmacos}
                   onImprimirReceta={receta => handleImprimir({ tipo: 'receta_farmacos', recetaFarmacos: receta })}
@@ -1107,6 +1140,19 @@ export default function ModalHistoriaClinica({
               {activeTab === 'indicaciones' && pacienteData && (
                 <TabIndicaciones
                   paciente={pacienteData}
+                  consultaId={consultaActiva?.id}
+                  prescripciones={prescripciones}
+                  legacyIndicaciones={legacyIndicaciones}
+                  sesionGeclisa={sesionGeclisa}
+                  onSolicitarLoginGeclisa={() => setModalSesionGeclisaOpen(true)}
+                  onRefreshPrescripciones={() => {
+                    if (paciente?.id) {
+                      prescripcionesApi.listar({ paciente_id: paciente.id, include_legacy: true }).then((r) => {
+                        setPrescripciones(r.prescripciones || [])
+                        setLegacyIndicaciones(r.legacy_indicaciones || [])
+                      }).catch(() => {})
+                    }
+                  }}
                   onImprimirTexto={(titulo, contenido) => handleImprimir({ tipo: 'indicaciones', indicacionesTexto: { titulo, contenido } })}
                 />
               )}
@@ -1185,6 +1231,9 @@ export default function ModalHistoriaClinica({
             onAddRecetaFarmacos={handleAddRecetaFarmacos}
             onDeleteRecetaFarmacos={handleDeleteRecetaFarmacos}
             onImprimirRecetaFarmacos={receta => handleImprimir({ tipo: 'receta_farmacos', recetaFarmacos: receta })}
+            sesionGeclisa={sesionGeclisa}
+            onSolicitarLoginGeclisa={() => setModalSesionGeclisaOpen(true)}
+            onPrescripcionEmitida={(p) => setPrescripciones(prev => [p, ...prev])}
             onAddPedidoEstudios={handleAddPedidoEstudios}
             onDeletePedidoEstudios={handleDeletePedidoEstudios}
             onImprimirPedidoEstudios={pedido => handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedido })}
@@ -1205,6 +1254,13 @@ export default function ModalHistoriaClinica({
             indicacionesTexto={printConfig.indicacionesTexto}
           />
         )}
+
+        <ModalSesionGeclisa
+          isOpen={modalSesionGeclisaOpen}
+          onClose={() => setModalSesionGeclisaOpen(false)}
+          sesionEstado={sesionGeclisa}
+          onSesionActualizada={(est) => setSesionGeclisa(est)}
+        />
       </div>
     </div>
   )

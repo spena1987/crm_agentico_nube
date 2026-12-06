@@ -235,6 +235,8 @@ export default function NomencladorSettingsCard() {
     titulo: '',
     categoria: 'Cataratas',
     tipo_fase: 'postquirurgico' as 'prequirurgico' | 'postquirurgico' | 'ambos',
+    tipo_prescripcion: 'indicacion' as 'indicacion' | 'certificado',
+    soporta_prescripcion_electronica: false,
     activo: true,
     cuerpo_indicaciones: '',
     medicamentos: [] as { droga: string; dosis: string; frecuencia: string; duracion: string; instrucciones: string }[],
@@ -1365,6 +1367,8 @@ export default function NomencladorSettingsCard() {
       titulo: '',
       categoria: 'Cataratas',
       tipo_fase: 'postquirurgico',
+      tipo_prescripcion: 'indicacion',
+      soporta_prescripcion_electronica: false,
       activo: true,
       cuerpo_indicaciones: '',
       medicamentos: [],
@@ -1381,6 +1385,8 @@ export default function NomencladorSettingsCard() {
       titulo: item.titulo || '',
       categoria: item.categoria || 'Cataratas',
       tipo_fase: item.tipo_fase || 'postquirurgico',
+      tipo_prescripcion: item.tipo_prescripcion === 'certificado' ? 'certificado' : 'indicacion',
+      soporta_prescripcion_electronica: Boolean(item.soporta_prescripcion_electronica),
       activo: item.activo !== false,
       cuerpo_indicaciones: item.cuerpo_indicaciones || '',
       medicamentos: Array.isArray(item.medicamentos) ? item.medicamentos : [],
@@ -4048,6 +4054,40 @@ export default function NomencladorSettingsCard() {
                     className="rounded text-rose-600 focus:ring-rose-500"
                   />
                   <span>Habilitada</span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 p-2.5 bg-blue-50/60 dark:bg-blue-950/20 rounded-xl border border-blue-200 dark:border-blue-800/50">
+                <div className="flex items-center gap-3">
+                  <span className="font-bold text-blue-800 dark:text-blue-300">Prescripción Electrónica:</span>
+                  <select
+                    value={indicacionForm.tipo_prescripcion}
+                    onChange={(e) =>
+                      setIndicacionForm({
+                        ...indicacionForm,
+                        tipo_prescripcion: e.target.value === 'certificado' ? 'certificado' : 'indicacion',
+                      })
+                    }
+                    className="px-2 py-1 rounded-lg border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 text-xs font-semibold text-[var(--foreground)]"
+                  >
+                    <option value="indicacion">Indicación Clínica</option>
+                    <option value="certificado">Certificado Médico</option>
+                  </select>
+                </div>
+
+                <label className="inline-flex items-center gap-1.5 cursor-pointer font-bold text-blue-800 dark:text-blue-300">
+                  <input
+                    type="checkbox"
+                    checked={indicacionForm.soporta_prescripcion_electronica}
+                    onChange={(e) =>
+                      setIndicacionForm({
+                        ...indicacionForm,
+                        soporta_prescripcion_electronica: e.target.checked,
+                      })
+                    }
+                    className="rounded text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Soporta Prescripción Electrónica (Geclisa)</span>
                 </label>
               </div>
 

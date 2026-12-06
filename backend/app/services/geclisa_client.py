@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 GECLISA_INT32_MAX = 2_147_483_647
 
 
+class GeclisaUnauthorizedError(Exception):
+    """Se lanza cuando Geclisa rechaza un token de médico con HTTP 401."""
+    pass
+
+
 def es_ficha_geclisa_valida(ficha_id: Any) -> bool:
     """
     Valida que el ID de ficha Geclisa sea un entero positivo dentro del rango Int32
@@ -71,13 +76,22 @@ class GeclisaClient:
         self._stock_lotes_cache: Dict[int, Any] = {}
         self._stock_cache_ttl: float = 45.0
 
+        # Caché en memoria para pre-chequeo de prescripción electrónica (TTL 600 s)
+        self._pe_prestadores_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
+        self._pe_componentes_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
+        self._pe_plantillas_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
+        self._pe_cache_ttl: float = 600.0
+
     def _do_request(self, method: str, url: str, **kwargs) -> requests.Response:
         """
         Ejecuta una petición HTTP contra Geclisa con reintento automático, connect timeout acotado,
         circuit breaker ante caídas prolongadas y fallback por IP si falla la resolución DNS.
+        Cuando allow_retry=False (escrituras legales), no reintenta ni abre el circuit breaker,
+        y restringe el fallback IP estrictamente a errores DNS previos a la conexión.
         """
+        allow_retry = kwargs.pop("allow_retry", True)
         now_cb = time.time()
-        if now_cb < getattr(self, "_circuit_open_until", 0.0):
+        if allow_retry and now_cb < getattr(self, "_circuit_open_until", 0.0):
             raise requests.exceptions.ConnectionError(
                 "Geclisa temporalmente inalcanzable (circuit breaker activo)."
             )
@@ -96,28 +110,29 @@ class GeclisaClient:
             fallback_timeout = timeout
         headers = kwargs.pop("headers", {}) or {}
 
-        for intento in range(2):
+        max_attempts = 2 if allow_retry else 1
+        for intento in range(max_attempts):
             try:
                 resp = self.session.request(method, url, headers=headers, timeout=req_timeout, **kwargs)
-                self._circuit_open_until = 0.0
+                if allow_retry:
+                    self._circuit_open_until = 0.0
                 return resp
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as err:
                 err_str = str(err)
-                logger.warning(f"Intento {intento + 1}/2 falló para {url} ({err_str}).")
+                logger.warning(f"Intento {intento + 1}/{max_attempts} falló para {url} ({err_str}).")
 
-                # En subidas binarias, si ya se enviaron los bytes y el servidor tardó en responder, no reintentar
-                if is_file_upload and isinstance(err, requests.exceptions.ReadTimeout):
+                # Nunca reintentar ni hacer fallback tras ReadTimeout en uploads o escrituras sin reintento
+                if isinstance(err, requests.exceptions.ReadTimeout) and (is_file_upload or not allow_retry):
                     raise
 
-                should_try_ip_fallback = True
-                if is_file_upload:
-                    err_lower = err_str.lower()
-                    should_try_ip_fallback = any(
-                        k in err_lower
-                        for k in ("getaddrinfo", "nameresolution", "failed to resolve", "name or service not known")
-                    )
+                err_lower = err_str.lower()
+                is_dns_failure = any(
+                    k in err_lower
+                    for k in ("getaddrinfo", "nameresolution", "failed to resolve", "name or service not known")
+                )
+                should_try_ip_fallback = is_dns_failure if (is_file_upload or not allow_retry) else True
 
-                # Fallback por IP si falla DNS o (en consultas normales) timeout en hostname
+                # Fallback por IP si falla DNS o (en consultas con allow_retry=True) timeout en hostname
                 if should_try_ip_fallback and "apigeclisa.centrovision.com.ar" in url:
                     fallback_url = url.replace("apigeclisa.centrovision.com.ar", "190.231.99.200")
                     headers_copy = dict(headers)
@@ -125,7 +140,8 @@ class GeclisaClient:
                     try:
                         logger.warning(f"Reintentando por IP directa Centro Visión: {fallback_url}")
                         resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
-                        self._circuit_open_until = 0.0
+                        if allow_retry:
+                            self._circuit_open_until = 0.0
                         return resp_fb
                     except Exception:
                         pass
@@ -136,13 +152,14 @@ class GeclisaClient:
                     try:
                         logger.warning(f"Reintentando por IP directa CREO: {fallback_url}")
                         resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
-                        self._circuit_open_until = 0.0
+                        if allow_retry:
+                            self._circuit_open_until = 0.0
                         return resp_fb
                     except Exception:
                         pass
 
-                if intento == 1:
-                    if not is_file_upload:
+                if intento == max_attempts - 1:
+                    if allow_retry and not is_file_upload:
                         self._circuit_open_until = time.time() + 15.0
                     raise
                 time.sleep(1.0 if is_file_upload else 0.4)
@@ -223,11 +240,11 @@ class GeclisaClient:
             )
             raise
 
-    def _get_headers(self) -> dict:
+    def _get_headers(self, token_override: Optional[str] = None) -> dict:
         """
         Retorna las cabeceras HTTP necesarias para las llamadas protegidas con JWT Bearer.
         """
-        token = self._obtener_token()
+        token = token_override if token_override else self._obtener_token()
         return {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json"
@@ -237,17 +254,21 @@ class GeclisaClient:
     # MÉTODOS DE CONSULTA (LECTURA SEGURA)
     # ====================================================================
 
-    def obtener_usuario_actual(self) -> dict:
+    def obtener_usuario_actual(self, token_override: Optional[str] = None) -> dict:
         """
         Consulta los datos del usuario autenticado en la sesión de Geclisa.
         Ruta: GET /api/Usuarios/current
         """
         url = f"{self.base_url}/api/Usuarios/current"
         try:
-            headers = self._get_headers()
+            headers = self._get_headers(token_override=token_override)
             response = self._do_request("GET", url, headers=headers, timeout=10)
+            if response.status_code == 401 and token_override:
+                raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
             response.raise_for_status()
             return response.json()
+        except GeclisaUnauthorizedError:
+            raise
         except Exception as e:
             logger.error(f"Error en obtener_usuario_actual: {e}")
             return {"error": str(e)}
@@ -2358,7 +2379,9 @@ class GeclisaClient:
         os_plan: Optional[str] = None,
         esp_id: Optional[int] = 37, # Oftalmología en Geclisa (espId=37)
         me_id: Optional[int] = None,
-        nro_afiliado: Optional[str] = None
+        nro_afiliado: Optional[str] = None,
+        token_override: Optional[str] = None,
+        allow_retry: bool = False,
     ) -> Dict[str, Any]:
         """
         Emite una nueva Indicación Médica formal en la base de datos de Geclisa (POST /api/IndicacionesMedicas)
@@ -2374,9 +2397,6 @@ class GeclisaClient:
         tz_ar = timezone(timedelta(hours=-3))
         now_ar = datetime.now(tz_ar)
 
-        # Geclisa requiere fecha en formato 'YYYY-MM-DDT00:00:00' (a medianoche)
-        # porque el procedimiento almacenado en SQL Server toma 'hora' (ej: 1655) y se lo suma a 'fecha'.
-        # Si se envía 'fecha' con hora ya incluida, Geclisa la sumará dos veces desbordando al día siguiente.
         if fecha_str:
             fecha_solo_dia = str(fecha_str).split("T")[0].strip()
             fecha_final = f"{fecha_solo_dia}T00:00:00"
@@ -2405,12 +2425,13 @@ class GeclisaClient:
         }
 
         try:
-            headers = self._get_headers()
+            headers = self._get_headers(token_override=token_override)
             url = f"{self.base_url}/api/IndicacionesMedicas"
-            resp = self._do_request("POST", url, headers=headers, json=payload, timeout=15)
-            
+            resp = self._do_request("POST", url, headers=headers, json=payload, timeout=15, allow_retry=allow_retry)
+            if resp.status_code == 401 and token_override:
+                raise GeclisaUnauthorizedError("La sesión Geclisa del médico expiró o fue rechazada (HTTP 401).")
+
             if resp.status_code in [200, 201]:
-                # Geclisa puede retornar directamente el número imId o un objeto JSON
                 res_body = None
                 try:
                     res_body = resp.json()
@@ -2440,6 +2461,8 @@ class GeclisaClient:
                     "status_code": resp.status_code,
                     "error": err_msg
                 }
+        except (GeclisaUnauthorizedError, requests.exceptions.Timeout):
+            raise
         except Exception as e:
             logger.error(f"Error al emitir indicación médica en Geclisa: {e}")
             return {
@@ -2447,22 +2470,255 @@ class GeclisaClient:
                 "error": str(e)
             }
 
-    def obtener_pdf_indicacion_geclisa(self, im_id: int) -> Optional[bytes]:
+    def obtener_pdf_indicacion_geclisa(self, im_id: int, token_override: Optional[str] = None) -> Optional[bytes]:
         """
         Descarga el stream del PDF generado nativamente por Geclisa (GET /api/IndicacionesMedicas/reporte-pdf/{imId}).
         """
         if not im_id:
             return None
         try:
-            headers = self._get_headers()
+            headers = self._get_headers(token_override=token_override)
             url = f"{self.base_url}/api/IndicacionesMedicas/reporte-pdf/{im_id}"
             resp = self._do_request("GET", url, headers=headers, timeout=20)
+            if resp.status_code == 401 and token_override:
+                raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
             if resp.status_code == 200:
                 return resp.content
             return None
+        except GeclisaUnauthorizedError:
+            raise
         except Exception as e:
             logger.error(f"Error al obtener PDF nativo de Geclisa para indicación {im_id}: {e}")
             return None
+
+    # ====================================================================
+    # PRESCRIPCIONES ELECTRÓNICAS (v3.25 — RECETAS, INDICACIONES, CERTIFICADOS)
+    # ====================================================================
+
+    def buscar_medicamentos(
+        self,
+        descripcion: Optional[str] = None,
+        nro_reg: Optional[int] = None,
+        por_droga: bool = False,
+        os_id: Optional[int] = None,
+        page_number: int = 1,
+        page_size: int = 20,
+    ) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"PageNumber": page_number, "PageSize": page_size, "PorDroga": str(por_droga).lower()}
+        if descripcion:
+            params["Descripcion"] = descripcion.strip()
+        if nro_reg is not None:
+            params["NroReg"] = nro_reg
+        if os_id is not None:
+            params["OsId"] = os_id
+        url = f"{self.base_url}/api/Medicamentos/Buscar"
+        resp = self._do_request("GET", url, headers=self._get_headers(), params=params, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+
+    def listar_prestadores_prescripcion_electronica(
+        self,
+        search: str = "",
+        force_refresh: bool = False,
+    ) -> List[Dict[str, Any]]:
+        now = time.time()
+        if not force_refresh and not search and self._pe_prestadores_cache["data"] is not None and now < self._pe_prestadores_cache["expires_at"]:
+            return self._pe_prestadores_cache["data"]
+        url = f"{self.base_url}/api/Prestadores/prescripcion-electronica"
+        resp = self._do_request(
+            "GET",
+            url,
+            headers=self._get_headers(),
+            params={"search": search, "exportarTodos": "true"},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        data = resp.json() or []
+        if not search:
+            self._pe_prestadores_cache = {"data": data, "expires_at": now + self._pe_cache_ttl}
+        return data
+
+    def obtener_componentes_receta_os(self, force_refresh: bool = False) -> Dict[str, Any]:
+        now = time.time()
+        if not force_refresh and self._pe_componentes_cache["data"] is not None and now < self._pe_componentes_cache["expires_at"]:
+            return self._pe_componentes_cache["data"]
+        headers = self._get_headers()
+        r_status = self._do_request(
+            "GET",
+            f"{self.base_url}/api/ObrasSociales/componentes-recetas-electronicas-status",
+            headers=headers,
+            timeout=15,
+        )
+        r_status.raise_for_status()
+        status_data = r_status.json() or {}
+        componentes: List[Dict[str, Any]] = []
+        try:
+            r_comp = self._do_request(
+                "GET",
+                f"{self.base_url}/api/ObrasSociales/componentes-recetas-electronicas",
+                headers=headers,
+                timeout=15,
+            )
+            if r_comp.status_code == 200:
+                componentes = r_comp.json() or []
+        except Exception as e:
+            logger.warning(f"Aviso consultando componentes-recetas-electronicas: {e}")
+
+        combined = {"status": status_data, "componentes": componentes}
+        self._pe_componentes_cache = {"data": combined, "expires_at": now + self._pe_cache_ttl}
+        return combined
+
+    def obtener_config_plantillas_prescripcion(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
+        if not force_refresh and self._pe_plantillas_cache["data"] is not None and now < self._pe_plantillas_cache["expires_at"]:
+            return self._pe_plantillas_cache["data"]
+        url = f"{self.base_url}/api/IndicacionesMedicas/plantillas-prescripcion-indicacion-config"
+        resp = self._do_request("GET", url, headers=self._get_headers(), timeout=15)
+        resp.raise_for_status()
+        data = resp.json() or []
+        self._pe_plantillas_cache = {"data": data, "expires_at": now + self._pe_cache_ttl}
+        return data
+
+    def crear_receta(self, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
+        url = f"{self.base_url}/api/Recetas"
+        headers = self._get_headers(token_override=token)
+        resp = self._do_request("POST", url, headers=headers, json=payload, timeout=15, allow_retry=False)
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("La sesión Geclisa del médico expiró o fue rechazada (HTTP 401).")
+        if resp.status_code in (200, 201):
+            try:
+                body = resp.json()
+            except Exception:
+                body = resp.text
+            rec_id = None
+            if isinstance(body, int):
+                rec_id = body
+            elif isinstance(body, dict):
+                rec_id = body.get("recEncaId") or body.get("recetaId") or body.get("id")
+            elif isinstance(body, str) and body.strip().isdigit():
+                rec_id = int(body.strip())
+            return {"success": True, "receta_id": rec_id, "data": body, "status_code": resp.status_code}
+        return {
+            "success": False,
+            "status_code": resp.status_code,
+            "error": resp.text[:500] or f"HTTP {resp.status_code}",
+        }
+
+    def filtrar_recetas(self, params: Dict[str, Any], token_override: Optional[str] = None) -> List[Dict[str, Any]]:
+        url = f"{self.base_url}/api/Recetas/filtrar"
+        headers = self._get_headers(token_override=token_override)
+        resp = self._do_request("POST", url, headers=headers, json=params, timeout=15)
+        if resp.status_code == 401 and token_override:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code == 200:
+            data = resp.json()
+            return data if isinstance(data, list) else (data.get("items") or [])
+        return []
+
+    def obtener_links_receta(self, receta_id: int, token_override: Optional[str] = None) -> Any:
+        url = f"{self.base_url}/api/Recetas/links/{receta_id}"
+        headers = self._get_headers(token_override=token_override)
+        resp = self._do_request("GET", url, headers=headers, timeout=15)
+        if resp.status_code == 401 and token_override:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code == 200:
+            try:
+                return resp.json()
+            except Exception:
+                return resp.text
+        return None
+
+    def obtener_pdf_receta(self, receta_id: int, token_override: Optional[str] = None) -> Optional[bytes]:
+        url = f"{self.base_url}/api/Recetas/reporte-pdf/{receta_id}"
+        headers = self._get_headers(token_override=token_override)
+        resp = self._do_request("GET", url, headers=headers, timeout=20)
+        if resp.status_code == 401 and token_override:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code == 200:
+            return resp.content
+        return None
+
+    def validar_permiso_receta(
+        self,
+        receta_id: int,
+        es_eliminar: bool = True,
+        token_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        url = f"{self.base_url}/api/Recetas/validar-permiso/{receta_id}"
+        headers = self._get_headers(token_override=token_override)
+        resp = self._do_request(
+            "GET",
+            url,
+            headers=headers,
+            params={"esEliminar": str(es_eliminar).lower(), "duplica": "false"},
+            timeout=15,
+        )
+        if resp.status_code == 401 and token_override:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        try:
+            body = resp.json()
+        except Exception:
+            body = resp.text
+        return {"status_code": resp.status_code, "data": body}
+
+    def anular_receta(self, receta_id: int, token: str) -> Dict[str, Any]:
+        url = f"{self.base_url}/api/Recetas/{receta_id}"
+        headers = self._get_headers(token_override=token)
+        resp = self._do_request("DELETE", url, headers=headers, timeout=15, allow_retry=False)
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code in (200, 204):
+            return {"success": True, "status_code": resp.status_code}
+        return {"success": False, "status_code": resp.status_code, "error": resp.text[:400] or f"HTTP {resp.status_code}"}
+
+    def emitir_prescripcion_electronica_indicacion(self, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
+        url = f"{self.base_url}/api/IndicacionesMedicas/emitir-prescripcion-electronica-indicacion"
+        headers = self._get_headers(token_override=token)
+        resp = self._do_request("POST", url, headers=headers, json=payload, timeout=15, allow_retry=False)
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code in (200, 201):
+            try:
+                body = resp.json()
+            except Exception:
+                body = resp.text
+            return {"success": True, "data": body, "status_code": resp.status_code}
+        return {"success": False, "status_code": resp.status_code, "error": resp.text[:500] or f"HTTP {resp.status_code}"}
+
+    def obtener_link_prescripcion_indicacion(self, im_id: int, token_override: Optional[str] = None) -> Any:
+        url = f"{self.base_url}/api/IndicacionesMedicas/prescripcion-electronica-link/{im_id}"
+        headers = self._get_headers(token_override=token_override)
+        resp = self._do_request("GET", url, headers=headers, timeout=15)
+        if resp.status_code == 401 and token_override:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code == 200:
+            try:
+                return resp.json()
+            except Exception:
+                return resp.text
+        return None
+
+    def validar_permiso_indicacion(self, doc_or_pre_id: int, token_override: Optional[str] = None) -> Dict[str, Any]:
+        url = f"{self.base_url}/api/IndicacionesMedicas/puede-editar-eliminar-indicacion-medica/{doc_or_pre_id}"
+        headers = self._get_headers(token_override=token_override)
+        resp = self._do_request("GET", url, headers=headers, timeout=15)
+        if resp.status_code == 401 and token_override:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        try:
+            body = resp.json()
+        except Exception:
+            body = resp.text
+        return {"status_code": resp.status_code, "data": body}
+
+    def anular_indicacion(self, im_id: int, token: str) -> Dict[str, Any]:
+        url = f"{self.base_url}/api/IndicacionesMedicas/{im_id}"
+        headers = self._get_headers(token_override=token)
+        resp = self._do_request("DELETE", url, headers=headers, timeout=15, allow_retry=False)
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
+        if resp.status_code in (200, 204):
+            return {"success": True, "status_code": resp.status_code}
+        return {"success": False, "status_code": resp.status_code, "error": resp.text[:400] or f"HTTP {resp.status_code}"}
 
 # Instancia global reutilizable
 geclisa_client = GeclisaClient()

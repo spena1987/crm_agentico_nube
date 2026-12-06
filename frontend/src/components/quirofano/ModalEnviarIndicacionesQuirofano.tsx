@@ -19,9 +19,19 @@ import {
   ShieldCheck,
   Check,
   Calendar,
-  Layers
+  Layers,
+  FileSignature,
+  Download
 } from 'lucide-react'
 import { BACKEND_URL as API_BASE_URL, apiFetch } from '@/lib/api'
+import {
+  prescripcionesApi,
+  PrescripcionElectronica,
+  ESTADO_PRESCRIPCION_BADGES,
+  consolidarModulosATexto,
+  resolverPrestadorUuid,
+  newIdempotencyKey
+} from '@/lib/prescripcionesApi'
 import { useAuth } from '@/context/AuthContext'
 import EditorIndicacionesClinicas, {
   ModuloIndicacionEditable,
@@ -68,7 +78,13 @@ export default function ModalEnviarIndicacionesQuirofano({
   const [mensajeError, setMensajeError] = useState<string | null>(null)
   const [pdfUrlEnviado, setPdfUrlEnviado] = useState<string | null>(null)
 
-  // Cargar catálogo de plantillas CRM para selección manual si la práctica no tiene regla
+  const [prescripcionElectronica, setPrescripcionElectronica] = useState<PrescripcionElectronica | null>(null)
+  const [prestadoresCirujanos, setPrestadoresCirujanos] = useState<any[]>([])
+  const [prestadorAsignadoId, setPrestadorAsignadoId] = useState<string>('')
+  const [incluirCertificadoLote, setIncluirCertificadoLote] = useState<boolean>(false)
+  const [enviandoBorrador, setEnviandoBorrador] = useState<boolean>(false)
+
+  // Cargar catálogo de plantillas CRM y cirujanos CRM
   useEffect(() => {
     apiFetch('/api/indicaciones/plantillas')
       .then((r) => r.json())
@@ -78,6 +94,15 @@ export default function ModalEnviarIndicacionesQuirofano({
         }
       })
       .catch((e) => console.error('Error cargando biblioteca de indicaciones:', e))
+
+    apiFetch('/api/prestadores?solo_activos=true&roles=Cirujano')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.success && Array.isArray(d.prestadores)) {
+          setPrestadoresCirujanos(d.prestadores)
+        }
+      })
+      .catch(() => {})
   }, [])
 
   // Cargar datos del turno y resolver indicaciones post-qx
@@ -90,6 +115,7 @@ export default function ModalEnviarIndicacionesQuirofano({
       const data = await res.json()
       if (res.ok && data.success) {
         setDatos(data)
+        setPrescripcionElectronica(data.prescripcion_electronica || null)
         const pacTel = data.paciente?.telefono || ''
         setTelefono(pacTel)
 
@@ -148,6 +174,23 @@ export default function ModalEnviarIndicacionesQuirofano({
       cargarDatosTurno()
     }
   }, [isOpen, cargarDatosTurno])
+
+  useEffect(() => {
+    if (!datos?.cirujano || prestadoresCirujanos.length === 0) return
+    const resolved = resolverPrestadorUuid(
+      prestadoresCirujanos,
+      datos.cirujano.id,
+      datos.cirujano.nombre
+    )
+    if (resolved) setPrestadorAsignadoId(resolved)
+  }, [datos, prestadoresCirujanos])
+
+  const bloqueadaPorElectronica = Boolean(
+    prescripcionElectronica &&
+      prescripcionElectronica.estado !== 'borrador_pendiente' &&
+      prescripcionElectronica.estado !== 'anulada' &&
+      prescripcionElectronica.estado !== 'error_emision'
+  )
 
   // Alternar módulos activos (1 a N) protegiendo ediciones manuales
   const handleToggleModulo = (moduloId: string) => {
@@ -286,6 +329,74 @@ export default function ModalEnviarIndicacionesQuirofano({
     }
   }
 
+  const handleEnviarBorradorFirma = async () => {
+    if (!datos?.paciente?.id) {
+      setMensajeError('El turno no tiene paciente_id vinculado para crear el borrador electrónico.')
+      return
+    }
+    const targetPrestadorId =
+      prestadorAsignadoId ||
+      resolverPrestadorUuid(prestadoresCirujanos, datos?.cirujano?.id, datos?.cirujano?.nombre)
+    if (!targetPrestadorId) {
+      setMensajeError('Seleccioná un cirujano válido del CRM antes de enviar a Bandeja de Firma.')
+      return
+    }
+    const textoConsolidado = consolidarModulosATexto(modulosActivos)
+    if (!textoConsolidado.trim()) {
+      setMensajeError('Completá el contenido clínico antes de crear el borrador.')
+      return
+    }
+
+    setEnviandoBorrador(true)
+    setMensajeExito(null)
+    setMensajeError(null)
+    try {
+      const loteId = incluirCertificadoLote ? newIdempotencyKey() : undefined
+      const resInd = await prescripcionesApi.crearBorrador({
+        tipo: 'indicacion',
+        origen: 'quirofano',
+        paciente_id: datos.paciente.id,
+        asesoria_id: datos.asesoria_id || undefined,
+        turno_quirofano_id: turnoId,
+        prestador_asignado_id: targetPrestadorId,
+        grupo_lote_id: loteId,
+        idempotency_key: newIdempotencyKey(),
+        titulo_documento: 'INDICACIONES MÉDICAS POSTQUIRÚRGICAS',
+        diagnostico: datos?.cirugia?.practica_nombre || 'Postquirúrgico oftalmológico',
+        texto_indicacion: textoConsolidado,
+      })
+
+      if (incluirCertificadoLote) {
+        await prescripcionesApi.crearBorrador({
+          tipo: 'certificado',
+          origen: 'quirofano',
+          paciente_id: datos.paciente.id,
+          asesoria_id: datos.asesoria_id || undefined,
+          turno_quirofano_id: turnoId,
+          prestador_asignado_id: targetPrestadorId,
+          grupo_lote_id: loteId,
+          idempotency_key: newIdempotencyKey(),
+          titulo_documento: 'CERTIFICADO MÉDICO POSTQUIRÚRGICO',
+          diagnostico: datos?.cirugia?.practica_nombre || 'Postquirúrgico oftalmológico',
+          texto_indicacion: `Se certifica que el/la paciente ${datos.paciente.nombre || ''} fue intervenido/a quirúrgicamente (${datos?.cirugia?.practica_nombre || 'cirugía oftalmológica'}), requiriendo reposo postoperatorio según indicaciones médicas.`,
+        })
+      }
+
+      setPrescripcionElectronica(resInd.prescripcion)
+      setMensajeExito(
+        incluirCertificadoLote
+          ? 'Borradores de Indicación + Certificado enviados a Bandeja de Firma Médica.'
+          : 'Borrador electrónico enviado a Bandeja de Firma Médica.'
+      )
+      await cargarDatosTurno()
+      if (onIndicacionesEnviadas) onIndicacionesEnviadas()
+    } catch (err: any) {
+      setMensajeError(err?.message || 'Error al enviar borrador a Bandeja de Firma Médica.')
+    } finally {
+      setEnviandoBorrador(false)
+    }
+  }
+
   if (!isOpen) return null
 
   return (
@@ -351,6 +462,57 @@ export default function ModalEnviarIndicacionesQuirofano({
                 <div className="p-3 rounded-xl bg-rose-950/70 border border-rose-800 text-rose-300 flex items-center gap-2 animate-in fade-in">
                   <AlertCircle size={16} className="text-rose-400 shrink-0" />
                   <span className="text-xs">{mensajeError}</span>
+                </div>
+              )}
+
+              {prescripcionElectronica && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-cyan-800/60 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <FileSignature size={14} className="text-cyan-400" />
+                      <span className="text-xs font-bold text-slate-100">
+                        Prescripción Electrónica Ley 27.553:
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                          ESTADO_PRESCRIPCION_BADGES[prescripcionElectronica.estado].className
+                        }`}
+                      >
+                        {ESTADO_PRESCRIPCION_BADGES[prescripcionElectronica.estado].label}
+                      </span>
+                    </div>
+                    {bloqueadaPorElectronica && (
+                      <p className="text-[11px] text-amber-300">
+                        Documento ya emitido electrónicamente. Las modificaciones requieren anular y crear un reemplazo desde Prescripciones.
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {(prescripcionElectronica.estado === 'emitida_electronica' ||
+                      prescripcionElectronica.estado === 'emitida_fallback_local') && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void prescripcionesApi.abrirPdf(prescripcionElectronica.id)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-[11px] font-bold flex items-center gap-1"
+                        >
+                          <Download size={12} /> PDF Oficial
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void prescripcionesApi
+                              .enviarWhatsapp(prescripcionElectronica.id, telefono.trim() || undefined)
+                              .then(() => setMensajeExito('WhatsApp reenviado desde Prescripciones.'))
+                              .catch((e: any) => setMensajeError(e?.message || 'Error al reenviar'))
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-emerald-900/60 hover:bg-emerald-800/70 text-emerald-200 border border-emerald-700 text-[11px] font-bold flex items-center gap-1"
+                        >
+                          <Send size={12} /> Reenviar WA
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -479,13 +641,13 @@ export default function ModalEnviarIndicacionesQuirofano({
                 </div>
               )}
 
-              {/* Editor Clínico Completo (siempre visible y editable al abrir) */}
+              {/* Editor Clínico Completo (bloqueado si ya existe prescripción electrónica emitida) */}
               <EditorIndicacionesClinicas
                 modulos={modulosEditables}
                 snapshotOriginal={snapshotOriginal}
                 onChange={setModulosEditables}
                 variant="dark"
-                disabled={loading || enviando}
+                disabled={loading || enviando || enviandoBorrador || bloqueadaPorElectronica}
                 previewContext={{
                   paciente: datos?.paciente?.nombre || '',
                   dni: datos?.paciente?.dni || '',
@@ -513,6 +675,35 @@ export default function ModalEnviarIndicacionesQuirofano({
                   className="w-full text-xs p-2 rounded-lg border border-slate-700 bg-slate-900 text-slate-100 font-mono focus:outline-none focus:ring-1 focus:ring-emerald-500"
                 />
               </div>
+
+              {!bloqueadaPorElectronica && (
+                <div className="p-3 rounded-xl bg-slate-950 border border-cyan-900/60 flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-2 text-[11px] text-cyan-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={incluirCertificadoLote}
+                      onChange={(e) => setIncluirCertificadoLote(e.target.checked)}
+                      className="rounded border-slate-600 text-cyan-500 focus:ring-cyan-500"
+                    />
+                    <span>Incluir Certificado Médico postquirúrgico en el mismo lote</span>
+                  </label>
+
+                  {!prestadorAsignadoId && prestadoresCirujanos.length > 0 && (
+                    <select
+                      value={prestadorAsignadoId}
+                      onChange={(e) => setPrestadorAsignadoId(e.target.value)}
+                      className="text-[11px] px-2 py-1 rounded-lg border border-slate-700 bg-slate-900 text-slate-200"
+                    >
+                      <option value="">Seleccionar cirujano firmante...</option>
+                      {prestadoresCirujanos.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.nombre_apellido}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -540,7 +731,18 @@ export default function ModalEnviarIndicacionesQuirofano({
 
             <button
               type="button"
-              disabled={loading || enviando || !hasContenidoValido || !telefono}
+              disabled={loading || enviandoBorrador || bloqueadaPorElectronica || !hasContenidoValido}
+              onClick={handleEnviarBorradorFirma}
+              className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
+              title="Crear borrador pendiente para firma digital del cirujano (Ley 27.553)"
+            >
+              {enviandoBorrador ? <Loader2 size={13} className="animate-spin" /> : <FileSignature size={13} />}
+              <span>Enviar a Firma Médica</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={loading || enviando || enviandoBorrador || bloqueadaPorElectronica || !hasContenidoValido || !telefono}
               onClick={handleEnviarWhatsApp}
               className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs flex items-center gap-1.5 shadow-md shadow-emerald-950/40 transition disabled:opacity-50"
             >

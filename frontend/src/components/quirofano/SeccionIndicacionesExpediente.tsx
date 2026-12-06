@@ -28,9 +28,18 @@ import {
   X,
   Save,
   Download,
-  Calendar
+  Calendar,
+  FileSignature
 } from 'lucide-react'
 import { BACKEND_URL as API_BASE_URL, apiFetch } from '@/lib/api'
+import {
+  prescripcionesApi,
+  PrescripcionElectronica,
+  ESTADO_PRESCRIPCION_BADGES,
+  consolidarModulosATexto,
+  resolverPrestadorUuid,
+  newIdempotencyKey
+} from '@/lib/prescripcionesApi'
 import { useAuth } from '@/context/AuthContext'
 import { formatDateArg } from '@/lib/dateUtils'
 import EditorIndicacionesClinicas, {
@@ -42,6 +51,7 @@ import EditorIndicacionesClinicas, {
 
 interface SeccionIndicacionesExpedienteProps {
   asesoriaId?: string | null
+  pacienteId?: string | null
   practicaNombre?: string | null
   practicaCodigo?: string | null
   practicaId?: string | null
@@ -64,6 +74,7 @@ interface SeccionIndicacionesExpedienteProps {
 
 export default function SeccionIndicacionesExpediente({
   asesoriaId,
+  pacienteId,
   practicaNombre,
   practicaCodigo,
   practicaId,
@@ -140,13 +151,20 @@ export default function SeccionIndicacionesExpediente({
 
   const [localAfiliado, setLocalAfiliado] = useState<string>(pacienteAfiliado || '')
   const [localDomicilio, setLocalDomicilio] = useState<string>(pacienteDomicilio || '')
+  const [resolvedPacienteId, setResolvedPacienteId] = useState<string | null>(pacienteId || null)
+  const [prescripcionesElectronicas, setPrescripcionesElectronicas] = useState<PrescripcionElectronica[]>([])
+  const [prestadoresCirujanos, setPrestadoresCirujanos] = useState<any[]>([])
+  const [prestadorAsignadoId, setPrestadorAsignadoId] = useState<string>('')
+  const [incluirCertificadoLote, setIncluirCertificadoLote] = useState<boolean>(false)
+  const [enviandoBorrador, setEnviandoBorrador] = useState<boolean>(false)
 
   // 1. Cargar datos demográficos si faltan
   useEffect(() => {
+    if (pacienteId) setResolvedPacienteId(pacienteId)
     if (pacienteAfiliado && pacienteAfiliado !== '-') setLocalAfiliado(pacienteAfiliado)
     if (pacienteDomicilio && pacienteDomicilio !== '-') setLocalDomicilio(pacienteDomicilio)
 
-    if ((!pacienteAfiliado || pacienteAfiliado === '-' || !pacienteDomicilio || pacienteDomicilio === '-') && asesoriaId) {
+    if ((!pacienteId || !pacienteAfiliado || pacienteAfiliado === '-' || !pacienteDomicilio || pacienteDomicilio === '-') && asesoriaId) {
       import('@/lib/supabase').then(({ supabase }) => {
         supabase
           .from('asesorias_quirurgicas')
@@ -154,6 +172,7 @@ export default function SeccionIndicacionesExpediente({
           .eq('id', asesoriaId)
           .maybeSingle()
           .then(({ data }) => {
+            if (data?.paciente_id) setResolvedPacienteId(data.paciente_id)
             const pac = data?.pacientes as any
             if (pac) {
               if (pac.nro_afiliado || pac.numero_afiliado) setLocalAfiliado(pac.nro_afiliado || pac.numero_afiliado)
@@ -162,14 +181,17 @@ export default function SeccionIndicacionesExpediente({
           })
       })
     }
-  }, [pacienteAfiliado, pacienteDomicilio, asesoriaId])
+  }, [pacienteId, pacienteAfiliado, pacienteDomicilio, asesoriaId])
 
   // 2. Cargar historial de emisiones para este expediente quirúrgico
   const cargarHistorial = useCallback(async () => {
     if (!asesoriaId) return
     setCargandoHistorial(true)
     try {
-      const res = await apiFetch(`/api/expediente-quirurgico/${asesoriaId}/historial-indicaciones`)
+      const [res, resPe] = await Promise.all([
+        apiFetch(`/api/expediente-quirurgico/${asesoriaId}/historial-indicaciones`),
+        prescripcionesApi.listar({ asesoria_id: asesoriaId, include_legacy: false }).catch(() => null),
+      ])
       if (res.ok) {
         const data = await res.json()
         const items = data.emisiones || []
@@ -178,6 +200,9 @@ export default function SeccionIndicacionesExpediente({
         if (items.length > 0) {
           setModoVista('historial')
         }
+      }
+      if (resPe?.prescripciones) {
+        setPrescripcionesElectronicas(resPe.prescripciones)
       }
     } catch (e) {
       console.error('Error cargando historial de emisiones del expediente:', e)
@@ -204,7 +229,18 @@ export default function SeccionIndicacionesExpediente({
       .then((r) => r.json())
       .then((d) => { if (d.success) setPlantillasCrm(d.plantillas || []) })
       .catch((e) => console.error('Error cargando biblioteca CRM:', e))
+
+    apiFetch('/api/prestadores?solo_activos=true&roles=Cirujano')
+      .then((r) => r.json())
+      .then((d) => { if (d.success && Array.isArray(d.prestadores)) setPrestadoresCirujanos(d.prestadores) })
+      .catch(() => {})
   }, [])
+
+  useEffect(() => {
+    if (prestadoresCirujanos.length === 0) return
+    const resolved = resolverPrestadorUuid(prestadoresCirujanos, medicoId, medicoNombre)
+    if (resolved) setPrestadorAsignadoId(resolved)
+  }, [prestadoresCirujanos, medicoId, medicoNombre])
 
   // 4. Resolver sugerencia inteligente cuando cambia la práctica, el cirujano o la fase
   const resolverSugerencia = useCallback(async (faseParam?: string) => {
@@ -467,6 +503,75 @@ export default function SeccionIndicacionesExpediente({
     }
   }
 
+  const bloqueadaPorElectronica = prescripcionesElectronicas.some(
+    (p) => p.estado !== 'borrador_pendiente' && p.estado !== 'anulada' && p.estado !== 'error_emision'
+  )
+
+  const handleEnviarBorradorFirma = async () => {
+    if (!asesoriaId || !resolvedPacienteId) {
+      setMensajeError('El expediente debe estar guardado con un paciente vinculado para crear un borrador electrónico.')
+      return
+    }
+    const targetPrestadorId =
+      prestadorAsignadoId || resolverPrestadorUuid(prestadoresCirujanos, medicoId, medicoNombre)
+    if (!targetPrestadorId) {
+      setMensajeError('Seleccioná un médico firmante del CRM antes de enviar a Bandeja de Firma.')
+      return
+    }
+    const textoConsolidado = consolidarModulosATexto(modulosActivos)
+    if (!textoConsolidado.trim()) {
+      setMensajeError('Completá las indicaciones clínicas antes de enviar a Bandeja de Firma.')
+      return
+    }
+
+    setEnviandoBorrador(true)
+    setMensajeError(null)
+    setMensajeExito(null)
+    try {
+      const esCert = tipoDocumento === 'certificado'
+      const incluirSegundoCert = !esCert && incluirCertificadoLote
+      const loteId = incluirSegundoCert ? newIdempotencyKey() : undefined
+      await prescripcionesApi.crearBorrador({
+        tipo: esCert ? 'certificado' : 'indicacion',
+        origen: 'asesoramiento',
+        paciente_id: resolvedPacienteId,
+        asesoria_id: asesoriaId,
+        prestador_asignado_id: targetPrestadorId,
+        grupo_lote_id: loteId,
+        idempotency_key: newIdempotencyKey(),
+        titulo_documento: tituloDocumento || (esCert ? 'CERTIFICADO MÉDICO' : 'INDICACIONES MÉDICAS'),
+        diagnostico: practicaNombre || 'Cirugía oftalmológica',
+        texto_indicacion: textoConsolidado,
+      })
+
+      if (incluirSegundoCert) {
+        await prescripcionesApi.crearBorrador({
+          tipo: 'certificado',
+          origen: 'asesoramiento',
+          paciente_id: resolvedPacienteId,
+          asesoria_id: asesoriaId,
+          prestador_asignado_id: targetPrestadorId,
+          grupo_lote_id: loteId,
+          idempotency_key: newIdempotencyKey(),
+          titulo_documento: 'CERTIFICADO MÉDICO QUIRÚRGICO',
+          diagnostico: practicaNombre || 'Cirugía oftalmológica',
+          texto_indicacion: `Se certifica que el/la paciente ${pacienteNombre || ''} requiere procedimiento oftalmológico (${practicaNombre || 'cirugía'}) y cumplimiento de indicaciones médicas.`,
+        })
+      }
+
+      setMensajeExito(
+        incluirSegundoCert
+          ? 'Borradores de Indicación + Certificado enviados a Bandeja de Firma Médica.'
+          : 'Borrador enviado a Bandeja de Firma Médica para firma digital del profesional.'
+      )
+      await cargarHistorial()
+    } catch (err: any) {
+      setMensajeError(err?.message || 'Error al crear borrador en Bandeja de Firma Médica.')
+    } finally {
+      setEnviandoBorrador(false)
+    }
+  }
+
   // Disparo de emisión formal a Geclisa y envío por WhatsApp
   const handleEmitirIndicaciones = async () => {
     if (!asesoriaId) {
@@ -712,6 +817,70 @@ export default function SeccionIndicacionesExpediente({
       {desplegado && (
         <div className="p-4 space-y-4 border-t border-blue-500/10">
           {/* Mensajes de feedback */}
+          {prescripcionesElectronicas.length > 0 && (
+            <div className="p-3 rounded-xl bg-blue-50/70 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800/60 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-blue-800 dark:text-blue-300">
+                  <FileSignature size={14} />
+                  <span>Prescripciones Electrónicas Ley 27.553 ({prescripcionesElectronicas.length})</span>
+                </div>
+                {bloqueadaPorElectronica && (
+                  <span className="text-[10.5px] font-semibold text-amber-700 dark:text-amber-300">
+                    Edición silenciosa bloqueada (anular y reemplazar para modificar)
+                  </span>
+                )}
+              </div>
+              <div className="space-y-1.5">
+                {prescripcionesElectronicas.map((pe) => {
+                  const badge = ESTADO_PRESCRIPCION_BADGES[pe.estado]
+                  return (
+                    <div
+                      key={pe.id}
+                      className="p-2 rounded-lg bg-[var(--card-bg)] border border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-[var(--foreground)]">
+                          {pe.titulo_documento || pe.tipo}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                        {pe.prestadores?.nombre_apellido && (
+                          <span className="text-[var(--secondary)]">Dr/a. {pe.prestadores.nombre_apellido}</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {(pe.estado === 'emitida_electronica' || pe.estado === 'emitida_fallback_local') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void prescripcionesApi.abrirPdf(pe.id)}
+                              className="px-2 py-1 rounded-md bg-slate-800 text-white font-semibold hover:bg-slate-900 flex items-center gap-1"
+                            >
+                              <Download size={11} /> PDF
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void prescripcionesApi
+                                  .enviarWhatsapp(pe.id, pacienteTelefono || undefined)
+                                  .then(() => setMensajeExito('Prescripción reenviada por WhatsApp.'))
+                                  .catch((e: any) => setMensajeError(e?.message || 'Error reenviando WhatsApp'))
+                              }
+                              className="px-2 py-1 rounded-md border border-[var(--border-color)] hover:bg-[var(--hover-bg)] font-semibold flex items-center gap-1"
+                            >
+                              <Share2 size={11} className="text-emerald-600" /> Reenviar WA
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
           {mensajeExito && (
             <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 font-medium flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -905,8 +1074,13 @@ export default function SeccionIndicacionesExpediente({
                           <button
                             type="button"
                             onClick={() => handleAbrirReedicion(em)}
-                            className="px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--hover-bg)] font-semibold text-[11px] text-[var(--foreground)] flex items-center gap-1 transition"
-                            title="Reeditar texto de la indicación"
+                            disabled={bloqueadaPorElectronica}
+                            className="px-2.5 py-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--hover-bg)] font-semibold text-[11px] text-[var(--foreground)] flex items-center gap-1 transition disabled:opacity-40 disabled:cursor-not-allowed"
+                            title={
+                              bloqueadaPorElectronica
+                                ? 'Bloqueado: existe prescripción electrónica emitida (anular y crear reemplazo desde Prescripciones)'
+                                : 'Reeditar texto de la indicación'
+                            }
                           >
                             <Edit2 size={12} className="text-blue-600" />
                             <span>Reeditar</span>
@@ -1313,7 +1487,35 @@ export default function SeccionIndicacionesExpediente({
                 />
               </div>
 
-              {/* Acciones principales de emisión */}
+              {/* Opciones lote electrónico y acciones principales de emisión */}
+              <div className="p-2.5 rounded-xl bg-blue-50/60 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800/50 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                {tipoDocumento !== 'certificado' && (
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-blue-800 dark:text-blue-300">
+                    <input
+                      type="checkbox"
+                      checked={incluirCertificadoLote}
+                      onChange={(e) => setIncluirCertificadoLote(e.target.checked)}
+                      className="rounded border-blue-300 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span>Incluir Certificado Médico electrónico en el mismo lote</span>
+                  </label>
+                )}
+                {!prestadorAsignadoId && prestadoresCirujanos.length > 0 && (
+                  <select
+                    value={prestadorAsignadoId}
+                    onChange={(e) => setPrestadorAsignadoId(e.target.value)}
+                    className="px-2.5 py-1 rounded-lg border border-blue-300 dark:border-blue-700 bg-[var(--card-bg)] text-xs"
+                  >
+                    <option value="">Seleccionar médico firmante...</option>
+                    {prestadoresCirujanos.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nombre_apellido}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
               <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-blue-500/10">
                 <div className="flex items-center gap-2">
                   <button
@@ -1337,11 +1539,22 @@ export default function SeccionIndicacionesExpediente({
                   )}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleEnviarBorradorFirma}
+                    disabled={enviandoBorrador || emitiendo || !asesoriaId || !hasContenidoValido}
+                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
+                    title="Enviar borrador a Bandeja de Firma Médica (Ley 27.553)"
+                  >
+                    {enviandoBorrador ? <Loader2 size={14} className="animate-spin" /> : <FileSignature size={14} />}
+                    <span>Enviar a Firma Médica</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={handleEmitirIndicaciones}
-                    disabled={emitiendo || !asesoriaId || !hasContenidoValido}
+                    disabled={emitiendo || enviandoBorrador || bloqueadaPorElectronica || !asesoriaId || !hasContenidoValido}
                     className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
                   >
                     {emitiendo ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}

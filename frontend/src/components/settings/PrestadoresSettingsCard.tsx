@@ -25,7 +25,7 @@ import {
   Filter,
   X
 } from 'lucide-react'
-import { apiFetch, BACKEND_URL } from '@/lib/api'
+import { apiFetch, BACKEND_URL, getAuthHeaders } from '@/lib/api'
 
 interface CandidatoLimpieza {
   id: string
@@ -63,6 +63,18 @@ interface Prestador {
   telefono?: string
   email?: string
   activo: boolean
+  usuario_perfil_id?: string | null
+  geclisa_username?: string | null
+  id_refeps?: string | null
+  sexo?: 'M' | 'F' | string | null
+  esp_id_default?: number | null
+}
+
+interface UsuarioCrmOption {
+  id: string
+  nombre_completo?: string | null
+  username?: string | null
+  email?: string | null
 }
 
 interface PrestadorGeclisa {
@@ -92,6 +104,7 @@ export default function PrestadoresSettingsCard() {
   const [seleccionadosLimpieza, setSeleccionadosLimpieza] = useState<Set<string>>(new Set())
   const [prestadorEnEdicion, setPrestadorEnEdicion] = useState<Prestador | null>(null)
   const [mostrandoFormulario, setMostrandoFormulario] = useState(false)
+  const [usuariosCrm, setUsuariosCrm] = useState<UsuarioCrmOption[]>([])
 
   // Búsqueda en catálogo en vivo de Geclisa para autocompletar
   const [busquedaGeclisa, setBusquedaGeclisa] = useState('')
@@ -122,6 +135,17 @@ export default function PrestadoresSettingsCard() {
 
   useEffect(() => {
     fetchPrestadores()
+    ;(async () => {
+      try {
+        const headers = await getAuthHeaders()
+        const res = await fetch('/api/admin/users', { headers })
+        if (res.ok) {
+          const data = await res.json()
+          const rows = Array.isArray(data.users) ? data.users : []
+          setUsuariosCrm(rows)
+        }
+      } catch {}
+    })()
   }, [])
 
   // Buscar en Geclisa en vivo
@@ -613,7 +637,7 @@ export default function PrestadoresSettingsCard() {
               />
             </div>
 
-            <div>
+              <div>
               <label className="text-[11px] font-semibold text-[var(--secondary)]">Teléfono / WhatsApp</label>
               <input
                 type="text"
@@ -622,6 +646,117 @@ export default function PrestadoresSettingsCard() {
                 placeholder="Ej: +5492615555566"
                 className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-mono outline-none focus:border-blue-500"
               />
+            </div>
+          </div>
+
+          {/* Configuración Prescripción Electrónica (Ley 27.553 / Geclisa) */}
+          <div className="p-3.5 bg-blue-50/50 dark:bg-blue-950/20 rounded-xl border border-blue-200 dark:border-blue-800/50 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-blue-800 dark:text-blue-300">
+                Prescripción Electrónica (Ley 27.553 / Geclisa)
+              </span>
+              <span className="text-[10px] text-[var(--secondary)]">
+                Requerido para firma médica y emisión QBI2/REFEPS
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div>
+                <label className="text-[11px] font-semibold text-[var(--secondary)]">Usuario CRM Vinculado</label>
+                {usuariosCrm.length > 0 ? (
+                  <select
+                    value={prestadorEnEdicion.usuario_perfil_id || ''}
+                    onChange={(e) =>
+                      setPrestadorEnEdicion({
+                        ...prestadorEnEdicion,
+                        usuario_perfil_id: e.target.value || null,
+                      })
+                    }
+                    className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs outline-none focus:border-blue-500"
+                  >
+                    <option value="">-- Sin vincular --</option>
+                    {usuariosCrm.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.nombre_completo || u.email || u.id}
+                        {u.username ? ` (@${u.username})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={prestadorEnEdicion.usuario_perfil_id || ''}
+                    onChange={(e) =>
+                      setPrestadorEnEdicion({
+                        ...prestadorEnEdicion,
+                        usuario_perfil_id: e.target.value || null,
+                      })
+                    }
+                    placeholder="UUID de usuario CRM"
+                    className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-mono outline-none focus:border-blue-500"
+                  />
+                )}
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-[var(--secondary)]">Usuario Geclisa</label>
+                <input
+                  type="text"
+                  value={prestadorEnEdicion.geclisa_username || ''}
+                  onChange={(e) =>
+                    setPrestadorEnEdicion({ ...prestadorEnEdicion, geclisa_username: e.target.value })
+                  }
+                  placeholder="Ej: MSABATINI"
+                  className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-mono uppercase outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-[var(--secondary)]">ID REFEPS (SISA)</label>
+                <input
+                  type="text"
+                  value={prestadorEnEdicion.id_refeps || ''}
+                  onChange={(e) =>
+                    setPrestadorEnEdicion({ ...prestadorEnEdicion, id_refeps: e.target.value })
+                  }
+                  placeholder="Ej: 123456"
+                  className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-mono outline-none focus:border-blue-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-[var(--secondary)]">Sexo Profesional</label>
+                <select
+                  value={prestadorEnEdicion.sexo || ''}
+                  onChange={(e) =>
+                    setPrestadorEnEdicion({
+                      ...prestadorEnEdicion,
+                      sexo: e.target.value ? (e.target.value as 'M' | 'F') : null,
+                    })
+                  }
+                  className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs outline-none focus:border-blue-500"
+                >
+                  <option value="">Sin especificar</option>
+                  <option value="M">Masculino (M)</option>
+                  <option value="F">Femenino (F)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[11px] font-semibold text-[var(--secondary)]">Especialidad ID Geclisa (espId)</label>
+                <input
+                  type="number"
+                  value={prestadorEnEdicion.esp_id_default ?? ''}
+                  onChange={(e) =>
+                    setPrestadorEnEdicion({
+                      ...prestadorEnEdicion,
+                      esp_id_default: e.target.value ? parseInt(e.target.value, 10) : null,
+                    })
+                  }
+                  placeholder="37 (Oftalmología)"
+                  className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-mono outline-none focus:border-blue-500"
+                />
+              </div>
             </div>
           </div>
 
@@ -876,6 +1011,26 @@ export default function PrestadoresSettingsCard() {
                       {p.geclisa_pre_id && (
                         <p className="text-[10px] text-blue-600 dark:text-blue-400 font-mono flex items-center gap-1">
                           <Building2 size={10} /> Geclisa ID: #{p.geclisa_pre_id}
+                        </p>
+                      )}
+
+                      {p.rol === 'Cirujano' && (
+                        <p className="text-[10px] flex items-center gap-1">
+                          {p.usuario_perfil_id && p.geclisa_username && p.id_refeps && p.sexo && p.geclisa_pre_id ? (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-semibold">
+                              Ley 27.553 OK {p.geclisa_username ? `(@${p.geclisa_username})` : ''}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 font-medium">
+                              PE incompleto ({[
+                                !p.usuario_perfil_id && 'CRM',
+                                !p.geclisa_username && 'Usr',
+                                !p.id_refeps && 'REFEPS',
+                                !p.sexo && 'Sexo',
+                                !p.geclisa_pre_id && 'preId',
+                              ].filter(Boolean).join(', ')})
+                            </span>
+                          )}
                         </p>
                       )}
 

@@ -1,0 +1,1409 @@
+"""
+Servicio de dominio para Prescripciones Electrónicas Geclisa v3.25 (Ley 27.553):
+- Recetas de medicamentos (/api/Recetas + Ley 25.649 genérico)
+- Indicaciones médicas electrónicas (2 pasos: guardado local + emisión electrónica)
+- Certificados médicos (indicaciones con plantilla pimId=54/55 o habilitada)
+- Borradores delegados (Asesoramiento / Quirófano) + Bandeja de Firma Médica
+- Idempotencia, bloqueo optimista (version + locked_at), reconciliación ReadTimeout
+- Estampado PDF fallback + archivo privado en Supabase Storage (prescripciones-pdfs)
+- Despacho WhatsApp vía WhatsAppCloudClient.upload_media_bytes (sin Signed URLs externas)
+- Anulación consistente (DELETE en Geclisa + aviso al paciente)
+"""
+
+import io
+import json
+import logging
+import os
+import re
+import unicodedata
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+from fastapi import HTTPException
+from pypdf import PdfReader, PdfWriter
+from reportlab.lib import colors
+from reportlab.pdfgen import canvas
+
+from app.auth import PhysicianContext
+from app.db import (
+    check_patient_24h_window,
+    get_or_create_conversacion,
+    guardar_mensaje,
+    is_valid_uuid,
+    supabase,
+)
+from app.services.config_service import get_prescripciones_config
+from app.services.geclisa_auth_service import geclisa_physician_session_manager
+from app.services.geclisa_client import GeclisaUnauthorizedError, geclisa_client
+from app.services.phone_normalizer import normalize_phone_number
+from app.whatsapp import whatsapp_manager
+
+logger = logging.getLogger("prescripciones_service")
+
+PRESCRIPCIONES_BUCKET = "prescripciones-pdfs"
+LOCK_TTL_SECONDS = 60
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _now_ar() -> datetime:
+    return datetime.now(timezone(timedelta(hours=-3)))
+
+
+def _norm_text(val: Optional[str]) -> str:
+    if not val:
+        return ""
+    nfkd = unicodedata.normalize("NFKD", str(val))
+    clean = "".join(c for c in nfkd if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", clean).strip().lower()
+
+
+def _extract_link_from_geclisa_resp(raw: Any) -> Optional[str]:
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip().strip('"')
+        return s if s.startswith("http") else None
+    if isinstance(raw, dict):
+        for k in ("link", "url", "linkReceta", "recLink", "urlPrescripcion", "prescripcionLink"):
+            v = raw.get(k)
+            if isinstance(v, str) and v.strip().startswith("http"):
+                return v.strip()
+        for k in ("links", "linksRecetasItems", "items"):
+            arr = raw.get(k)
+            if isinstance(arr, list) and arr:
+                first = _extract_link_from_geclisa_resp(arr[0])
+                if first:
+                    return first
+    if isinstance(raw, list) and raw:
+        for item in raw:
+            found = _extract_link_from_geclisa_resp(item)
+            if found:
+                return found
+    return None
+
+
+def _extract_links_list(raw: Any) -> List[str]:
+    links: List[str] = []
+    if isinstance(raw, str):
+        s = raw.strip().strip('"')
+        if s.startswith("http"):
+            links.append(s)
+    elif isinstance(raw, dict):
+        single = _extract_link_from_geclisa_resp(raw)
+        if single:
+            links.append(single)
+        for k in ("links", "linksRecetasItems", "items"):
+            arr = raw.get(k)
+            if isinstance(arr, list):
+                for item in arr:
+                    links.extend(_extract_links_list(item))
+    elif isinstance(raw, list):
+        for item in raw:
+            links.extend(_extract_links_list(item))
+    # Deduplicar manteniendo orden
+    seen = set()
+    uniq: List[str] = []
+    for l in links:
+        if l not in seen:
+            seen.add(l)
+            uniq.append(l)
+    return uniq
+
+
+def estampar_banner_fallback_pdf(pdf_bytes: bytes) -> bytes:
+    """
+    Estampa un banner superior visible de advertencia normativa sobre todas las páginas
+    de un PDF generado en modo fallback sin validez de receta electrónica.
+    """
+    if not pdf_bytes:
+        return pdf_bytes
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        writer = PdfWriter()
+        banner_text = "SIN VALIDEZ ELECTRÓNICA — REGISTRO INTERNO (LEY 27.553)"
+
+        for page in reader.pages:
+            width = float(page.mediabox.width)
+            height = float(page.mediabox.height)
+            overlay_buf = io.BytesIO()
+            c = canvas.Canvas(overlay_buf, pagesize=(width, height))
+            bar_h = 22
+            c.setFillColor(colors.HexColor("#FEF2F2"))
+            c.setStrokeColor(colors.HexColor("#DC2626"))
+            c.setLineWidth(1.0)
+            c.rect(18, height - bar_h - 10, width - 36, bar_h, fill=1, stroke=1)
+            c.setFillColor(colors.HexColor("#991B1B"))
+            c.setFont("Helvetica-Bold", 9)
+            c.drawCentredString(width / 2.0, height - bar_h - 3, banner_text)
+            c.save()
+            overlay_buf.seek(0)
+            overlay_page = PdfReader(overlay_buf).pages[0]
+            page.merge_page(overlay_page)
+            writer.add_page(page)
+
+        out = io.BytesIO()
+        writer.write(out)
+        return out.getvalue()
+    except Exception as exc:
+        logger.warning(f"No se pudo estampar banner fallback sobre PDF ({exc}); se retorna original.")
+        return pdf_bytes
+
+
+def consolidar_texto_indicacion(
+    cuerpo: str,
+    cuidados_generales: Optional[str] = None,
+    pautas_alarma: Optional[str] = None,
+) -> str:
+    partes = [str(cuerpo or "").strip()]
+    if cuidados_generales and str(cuidados_generales).strip():
+        partes.append(f"CUIDADOS GENERALES:\n{str(cuidados_generales).strip()}")
+    if pautas_alarma and str(pautas_alarma).strip():
+        partes.append(f"PAUTAS DE ALARMA:\n{str(pautas_alarma).strip()}")
+    return "\n\n".join([p for p in partes if p]).strip()
+
+
+def _require_supabase():
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Base de datos Supabase no disponible.")
+    return supabase
+
+
+def _upload_pdf_to_storage(prescripcion_id: str, pdf_bytes: bytes) -> str:
+    sb = _require_supabase()
+    storage_path = f"{_now_ar().strftime('%Y/%m')}/{prescripcion_id}.pdf"
+    sb.storage.from_(PRESCRIPCIONES_BUCKET).upload(
+        path=storage_path,
+        file=pdf_bytes,
+        file_options={"content-type": "application/pdf", "upsert": "true"},
+    )
+    return storage_path
+
+
+def _download_pdf_from_storage(storage_path: str) -> Optional[bytes]:
+    if not storage_path or not supabase:
+        return None
+    try:
+        data = supabase.storage.from_(PRESCRIPCIONES_BUCKET).download(storage_path)
+        return bytes(data) if data else None
+    except Exception as exc:
+        logger.warning(f"No se pudo descargar PDF desde Storage ({storage_path}): {exc}")
+        return None
+
+
+def _resolver_paciente_y_cobertura(
+    paciente_id: str,
+    ficha_id_override: Optional[int] = None,
+    plan_id_override: Optional[int] = None,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    if not is_valid_uuid(paciente_id):
+        raise HTTPException(status_code=422, detail="paciente_id inválido.")
+    p_res = sb.table("pacientes").select("*").eq("id", paciente_id).limit(1).execute()
+    if not p_res.data:
+        raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+    paciente = p_res.data[0]
+    dni = "".join(filter(str.isdigit, str(paciente.get("dni") or "")))
+
+    ficha_id = ficha_id_override or paciente.get("geclisa_ficha_id")
+    ficha_data: Dict[str, Any] = {}
+    planes: List[Dict[str, Any]] = []
+
+    if dni:
+        try:
+            cands = geclisa_client.buscar_candidatos_por_dni(dni)
+            exactos = cands.get("exactos_activos") or []
+            if not ficha_id and len(exactos) == 1:
+                ficha_id = int(exactos[0]["fichaId"])
+            if exactos:
+                match = next((e for e in exactos if int(e["fichaId"]) == int(ficha_id or 0)), exactos[0])
+                ficha_data = match
+        except Exception as exc:
+            logger.warning(f"No se pudo consultar ficha Geclisa por DNI {dni}: {exc}")
+
+    if ficha_id:
+        try:
+            cob = geclisa_client.obtener_cobertura_paciente(int(ficha_id))
+            planes = cob.get("planes") or []
+        except Exception as exc:
+            logger.warning(f"No se pudo consultar cobertura Geclisa ficha {ficha_id}: {exc}")
+
+    selected_plan = None
+    if plan_id_override is not None:
+        selected_plan = next((pl for pl in planes if pl.get("plan_id") == plan_id_override), None)
+    elif planes:
+        selected_plan = next((pl for pl in planes if pl.get("ultimo_usado")), planes[0])
+
+    return {
+        "paciente": paciente,
+        "dni": dni,
+        "ficha_id": int(ficha_id) if ficha_id else None,
+        "sexo_paciente": (ficha_data.get("sexo") or paciente.get("sexo") or "").strip().upper(),
+        "td_id": 1,
+        "planes": planes,
+        "selected_plan": selected_plan,
+    }
+
+
+def consultar_habilitacion(
+    paciente_dni: Optional[str] = None,
+    os_id: Optional[int] = None,
+    prestador_id: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    cfg = get_prescripciones_config()
+    pre_id = None
+    id_refeps = ""
+    sexo_prestador = ""
+    if prestador_id and is_valid_uuid(prestador_id):
+        pr = (
+            sb.table("prestadores")
+            .select("id, geclisa_pre_id, id_refeps, sexo, geclisa_username")
+            .eq("id", prestador_id)
+            .limit(1)
+            .execute()
+        )
+        if pr.data:
+            pre_id = pr.data[0].get("geclisa_pre_id")
+            id_refeps = (pr.data[0].get("id_refeps") or "").strip()
+            sexo_prestador = (pr.data[0].get("sexo") or "").strip().upper()
+
+    prest_pe_list = []
+    comp_data: Dict[str, Any] = {}
+    try:
+        prest_pe_list = geclisa_client.listar_prestadores_prescripcion_electronica(force_refresh=force_refresh)
+    except Exception as exc:
+        logger.warning(f"Error consultando prestadores PE: {exc}")
+
+    try:
+        comp_data = geclisa_client.obtener_componentes_receta_os(force_refresh=force_refresh)
+    except Exception as exc:
+        logger.warning(f"Error consultando componentes OS PE: {exc}")
+
+    match_geclisa = None
+    if pre_id is not None:
+        match_geclisa = next((p for p in prest_pe_list if p.get("preId") == int(pre_id)), None)
+
+    refeps_geclisa = ((match_geclisa or {}).get("refeps") or "").strip()
+    sexo_geclisa = ((match_geclisa or {}).get("sexo") or "").strip().upper()
+    refeps_efectivo = id_refeps or refeps_geclisa
+    sexo_efectivo = sexo_prestador or sexo_geclisa
+
+    status_info = comp_data.get("status") or {}
+    componentes_status = status_info.get("componentes") or []
+    os_habilitada = bool(status_info.get("statusApiRecetas")) and any(
+        bool(c.get("status")) for c in componentes_status
+    )
+
+    ficha_info = None
+    planes: List[Dict[str, Any]] = []
+    if paciente_dni:
+        dni_clean = "".join(filter(str.isdigit, paciente_dni))
+        if dni_clean:
+            cands = geclisa_client.buscar_candidatos_por_dni(dni_clean)
+            exactos = cands.get("exactos_activos") or []
+            if exactos:
+                ficha_info = exactos[0]
+                cob = geclisa_client.obtener_cobertura_paciente(int(ficha_info["fichaId"]))
+                planes = cob.get("planes") or []
+
+    return {
+        "electronicas_enabled": cfg["electronicas_enabled"],
+        "prestador_habilitado": bool(refeps_efectivo and sexo_efectivo),
+        "refeps_efectivo": refeps_efectivo,
+        "sexo_prestador": sexo_efectivo,
+        "os_habilitada": os_habilitada,
+        "componentes": componentes_status,
+        "ficha": ficha_info,
+        "planes": planes,
+    }
+
+
+def listar_plantillas_prescripcion(tipo: Optional[str] = None) -> List[Dict[str, Any]]:
+    sb = _require_supabase()
+    q = sb.table("plantillas_indicaciones_crm").select("*").eq("activo", True)
+    if tipo in ("indicacion", "certificado"):
+        q = q.eq("tipo_prescripcion", tipo)
+    res = q.order("titulo").execute()
+    plantillas = res.data or []
+    try:
+        cfg_geclisa = {p.get("pimId"): p for p in geclisa_client.obtener_config_plantillas_prescripcion()}
+    except Exception:
+        cfg_geclisa = {}
+
+    for p in plantillas:
+        pim_id = p.get("geclisa_pim_id")
+        if pim_id and pim_id in cfg_geclisa:
+            p["geclisa_forzar_electronica"] = bool(cfg_geclisa[pim_id].get("pimForzarPrescripcionElectronica"))
+            p["geclisa_pim_nombre"] = cfg_geclisa[pim_id].get("pimNombre")
+    return plantillas
+
+
+def listar_prescripciones(
+    paciente_id: Optional[str] = None,
+    consulta_id: Optional[str] = None,
+    asesoria_id: Optional[str] = None,
+    estado: Optional[str] = None,
+    prestador_id: Optional[str] = None,
+    include_legacy: bool = True,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    q = sb.table("prescripciones_electronicas").select(
+        "*, pacientes(id, nombre_completo, dni, telefono, obra_social, plan_cobertura), "
+        "prestadores!prescripciones_electronicas_prestador_asignado_id_fkey(id, nombre_apellido, matricula, geclisa_pre_id)"
+    )
+    if paciente_id and is_valid_uuid(paciente_id):
+        q = q.eq("paciente_id", paciente_id)
+    if consulta_id and is_valid_uuid(consulta_id):
+        q = q.eq("consulta_id", consulta_id)
+    if asesoria_id and is_valid_uuid(asesoria_id):
+        q = q.eq("asesoria_id", asesoria_id)
+    if estado:
+        q = q.eq("estado", estado)
+    if prestador_id and is_valid_uuid(prestador_id):
+        q = q.eq("prestador_asignado_id", prestador_id)
+
+    res = q.order("created_at", desc=True).limit(200).execute()
+    prescripciones = res.data or []
+
+    legacy_indicaciones: List[Dict[str, Any]] = []
+    legacy_recetas: List[Dict[str, Any]] = []
+    if include_legacy and paciente_id and is_valid_uuid(paciente_id):
+        try:
+            li = (
+                sb.table("emisiones_indicaciones_geclisa")
+                .select("*")
+                .eq("paciente_id", paciente_id)
+                .order("created_at", desc=True)
+                .limit(100)
+                .execute()
+            )
+            legacy_indicaciones = li.data or []
+        except Exception as exc:
+            logger.debug(f"Aviso leyendo emisiones_indicaciones_geclisa legacy: {exc}")
+        try:
+            lr = (
+                sb.table("recetas_farmacos_oftalmo")
+                .select("*")
+                .eq("paciente_id", paciente_id)
+                .order("fecha", desc=True)
+                .limit(100)
+                .execute()
+            )
+            legacy_recetas = lr.data or []
+        except Exception as exc:
+            logger.debug(f"Aviso leyendo recetas_farmacos_oftalmo legacy: {exc}")
+
+    return {
+        "prescripciones": prescripciones,
+        "legacy_indicaciones": legacy_indicaciones,
+        "legacy_recetas": legacy_recetas,
+    }
+
+
+def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
+    sb = _require_supabase()
+    tipo = data.get("tipo")
+    origen = data.get("origen")
+    paciente_id = data.get("paciente_id")
+    prestador_asignado_id = data.get("prestador_asignado_id")
+    if tipo not in ("receta", "indicacion", "certificado"):
+        raise HTTPException(status_code=422, detail="tipo inválido.")
+    if origen not in ("historia_clinica", "asesoramiento", "quirofano"):
+        raise HTTPException(status_code=422, detail="origen inválido.")
+    if not is_valid_uuid(paciente_id) or not is_valid_uuid(prestador_asignado_id):
+        raise HTTPException(status_code=422, detail="paciente_id y prestador_asignado_id deben ser UUID válidos.")
+
+    idem_key = (data.get("idempotency_key") or str(uuid.uuid4())).strip()
+    existing = sb.table("prescripciones_electronicas").select("*").eq("idempotency_key", idem_key).limit(1).execute()
+    if existing.data:
+        return existing.data[0]
+
+    detalle_meds = data.get("detalle_medicamentos") or []
+    if tipo == "receta":
+        _validar_items_receta(detalle_meds)
+
+    texto_ind = data.get("texto_indicacion")
+    if tipo in ("indicacion", "certificado") and not (texto_ind and str(texto_ind).strip()):
+        raise HTTPException(status_code=422, detail="Se requiere texto_indicacion para indicaciones y certificados.")
+
+    ctx_pac = _resolver_paciente_y_cobertura(
+        paciente_id=paciente_id,
+        ficha_id_override=data.get("geclisa_ficha_id"),
+        plan_id_override=data.get("plan_id"),
+    )
+    selected_plan = ctx_pac.get("selected_plan") or {}
+
+    row_insert = {
+        "tipo": tipo,
+        "origen": origen,
+        "estado": "borrador_pendiente",
+        "idempotency_key": idem_key,
+        "version": 1,
+        "paciente_id": paciente_id,
+        "consulta_id": data.get("consulta_id") if is_valid_uuid(data.get("consulta_id")) else None,
+        "asesoria_id": data.get("asesoria_id") if is_valid_uuid(data.get("asesoria_id")) else None,
+        "turno_quirofano_id": data.get("turno_quirofano_id") if is_valid_uuid(data.get("turno_quirofano_id")) else None,
+        "reemplaza_a_id": data.get("reemplaza_a_id") if is_valid_uuid(data.get("reemplaza_a_id")) else None,
+        "grupo_lote_id": data.get("grupo_lote_id") if is_valid_uuid(data.get("grupo_lote_id")) else None,
+        "prestador_asignado_id": prestador_asignado_id,
+        "creado_por_id": creador_id,
+        "geclisa_ficha_id": data.get("geclisa_ficha_id") or ctx_pac.get("ficha_id"),
+        "geclisa_pim_id": data.get("geclisa_pim_id"),
+        "titulo_documento": data.get("titulo_documento") or _default_titulo(tipo),
+        "diagnostico": (data.get("diagnostico") or "").strip() or None,
+        "plan_id": data.get("plan_id") if data.get("plan_id") is not None else selected_plan.get("plan_id"),
+        "os_plan": data.get("os_plan") or selected_plan.get("obra_social") or (ctx_pac["paciente"].get("obra_social") or ""),
+        "nro_afiliado": data.get("nro_afiliado") or selected_plan.get("nro_afiliado") or "",
+        "esp_id": data.get("esp_id") or 37,
+        "detalle_medicamentos_json": detalle_meds,
+        "texto_indicacion": texto_ind.strip() if isinstance(texto_ind, str) else None,
+    }
+    res = sb.table("prescripciones_electronicas").insert(row_insert).execute()
+    created = res.data[0]
+    _proyectar_estado_quirurgico(created)
+    return created
+
+
+def actualizar_borrador(
+    prescripcion_id: str,
+    data: Dict[str, Any],
+    actor_id: str,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    if not is_valid_uuid(prescripcion_id):
+        raise HTTPException(status_code=422, detail="ID de prescripción inválido.")
+
+    expected_version = data.get("expected_version")
+    if expected_version is None:
+        raise HTTPException(status_code=422, detail="Se requiere expected_version para actualizar el borrador.")
+
+    cur_res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+    if not cur_res.data:
+        raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
+    cur = cur_res.data[0]
+
+    if cur["estado"] not in ("borrador_pendiente", "error_emision"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"No se puede editar un documento en estado '{cur['estado']}'. Anulá y creá un reemplazo.",
+        )
+
+    updates: Dict[str, Any] = {"version": int(expected_version) + 1}
+    if "diagnostico" in data:
+        updates["diagnostico"] = (data.get("diagnostico") or "").strip() or None
+    if "texto_indicacion" in data and data.get("texto_indicacion") is not None:
+        updates["texto_indicacion"] = str(data["texto_indicacion"]).strip()
+    if "detalle_medicamentos" in data and data.get("detalle_medicamentos") is not None:
+        if cur["tipo"] == "receta":
+            _validar_items_receta(data["detalle_medicamentos"])
+        updates["detalle_medicamentos_json"] = data["detalle_medicamentos"]
+    if "geclisa_pim_id" in data:
+        updates["geclisa_pim_id"] = data.get("geclisa_pim_id")
+    if "titulo_documento" in data and data.get("titulo_documento"):
+        updates["titulo_documento"] = str(data["titulo_documento"]).strip()
+    if "plan_id" in data:
+        updates["plan_id"] = data.get("plan_id")
+    if "os_plan" in data:
+        updates["os_plan"] = data.get("os_plan")
+    if "nro_afiliado" in data:
+        updates["nro_afiliado"] = data.get("nro_afiliado")
+    if "esp_id" in data and data.get("esp_id"):
+        updates["esp_id"] = int(data["esp_id"])
+    if "idempotency_key" in data and data.get("idempotency_key"):
+        updates["idempotency_key"] = str(data["idempotency_key"]).strip()
+
+    nuevo_prestador = data.get("prestador_asignado_id")
+    if nuevo_prestador and str(nuevo_prestador) != str(cur["prestador_asignado_id"]):
+        if not is_valid_uuid(nuevo_prestador):
+            raise HTTPException(status_code=422, detail="prestador_asignado_id inválido.")
+        updates["prestador_original_id"] = cur.get("prestador_original_id") or cur["prestador_asignado_id"]
+        updates["prestador_asignado_id"] = nuevo_prestador
+        updates["reasignado_por_id"] = actor_id
+        updates["reasignado_at"] = _now_utc().isoformat()
+
+    upd_res = (
+        sb.table("prescripciones_electronicas")
+        .update(updates)
+        .eq("id", prescripcion_id)
+        .eq("version", int(expected_version))
+        .execute()
+    )
+    if not upd_res.data:
+        raise HTTPException(
+            status_code=409,
+            detail="El borrador fue modificado por otro usuario. Recargá los datos antes de continuar.",
+        )
+    return upd_res.data[0]
+
+
+def emitir_directo(data: Dict[str, Any], physician: PhysicianContext) -> Dict[str, Any]:
+    sb = _require_supabase()
+    idem_key = (data.get("idempotency_key") or "").strip()
+    if not idem_key:
+        raise HTTPException(status_code=422, detail="Se requiere idempotency_key (UUID v4).")
+
+    existing = sb.table("prescripciones_electronicas").select("*").eq("idempotency_key", idem_key).limit(1).execute()
+    if existing.data:
+        row = existing.data[0]
+        if row["estado"] in ("emitida_electronica", "emitida_fallback_local"):
+            return {"prescripcion": row, "whatsapp": None, "idempotent_replay": True}
+        return firmar_borrador(
+            prescripcion_id=row["id"],
+            expected_version=int(row["version"]),
+            enviar_whatsapp=bool(data.get("enviar_whatsapp", True)),
+            physician=physician,
+            telefono_confirmado=data.get("telefono_confirmado"),
+        )
+
+    borrador_payload = dict(data)
+    borrador_payload["prestador_asignado_id"] = physician.prestador_id
+    borrador = crear_borrador(borrador_payload, creador_id=physician.usuario_perfil_id)
+    return firmar_borrador(
+        prescripcion_id=borrador["id"],
+        expected_version=int(borrador["version"]),
+        enviar_whatsapp=bool(data.get("enviar_whatsapp", True)),
+        physician=physician,
+        telefono_confirmado=data.get("telefono_confirmado"),
+    )
+
+
+def firmar_borrador(
+    prescripcion_id: str,
+    expected_version: int,
+    enviar_whatsapp: bool,
+    physician: PhysicianContext,
+    telefono_confirmado: Optional[str] = None,
+    confirmado_reasignacion: bool = False,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    if not is_valid_uuid(prescripcion_id):
+        raise HTTPException(status_code=422, detail="prescripcion_id inválido.")
+
+    token = geclisa_physician_session_manager.get_active_token(physician.usuario_perfil_id)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Tu sesión Geclisa de la jornada no está activa o expiró. Iniciá sesión con tu usuario Geclisa.",
+        )
+
+    cur_res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+    if not cur_res.data:
+        raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
+    row = cur_res.data[0]
+
+    if row["estado"] in ("emitida_electronica", "emitida_fallback_local"):
+        return {"prescripcion": row, "whatsapp": None, "idempotent_replay": True}
+    if row["estado"] == "anulada":
+        raise HTTPException(status_code=409, detail="No se puede firmar una prescripción anulada.")
+    if int(row["version"]) != int(expected_version):
+        raise HTTPException(
+            status_code=409,
+            detail="El borrador cambió desde que lo abriste (conflicto de versión). Recargá e intentá nuevamente.",
+        )
+    if row.get("prestador_original_id") and not confirmado_reasignacion:
+        raise HTTPException(
+            status_code=409,
+            detail="Este borrador fue reasignado desde otro profesional. Confirmá explícitamente la reasignación antes de firmarlo.",
+        )
+
+    # Adquirir lock atómico (expiración huérfana a los 60s)
+    lock_cutoff = (_now_utc() - timedelta(seconds=LOCK_TTL_SECONDS)).isoformat()
+    now_iso = _now_utc().isoformat()
+    lock_res = (
+        sb.table("prescripciones_electronicas")
+        .update({"locked_at": now_iso})
+        .eq("id", prescripcion_id)
+        .eq("version", int(expected_version))
+        .or_(f"locked_at.is.null,locked_at.lt.{lock_cutoff}")
+        .execute()
+    )
+    if not lock_res.data:
+        raise HTTPException(status_code=409, detail="La prescripción está siendo procesada en otra solicitud.")
+
+    try:
+        updated_row = _ejecutar_emision_core(row, physician, token)
+    finally:
+        try:
+            sb.table("prescripciones_electronicas").update({"locked_at": None}).eq("id", prescripcion_id).execute()
+        except Exception:
+            pass
+
+    wa_result = None
+    if enviar_whatsapp and updated_row["estado"] in ("emitida_electronica", "emitida_fallback_local"):
+        try:
+            wa_result = despachar_prescripcion_whatsapp(
+                prescripcion_id=updated_row["id"],
+                telefono_override=telefono_confirmado,
+                operador_id=physician.usuario_perfil_id,
+                operador_nombre=physician.nombre_completo,
+            )
+            refreshed = sb.table("prescripciones_electronicas").select("*").eq("id", updated_row["id"]).limit(1).execute()
+            if refreshed.data:
+                updated_row = refreshed.data[0]
+        except Exception as wa_exc:
+            logger.warning(f"Emisión exitosa pero falló envío WhatsApp para {updated_row['id']}: {wa_exc}")
+            wa_result = {"success": False, "error": str(wa_exc)}
+
+    _proyectar_estado_quirurgico(updated_row)
+    return {"prescripcion": updated_row, "whatsapp": wa_result, "idempotent_replay": False}
+
+
+def _ejecutar_emision_core(row: Dict[str, Any], physician: PhysicianContext, token: str) -> Dict[str, Any]:
+    sb = _require_supabase()
+    cfg = get_prescripciones_config()
+    pac_ctx = _resolver_paciente_y_cobertura(
+        paciente_id=row["paciente_id"],
+        ficha_id_override=row.get("geclisa_ficha_id"),
+        plan_id_override=row.get("plan_id"),
+    )
+    ficha_id = row.get("geclisa_ficha_id") or pac_ctx.get("ficha_id")
+    if not ficha_id:
+        _marcar_error(row["id"], row["version"], "El paciente no posee fichaId vinculada en Geclisa.")
+        raise HTTPException(status_code=422, detail="El paciente no posee fichaId en Geclisa.")
+
+    esp_id = int(row.get("esp_id") or physician.esp_id_default or 37)
+
+    # Si hubo un error previo (ej. ReadTimeout), conciliar antes de enviar un nuevo POST
+    if row["estado"] == "error_emision":
+        conciliada = _intentar_reconciliar_timeout(row, int(ficha_id), physician, token)
+        if conciliada:
+            return conciliada
+
+    if row["tipo"] == "receta":
+        return _emitir_receta_geclisa(row, pac_ctx, int(ficha_id), esp_id, physician, token, cfg)
+    return _emitir_indicacion_o_certificado_geclisa(row, pac_ctx, int(ficha_id), esp_id, physician, token, cfg)
+
+
+def _emitir_receta_geclisa(
+    row: Dict[str, Any],
+    pac_ctx: Dict[str, Any],
+    ficha_id: int,
+    esp_id: int,
+    physician: PhysicianContext,
+    token: str,
+    cfg: Dict[str, Any],
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    if not cfg.get("electronicas_enabled", True):
+        msg = "La emisión electrónica de recetas está deshabilitada temporalmente por configuración."
+        _marcar_error(row["id"], row["version"], msg)
+        raise HTTPException(status_code=503, detail=msg)
+
+    meds = row.get("detalle_medicamentos_json") or []
+    _validar_items_receta(meds)
+
+    # Capturar watermark previo antes de POST /api/Recetas
+    watermark_id = _obtener_watermark_receta(ficha_id, physician.geclisa_pre_id, token)
+    sb.table("prescripciones_electronicas").update({"watermark_ultimo_id": watermark_id, "geclisa_ficha_id": ficha_id}).eq("id", row["id"]).execute()
+
+    detalle_dto = []
+    for item in meds:
+        detalle_dto.append(
+            {
+                "nroreg": float(item.get("nroreg") or 0),
+                "generico": str(item.get("generico") or "").strip(),
+                "presentacion": str(item.get("presentacion") or "").strip(),
+                "cant": int(item.get("cant") or 1),
+                "sugerencia": str(item.get("sugerencia") or "").strip(),
+                "frecuencia": str(item.get("frecuencia") or "").strip(),
+                "dosis": str(item.get("dosis") or "").strip(),
+                "observaciones": str(item.get("observaciones") or "").strip(),
+            }
+        )
+
+    receta_dto = {
+        "fichaId": ficha_id,
+        "preId": physician.geclisa_pre_id,
+        "recFecha": _now_ar().strftime("%Y-%m-%dT00:00:00"),
+        "tdId": pac_ctx.get("td_id") or 1,
+        "nroDoc": pac_ctx.get("dni") or "",
+        "osPlan": str(row.get("os_plan") or ""),
+        "nroAfil": str(row.get("nro_afiliado") or ""),
+        "diagnostico": str(row.get("diagnostico") or "Control oftalmológico"),
+        "planId": row.get("plan_id"),
+        "observaciones": f"CRM:{row['id'][:8]}",
+        "espId": esp_id,
+        "detalle": detalle_dto,
+    }
+
+    try:
+        res_post = geclisa_client.crear_receta(receta_dto, token=token)
+    except GeclisaUnauthorizedError:
+        geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
+        raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció. Volvé a iniciar sesión.")
+    except requests.exceptions.Timeout:
+        _marcar_error(row["id"], row["version"], "Timeout al emitir receta en Geclisa. Reintentá para conciliar sin duplicar.")
+        raise HTTPException(status_code=504, detail="Geclisa demoró en responder. Reintentá para verificar si la receta se registró.")
+    except Exception as exc:
+        _marcar_error(row["id"], row["version"], str(exc))
+        raise HTTPException(status_code=502, detail=f"Error comunicando con Geclisa: {exc}")
+
+    if not res_post.get("success") or not res_post.get("receta_id"):
+        err_txt = res_post.get("error") or "Geclisa rechazó el alta de la receta."
+        _marcar_error(row["id"], row["version"], err_txt)
+        raise HTTPException(status_code=502, detail=err_txt)
+
+    rec_id = int(res_post["receta_id"])
+    return _completar_estado_y_artefactos_receta(row, rec_id, physician, token)
+
+
+def _completar_estado_y_artefactos_receta(
+    row: Dict[str, Any],
+    rec_id: int,
+    physician: PhysicianContext,
+    token: str,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    links_list: List[str] = []
+    try:
+        raw_links = geclisa_client.obtener_links_receta(rec_id, token_override=token)
+        links_list = _extract_links_list(raw_links)
+    except GeclisaUnauthorizedError:
+        geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
+        raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció al consultar el link.")
+    except Exception as exc:
+        logger.warning(f"Receta {rec_id} emitida, error obteniendo links: {exc}")
+
+    es_electronica = len(links_list) > 0
+    estado_final = "emitida_electronica" if es_electronica else "emitida_fallback_local"
+    fallback_motivo = None if es_electronica else "Geclisa registró la receta localmente sin link electrónico habilitado."
+
+    storage_path = None
+    try:
+        pdf_bytes = geclisa_client.obtener_pdf_receta(rec_id, token_override=token)
+        if pdf_bytes:
+            if not es_electronica:
+                pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
+            storage_path = _upload_pdf_to_storage(row["id"], pdf_bytes)
+    except Exception as exc:
+        logger.warning(f"Receta {rec_id} registrada en Geclisa, pero falló descarga/subida PDF: {exc}")
+
+    upd = {
+        "estado": estado_final,
+        "version": int(row["version"]) + 1,
+        "firmado_por_medico_id": physician.prestador_id,
+        "geclisa_receta_id": rec_id,
+        "link_electronico": links_list[0] if links_list else None,
+        "links_electronicos_json": links_list,
+        "pdf_storage_path": storage_path,
+        "fallback_motivo": fallback_motivo,
+        "ultimo_error": None,
+        "locked_at": None,
+    }
+    res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", row["id"]).execute()
+    return res_u.data[0]
+
+
+def _emitir_indicacion_o_certificado_geclisa(
+    row: Dict[str, Any],
+    pac_ctx: Dict[str, Any],
+    ficha_id: int,
+    esp_id: int,
+    physician: PhysicianContext,
+    token: str,
+    cfg: Dict[str, Any],
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    im_id = row.get("geclisa_im_id")
+
+    # Paso 1: guardar en Geclisa solo si aún no existe geclisa_im_id (aislamiento de pasos)
+    if not im_id:
+        try:
+            res_p1 = geclisa_client.emitir_indicacion_medica_geclisa(
+                ficha_id=ficha_id,
+                pre_id=physician.geclisa_pre_id,
+                texto_indicacion=row.get("texto_indicacion") or "",
+                es_internado=False,
+                usu_alta=physician.geclisa_username or "crm_medico",
+                plan_id=row.get("plan_id"),
+                os_plan=row.get("os_plan") or "",
+                esp_id=esp_id,
+                nro_afiliado=row.get("nro_afiliado") or "",
+                token_override=token,
+                allow_retry=False,
+            )
+        except GeclisaUnauthorizedError:
+            geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
+            raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció. Volvé a iniciar sesión.")
+        except requests.exceptions.Timeout:
+            _marcar_error(row["id"], row["version"], "Timeout al guardar indicación en Geclisa. Reintentá para verificar.")
+            raise HTTPException(status_code=504, detail="Geclisa demoró en responder al guardar la indicación.")
+
+        if not res_p1.get("success") or not res_p1.get("im_id"):
+            err_p1 = res_p1.get("error") or "Geclisa rechazó el guardado de la indicación."
+            _marcar_error(row["id"], row["version"], err_p1)
+            raise HTTPException(status_code=502, detail=err_p1)
+
+        im_id = int(res_p1["im_id"])
+        sb.table("prescripciones_electronicas").update({"geclisa_im_id": im_id, "geclisa_ficha_id": ficha_id}).eq("id", row["id"]).execute()
+
+    # Paso 2: emisión electrónica (solo si está habilitada por config + datos REFEPS + pimId)
+    pim_id = row.get("geclisa_pim_id")
+    sexo_pac = pac_ctx.get("sexo_paciente") or "M"
+    sexo_med = physician.sexo
+    id_refeps = physician.id_refeps
+
+    es_electronica = False
+    fallback_motivo: Optional[str] = None
+    link_elec: Optional[str] = None
+
+    if not cfg.get("electronicas_enabled", True):
+        fallback_motivo = "Emisión electrónica deshabilitada por configuración (registro local guardado en Geclisa)."
+    elif not pim_id:
+        fallback_motivo = "Plantilla sin geclisa_pim_id asociado para emisión electrónica."
+    elif not id_refeps or not sexo_med:
+        fallback_motivo = "El médico prescriptor no tiene completos id_refeps o sexo para emisión electrónica."
+    else:
+        dto_p2 = {
+            "imId": im_id,
+            "pimId": int(pim_id),
+            "sexoPaciente": sexo_pac,
+            "sexoPrestador": sexo_med,
+            "idRefepsPrestador": id_refeps,
+        }
+        try:
+            res_p2 = geclisa_client.emitir_prescripcion_electronica_indicacion(dto_p2, token=token)
+            if res_p2.get("success"):
+                raw_link = geclisa_client.obtener_link_prescripcion_indicacion(im_id, token_override=token)
+                link_elec = _extract_link_from_geclisa_resp(raw_link) or _extract_link_from_geclisa_resp(res_p2.get("data"))
+                es_electronica = True
+            else:
+                fallback_motivo = f"Validador externo rechazó emisión electrónica (HTTP {res_p2.get('status_code')}): {res_p2.get('error')}"
+        except GeclisaUnauthorizedError:
+            geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
+            raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció en el paso electrónico.")
+        except requests.exceptions.Timeout:
+            # Verificar si igual impactó en Paso 2 antes de caer a fallback
+            try:
+                raw_link = geclisa_client.obtener_link_prescripcion_indicacion(im_id, token_override=token)
+                link_elec = _extract_link_from_geclisa_resp(raw_link)
+            except Exception:
+                link_elec = None
+            if link_elec:
+                es_electronica = True
+            else:
+                fallback_motivo = "Timeout del validador electrónico externo tras guardar indicación local en Geclisa."
+        except Exception as exc:
+            fallback_motivo = f"Error externo en emisión electrónica: {exc}"
+
+    estado_final = "emitida_electronica" if es_electronica else "emitida_fallback_local"
+    storage_path = None
+    try:
+        pdf_bytes = geclisa_client.obtener_pdf_indicacion_geclisa(im_id, token_override=token)
+        if pdf_bytes:
+            if not es_electronica:
+                pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
+            storage_path = _upload_pdf_to_storage(row["id"], pdf_bytes)
+    except Exception as exc:
+        logger.warning(f"Indicación imId={im_id} registrada, error descargando/subiendo PDF: {exc}")
+
+    upd = {
+        "estado": estado_final,
+        "version": int(row["version"]) + 1,
+        "firmado_por_medico_id": physician.prestador_id,
+        "geclisa_im_id": im_id,
+        "link_electronico": link_elec,
+        "links_electronicos_json": [link_elec] if link_elec else [],
+        "pdf_storage_path": storage_path,
+        "fallback_motivo": fallback_motivo,
+        "ultimo_error": None,
+        "locked_at": None,
+    }
+    res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", row["id"]).execute()
+    return res_u.data[0]
+
+
+def _obtener_watermark_receta(ficha_id: int, pre_id: int, token: str) -> Optional[int]:
+    try:
+        hoy = _now_ar().strftime("%Y-%m-%d")
+        items = geclisa_client.filtrar_recetas(
+            {
+                "fechaInicio": f"{hoy}T00:00:00",
+                "fechaFin": f"{hoy}T23:59:59",
+                "fichaId": ficha_id,
+                "preId": pre_id,
+                "hcProbIds": [],
+            },
+            token_override=token,
+        )
+        ids = [int(it.get("recEncaId") or it.get("recetaId") or it.get("id") or 0) for it in items]
+        ids = [i for i in ids if i > 0]
+        return max(ids) if ids else None
+    except Exception:
+        return None
+
+
+def _intentar_reconciliar_timeout(
+    row: Dict[str, Any],
+    ficha_id: int,
+    physician: PhysicianContext,
+    token: str,
+) -> Optional[Dict[str, Any]]:
+    if row["tipo"] == "receta":
+        watermark = int(row.get("watermark_ultimo_id") or 0)
+        hoy = _now_ar().strftime("%Y-%m-%d")
+        items = geclisa_client.filtrar_recetas(
+            {
+                "fechaInicio": f"{hoy}T00:00:00",
+                "fechaFin": f"{hoy}T23:59:59",
+                "fichaId": ficha_id,
+                "preId": physician.geclisa_pre_id,
+                "hcProbIds": [],
+            },
+            token_override=token,
+        )
+        tag = f"CRM:{row['id'][:8]}"
+        for it in items:
+            rid = int(it.get("recEncaId") or it.get("recetaId") or it.get("id") or 0)
+            obs = str(it.get("observaciones") or it.get("recObservaciones") or "")
+            if rid > watermark and (tag in obs or len(items) == 1):
+                return _completar_estado_y_artefactos_receta(row, rid, physician, token)
+    elif row.get("geclisa_im_id"):
+        im_id = int(row["geclisa_im_id"])
+        raw_link = geclisa_client.obtener_link_prescripcion_indicacion(im_id, token_override=token)
+        link = _extract_link_from_geclisa_resp(raw_link)
+        if link:
+            return _completar_estado_y_artefactos_indicacion_reconciliada(row, im_id, link, physician, token)
+    return None
+
+
+def _completar_estado_y_artefactos_indicacion_reconciliada(
+    row: Dict[str, Any],
+    im_id: int,
+    link: str,
+    physician: PhysicianContext,
+    token: str,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    storage_path = row.get("pdf_storage_path")
+    if not storage_path:
+        pdf_bytes = geclisa_client.obtener_pdf_indicacion_geclisa(im_id, token_override=token)
+        if pdf_bytes:
+            storage_path = _upload_pdf_to_storage(row["id"], pdf_bytes)
+    res_u = (
+        sb.table("prescripciones_electronicas")
+        .update(
+            {
+                "estado": "emitida_electronica",
+                "version": int(row["version"]) + 1,
+                "firmado_por_medico_id": physician.prestador_id,
+                "geclisa_im_id": im_id,
+                "link_electronico": link,
+                "links_electronicos_json": [link],
+                "pdf_storage_path": storage_path,
+                "fallback_motivo": None,
+                "ultimo_error": None,
+                "locked_at": None,
+            }
+        )
+        .eq("id", row["id"])
+        .execute()
+    )
+    return res_u.data[0]
+
+
+def obtener_pdf_bytes(prescripcion_id: str, usuario_perfil_id: Optional[str] = None) -> Tuple[bytes, str]:
+    """
+    Retorna los bytes del PDF desde Storage o los hidrata bajo demanda desde Geclisa
+    si el documento ya fue emitido pero faltaba persistir el archivo.
+    """
+    sb = _require_supabase()
+    if not is_valid_uuid(prescripcion_id):
+        raise HTTPException(status_code=422, detail="prescripcion_id inválido.")
+    res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
+    row = res.data[0]
+
+    filename = f"{row['tipo']}_{row['id'][:8]}.pdf"
+    if row.get("pdf_storage_path"):
+        cached = _download_pdf_from_storage(row["pdf_storage_path"])
+        if cached:
+            return cached, filename
+
+    token_override = (
+        geclisa_physician_session_manager.get_active_token(usuario_perfil_id)
+        if usuario_perfil_id
+        else None
+    )
+
+    pdf_bytes: Optional[bytes] = None
+    if row["tipo"] == "receta" and row.get("geclisa_receta_id"):
+        pdf_bytes = geclisa_client.obtener_pdf_receta(int(row["geclisa_receta_id"]), token_override=token_override)
+    elif row["tipo"] in ("indicacion", "certificado") and row.get("geclisa_im_id"):
+        pdf_bytes = geclisa_client.obtener_pdf_indicacion_geclisa(int(row["geclisa_im_id"]), token_override=token_override)
+
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="El PDF oficial aún no está disponible para este documento.")
+
+    if row["estado"] == "emitida_fallback_local":
+        pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
+
+    try:
+        storage_path = _upload_pdf_to_storage(row["id"], pdf_bytes)
+        sb.table("prescripciones_electronicas").update({"pdf_storage_path": storage_path}).eq("id", row["id"]).execute()
+    except Exception as exc:
+        logger.warning(f"No se pudo persistir PDF hidratado en Storage para {row['id']}: {exc}")
+
+    return pdf_bytes, filename
+
+
+def anular_prescripcion(
+    prescripcion_id: str,
+    expected_version: int,
+    motivo: str,
+    notificar_whatsapp: bool,
+    physician: PhysicianContext,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    if not is_valid_uuid(prescripcion_id):
+        raise HTTPException(status_code=422, detail="prescripcion_id inválido.")
+    motivo_clean = (motivo or "").strip()
+    if not motivo_clean:
+        raise HTTPException(status_code=422, detail="Debe indicar un motivo de anulación.")
+
+    token = geclisa_physician_session_manager.get_active_token(physician.usuario_perfil_id)
+    if not token:
+        raise HTTPException(status_code=401, detail="Tu sesión Geclisa no está activa o expiró.")
+
+    cur_res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+    if not cur_res.data:
+        raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
+    row = cur_res.data[0]
+
+    if row["estado"] == "anulada":
+        return {"prescripcion": row, "whatsapp_anulacion": None}
+    if row["estado"] not in ("emitida_electronica", "emitida_fallback_local"):
+        raise HTTPException(status_code=409, detail=f"No corresponde anular en Geclisa un registro en estado '{row['estado']}'.")
+    if int(row["version"]) != int(expected_version):
+        raise HTTPException(status_code=409, detail="Conflicto de versión al anular. Recargá el historial.")
+
+    try:
+        if row["tipo"] == "receta" and row.get("geclisa_receta_id"):
+            rec_id = int(row["geclisa_receta_id"])
+            perm = geclisa_client.validar_permiso_receta(rec_id, es_eliminar=True, token_override=token)
+            if perm.get("status_code") >= 400 or (isinstance(perm.get("data"), dict) and perm["data"].get("puedeEliminar") is False):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Geclisa rechazó la anulación de la receta (posiblemente ya dispensada o fuera de ventana).",
+                )
+            del_res = geclisa_client.anular_receta(rec_id, token=token)
+            if not del_res.get("success"):
+                raise HTTPException(status_code=409, detail=f"Geclisa rechazó DELETE de receta: {del_res.get('error')}")
+        elif row["tipo"] in ("indicacion", "certificado") and row.get("geclisa_im_id"):
+            im_id = int(row["geclisa_im_id"])
+            perm_ind = geclisa_client.validar_permiso_indicacion(im_id, token_override=token)
+            if perm_ind.get("status_code") == 403 or (isinstance(perm_ind.get("data"), dict) and perm_ind["data"].get("puedeEliminar") is False):
+                raise HTTPException(status_code=409, detail="Geclisa no autorizó anular la indicación médica.")
+            del_res = geclisa_client.anular_indicacion(im_id, token=token)
+            if not del_res.get("success"):
+                raise HTTPException(status_code=409, detail=f"Geclisa rechazó DELETE de indicación: {del_res.get('error')}")
+    except GeclisaUnauthorizedError:
+        geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
+        raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció. Volvé a iniciar sesión.")
+
+    # Conserva pdf_storage_path por retención legal (Ley 26.529)
+    upd = {
+        "estado": "anulada",
+        "version": int(row["version"]) + 1,
+        "anulado_por_id": physician.prestador_id,
+        "anulado_at": _now_utc().isoformat(),
+        "motivo_anulacion": motivo_clean,
+    }
+    res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", prescripcion_id).execute()
+    updated = res_u.data[0]
+    _proyectar_estado_quirurgico(updated)
+
+    wa_anul = None
+    if notificar_whatsapp and row.get("whatsapp_status") == "enviado":
+        wa_anul = _despachar_aviso_anulacion_whatsapp(updated, motivo_clean)
+
+    return {"prescripcion": updated, "whatsapp_anulacion": wa_anul}
+
+
+def despachar_prescripcion_whatsapp(
+    prescripcion_id: str,
+    telefono_override: Optional[str] = None,
+    operador_id: Optional[str] = None,
+    operador_nombre: Optional[str] = None,
+) -> Dict[str, Any]:
+    sb = _require_supabase()
+    res = (
+        sb.table("prescripciones_electronicas")
+        .select("*, pacientes(id, nombre_completo, telefono), prestadores!prescripciones_electronicas_prestador_asignado_id_fkey(nombre_apellido)")
+        .eq("id", prescripcion_id)
+        .limit(1)
+        .execute()
+    )
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
+    row = res.data[0]
+    if row["estado"] not in ("emitida_electronica", "emitida_fallback_local"):
+        raise HTTPException(
+            status_code=409,
+            detail="Solo se pueden enviar por WhatsApp prescripciones emitidas (electrónicas o fallback local).",
+        )
+
+    pac = row.get("pacientes") or {}
+    tel_raw = telefono_override or pac.get("telefono")
+    tel_norm = normalize_phone_number(tel_raw)
+    if not tel_norm:
+        sb.table("prescripciones_electronicas").update({"whatsapp_status": "fallido", "whatsapp_error": "Teléfono inválido o ausente"}).eq("id", prescripcion_id).execute()
+        return {"success": False, "error": "El paciente no tiene un teléfono WhatsApp válido."}
+
+    pdf_bytes, pdf_filename = obtener_pdf_bytes(prescripcion_id, usuario_perfil_id=operador_id)
+    conv_id = get_or_create_conversacion(row["paciente_id"], tel_norm)
+    pac_nombre = (pac.get("nombre_completo") or "Paciente").strip()
+    med_nombre = ((row.get("prestadores") or {}).get("nombre_apellido") or "Médico Oftalmólogo").strip()
+    tipo_label = {"receta": "Receta Electrónica", "indicacion": "Indicación Médica", "certificado": "Certificado Médico"}.get(row["tipo"], "Documento Médico")
+    es_fallback = row["estado"] == "emitida_fallback_local"
+    link_elec = row.get("link_electronico") or ""
+
+    from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_cloud_credentials
+    from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
+
+    phone_id, wa_token = get_whatsapp_cloud_credentials()
+    if not phone_id or not wa_token:
+        err = "Credenciales de Meta WhatsApp Cloud API no configuradas."
+        sb.table("prescripciones_electronicas").update({"whatsapp_status": "fallido", "whatsapp_error": err}).eq("id", prescripcion_id).execute()
+        return {"success": False, "error": err}
+
+    norm_meta_phone = normalize_to_meta_e164(tel_norm)
+    win_info = check_patient_24h_window(row["paciente_id"], tel_norm)
+    is_open = bool(win_info.get("is_open", False))
+    cfg = get_prescripciones_config()
+
+    async def _send_flow():
+        client = WhatsAppCloudClient(phone_number_id=phone_id, access_token=wa_token)
+        try:
+            media_id = await client.upload_media_bytes(pdf_bytes, pdf_filename, mime_type="application/pdf")
+            if is_open:
+                if es_fallback:
+                    caption = (
+                        f"Hola {pac_nombre}. Te enviamos tu {tipo_label} emitida por {med_nombre}. "
+                        "AVISO IMPORTANTE: este documento fue emitido como registro interno SIN VALIDEZ DE RECETA ELECTRÓNICA (Ley 27.553)."
+                    )
+                else:
+                    caption = (
+                        f"Hola {pac_nombre}. Te enviamos tu {tipo_label} emitida por {med_nombre}."
+                        + (f" Link electrónico oficial: {link_elec}" if link_elec else "")
+                    )
+                send_res = await client.send_document_by_id(
+                    to_phone=norm_meta_phone,
+                    media_id=media_id,
+                    filename=pdf_filename,
+                    caption=caption[:1024],
+                )
+                return {"mode": "window_open_document", "wamid": send_res.get("wamid"), "caption": caption}
+
+            if es_fallback:
+                tpl_name = cfg["wa_template_fallback"]
+                comps = [
+                    {"type": "header", "parameters": [{"type": "document", "document": {"id": media_id, "filename": pdf_filename}}]},
+                    {
+                        "type": "body",
+                        "parameters": [
+                            {"type": "text", "text": pac_nombre[:60]},
+                            {"type": "text", "text": tipo_label[:60]},
+                            {"type": "text", "text": med_nombre[:60]},
+                        ],
+                    },
+                ]
+            else:
+                tpl_name = cfg["wa_template_valida"]
+                comps = [
+                    {"type": "header", "parameters": [{"type": "document", "document": {"id": media_id, "filename": pdf_filename}}]},
+                    {
+                        "type": "body",
+                        "parameters": [
+                            {"type": "text", "text": pac_nombre[:60]},
+                            {"type": "text", "text": tipo_label[:60]},
+                            {"type": "text", "text": med_nombre[:60]},
+                            {"type": "text", "text": (link_elec or "Disponible en clínica")[:250]},
+                        ],
+                    },
+                ]
+            try:
+                tpl_res = await client.send_template(to_phone=norm_meta_phone, template_name=tpl_name, language_code="es_AR", components=comps)
+                return {"mode": f"template:{tpl_name}", "wamid": tpl_res.get("wamid"), "caption": f"Plantilla {tpl_name}"}
+            except Exception as tpl_err:
+                # Transición operativa mientras Meta aprueba plantillas: solo indicaciones/certificados no-receta pueden usar comunicacion_asistencial_paciente_v1
+                if row["tipo"] in ("indicacion", "certificado"):
+                    aviso = (
+                        f"Tiene disponible su {tipo_label} ({med_nombre}). "
+                        + ("ATENCION: Registro interno sin validez electronica (Ley 27.553)." if es_fallback else f"Link electronico: {link_elec}")
+                    )
+                    fb_res = await client.send_template(
+                        to_phone=norm_meta_phone,
+                        template_name="comunicacion_asistencial_paciente_v1",
+                        language_code="es_AR",
+                        components=[
+                            {
+                                "type": "body",
+                                "parameters": [
+                                    {"type": "text", "text": pac_nombre[:60]},
+                                    {"type": "text", "text": aviso[:400]},
+                                ],
+                            }
+                        ],
+                    )
+                    return {"mode": "template:comunicacion_asistencial_paciente_v1", "wamid": fb_res.get("wamid"), "caption": aviso}
+                raise tpl_err
+        finally:
+            await client.close()
+
+    try:
+        send_out = whatsapp_manager._safe_run_async(_send_flow())
+        wamid = send_out.get("wamid")
+        sb.table("prescripciones_electronicas").update(
+            {"whatsapp_status": "enviado", "whatsapp_mensaje_id": wamid, "whatsapp_error": None}
+        ).eq("id", prescripcion_id).execute()
+        if conv_id:
+            guardar_mensaje(
+                conversacion_id=conv_id,
+                emisor="operador",
+                contenido=f"📄 [{tipo_label.upper()}]\n{send_out.get('caption', '')}\n📎 {pdf_filename}",
+                whatsapp_message_id=wamid,
+                metadata_json={
+                    "tipo": "documento",
+                    "prescripcion_id": prescripcion_id,
+                    "provider": "meta_cloud_api",
+                    "wamid": wamid,
+                    "mode": send_out.get("mode"),
+                    "operador_id": operador_id,
+                    "operador_nombre": operador_nombre,
+                },
+            )
+        return {"success": True, "wamid": wamid, "mode": send_out.get("mode")}
+    except Exception as exc:
+        err_msg = str(exc)
+        sb.table("prescripciones_electronicas").update({"whatsapp_status": "fallido", "whatsapp_error": err_msg[:500]}).eq("id", prescripcion_id).execute()
+        return {"success": False, "error": err_msg}
+
+
+def _despachar_aviso_anulacion_whatsapp(row: Dict[str, Any], motivo: str) -> Dict[str, Any]:
+    sb = _require_supabase()
+    p_res = sb.table("pacientes").select("nombre_completo, telefono").eq("id", row["paciente_id"]).limit(1).execute()
+    if not p_res.data:
+        return {"success": False, "error": "Paciente sin datos de contacto."}
+    tel_norm = normalize_phone_number(p_res.data[0].get("telefono"))
+    if not tel_norm:
+        return {"success": False, "error": "Teléfono inválido."}
+
+    pac_nombre = (p_res.data[0].get("nombre_completo") or "Paciente").strip()
+    tipo_label = {"receta": "Receta Electrónica", "indicacion": "Indicación Médica", "certificado": "Certificado Médico"}.get(row["tipo"], "Prescripción")
+    fecha_str = str(row.get("created_at") or "")[:10]
+
+    from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_cloud_credentials
+    from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
+
+    phone_id, wa_token = get_whatsapp_cloud_credentials()
+    if not phone_id or not wa_token:
+        return {"success": False, "error": "Meta Cloud API no configurada; avisar telefónicamente."}
+
+    norm_meta = normalize_to_meta_e164(tel_norm)
+    win = check_patient_24h_window(row["paciente_id"], tel_norm)
+    cfg = get_prescripciones_config()
+
+    async def _send_cancel():
+        client = WhatsAppCloudClient(phone_number_id=phone_id, access_token=wa_token)
+        try:
+            if win.get("is_open"):
+                txt = (
+                    f"Hola {pac_nombre}. Le informamos que su {tipo_label} emitida el {fecha_str} "
+                    f"fue ANULADA por el profesional (Motivo: {motivo}). Por favor no la utilice."
+                )
+                return await client.send_text(to_phone=norm_meta, text=txt)
+            return await client.send_template(
+                to_phone=norm_meta,
+                template_name=cfg["wa_template_anulacion"],
+                language_code="es_AR",
+                components=[
+                    {
+                        "type": "body",
+                        "parameters": [
+                            {"type": "text", "text": pac_nombre[:60]},
+                            {"type": "text", "text": tipo_label[:60]},
+                            {"type": "text", "text": fecha_str[:20]},
+                            {"type": "text", "text": motivo[:120]},
+                        ],
+                    }
+                ],
+            )
+        finally:
+            await client.close()
+
+    try:
+        res = whatsapp_manager._safe_run_async(_send_cancel())
+        return {"success": True, "wamid": res.get("wamid")}
+    except Exception as exc:
+        return {"success": False, "error": f"No se pudo enviar aviso de anulación por WhatsApp ({exc}). Contactar telefónicamente."}
+
+
+def _validar_items_receta(meds: List[Dict[str, Any]]) -> None:
+    if not isinstance(meds, list) or len(meds) == 0:
+        raise HTTPException(status_code=422, detail="Debe incluir al menos un medicamento.")
+    for idx, item in enumerate(meds, start=1):
+        gen = (item.get("generico") or "").strip()
+        if not gen:
+            raise HTTPException(
+                status_code=422,
+                detail=f"El medicamento #{idx} requiere denominación genérica obligatoria (Ley 25.649).",
+            )
+
+
+def _default_titulo(tipo: str) -> str:
+    if tipo == "receta":
+        return "RECETA ELECTRÓNICA DE MEDICAMENTOS"
+    if tipo == "certificado":
+        return "CERTIFICADO MÉDICO"
+    return "INDICACIÓN MÉDICA"
+
+
+def _marcar_error(prescripcion_id: str, cur_version: int, error_msg: str) -> None:
+    if not supabase:
+        return
+    try:
+        supabase.table("prescripciones_electronicas").update(
+            {
+                "estado": "error_emision",
+                "version": int(cur_version) + 1,
+                "ultimo_error": str(error_msg)[:800],
+                "locked_at": None,
+            }
+        ).eq("id", prescripcion_id).execute()
+    except Exception as exc:
+        logger.warning(f"No se pudo registrar error_emision para {prescripcion_id}: {exc}")
+
+
+def _proyectar_estado_quirurgico(row: Dict[str, Any]) -> None:
+    if not supabase:
+        return
+    try:
+        turno_id = row.get("turno_quirofano_id")
+        if turno_id and is_valid_uuid(turno_id):
+            upd_t: Dict[str, Any] = {"indicaciones_postqx_prescripcion_id": row["id"]}
+            if row["estado"] in ("emitida_electronica", "emitida_fallback_local"):
+                upd_t["indicaciones_postqx_enviadas"] = row.get("whatsapp_status") == "enviado"
+            elif row["estado"] == "anulada":
+                upd_t["indicaciones_postqx_enviadas"] = False
+            supabase.table("turnos_quirofano").update(upd_t).eq("id", turno_id).execute()
+
+        asesoria_id = row.get("asesoria_id")
+        if asesoria_id and is_valid_uuid(asesoria_id) and row.get("geclisa_im_id"):
+            if row["estado"] in ("emitida_electronica", "emitida_fallback_local"):
+                supabase.table("asesorias_quirurgicas").update(
+                    {
+                        "indicacion_geclisa_im_id": row.get("geclisa_im_id"),
+                        "indicaciones_texto": row.get("texto_indicacion"),
+                        "indicaciones_emitidas_at": _now_utc().isoformat(),
+                    }
+                ).eq("id", asesoria_id).execute()
+    except Exception as exc:
+        logger.debug(f"Aviso proyectando estado quirúrgico para prescripción {row.get('id')}: {exc}")

@@ -285,7 +285,10 @@ async def sync_templates_from_meta():
             "seguimiento_analisis_t4": {"1": "paciente_nombre", "2": "practica_nombre"},
             "entrega_estudio_oftalmologico_pdf": {"1": "paciente_nombre", "2": "practica_nombre"},
             "entrega_estudio_oftalmologico_img": {"1": "paciente_nombre", "2": "practica_nombre"},
-            "entrega_estudio_oftalmologico_v1": {"1": "paciente_nombre", "2": "practica_nombre"}
+            "entrega_estudio_oftalmologico_v1": {"1": "paciente_nombre", "2": "practica_nombre"},
+            "prescripcion_electronica_entrega_v1": {"1": "paciente_nombre", "2": "tipo_documento", "3": "medico_nombre", "4": "link_electronico"},
+            "prescripcion_fallback_local_v1": {"1": "paciente_nombre", "2": "tipo_documento", "3": "medico_nombre"},
+            "prescripcion_anulacion_aviso_v1": {"1": "paciente_nombre", "2": "tipo_documento", "3": "fecha_emision", "4": "motivo_anulacion"}
         }
 
         try:
@@ -302,6 +305,9 @@ async def sync_templates_from_meta():
                     tpl_record["grupo_crm"] = "Encuestas de Satisfacción"
                     tpl_record["visible_en_chat"] = False
                     tpl_record["visible_en_hce"] = False
+                if (tpl_name or "").lower().startswith("prescripcion_"):
+                    tpl_record["grupo_crm"] = "Prescripciones Electrónicas"
+                    tpl_record["visible_en_hce"] = True
                 # Se actualizan únicamente datos técnicos de Meta, preservando la gobernanza local intacta
                 supabase.table("whatsapp_templates").update(tpl_record).eq("name", tpl_name).execute()
             else:
@@ -321,6 +327,8 @@ async def sync_templates_from_meta():
                     grupo_inicial = "Recordatorios de Turnos"
                 elif "presupuesto" in lower_name:
                     grupo_inicial = "Presupuestos"
+                elif lower_name.startswith("prescripcion_"):
+                    grupo_inicial = "Prescripciones Electrónicas"
 
                 tpl_record["created_at"] = datetime.now(timezone.utc).isoformat()
                 tpl_record["variable_mappings"] = DEFAULT_MAPPINGS.get(tpl_name, {})
@@ -329,6 +337,9 @@ async def sync_templates_from_meta():
                 tpl_record["visible_en_hce"] = False if (is_optica_tpl or is_encuesta_tpl) else True
                 tpl_record["grupo_crm"] = grupo_inicial
                 tpl_record["titulo_amigable"] = tpl_name.replace("_", " ").title()
+                if lower_name.startswith("prescripcion_"):
+                    tpl_record["visible_en_chat"] = False
+                    tpl_record["visible_en_hce"] = True
                 tpl_record["orden"] = 0
                 supabase.table("whatsapp_templates").insert(tpl_record).execute()
             synced_count += 1
@@ -1800,3 +1811,242 @@ async def registrar_plantilla_prequirurgica_indicaciones_video():
 
 
 
+
+PRESCRIPCIONES_ELECTRONICAS_TEMPLATES_SPECS: List[Dict[str, Any]] = [
+    {
+        "name": "prescripcion_electronica_entrega_v1",
+        "titulo_amigable": "Prescripción Electrónica Oficial (Ley 27.553)",
+        "descripcion": "Envío automático fuera de ventana de 24 hs de recetas, indicaciones o certificados electrónicos oficiales con PDF adjunto y enlace legal.",
+        "category": "UTILITY",
+        "header_type": "DOCUMENT",
+        "header_content": None,
+        "body_text": (
+            "Hola {{1}}, le enviamos su {{2}} emitida por {{3}} desde Centro Visión.\n\n"
+            "Puede acceder también al comprobante electrónico oficial en: {{4}}\n\n"
+            "Ante cualquier consulta, responda este mensaje."
+        ),
+        "sample_values": [
+            "Juan Pérez",
+            "Receta Electrónica",
+            "Dr. Luciano Sabatini",
+            "https://apirecipe.qbitos.com/r/ejemplo123",
+        ],
+        "footer_text": "Centro Visión · Prescripción Electrónica Ley 27.553",
+        "buttons": [],
+        "variable_mappings": {
+            "1": "paciente_nombre",
+            "2": "tipo_documento",
+            "3": "medico_nombre",
+            "4": "link_electronico",
+        },
+        "grupo_crm": "Prescripciones Electrónicas",
+        "visible_en_chat": False,
+        "visible_en_hce": True,
+        "orden": 1,
+    },
+    {
+        "name": "prescripcion_fallback_local_v1",
+        "titulo_amigable": "Prescripción Contingencia Local (Sin Validez Electrónica)",
+        "descripcion": "Envío automático cuando el validador externo falla: adjunta PDF estampado advirtiendo que carece de validez de receta electrónica Ley 27.553.",
+        "category": "UTILITY",
+        "header_type": "DOCUMENT",
+        "header_content": None,
+        "body_text": (
+            "Hola {{1}}, le enviamos su {{2}} emitida por {{3}} desde Centro Visión.\n\n"
+            "AVISO IMPORTANTE: Este documento fue emitido como registro interno SIN VALIDEZ DE RECETA ELECTRÓNICA (Ley 27.553) por indisponibilidad temporal del validador externo."
+        ),
+        "sample_values": [
+            "Juan Pérez",
+            "Indicación Médica",
+            "Dr. Luciano Sabatini",
+        ],
+        "footer_text": "Centro Visión · Registro Clínico Interno",
+        "buttons": [],
+        "variable_mappings": {
+            "1": "paciente_nombre",
+            "2": "tipo_documento",
+            "3": "medico_nombre",
+        },
+        "grupo_crm": "Prescripciones Electrónicas",
+        "visible_en_chat": False,
+        "visible_en_hce": True,
+        "orden": 2,
+    },
+    {
+        "name": "prescripcion_anulacion_aviso_v1",
+        "titulo_amigable": "Aviso de Anulación de Prescripción",
+        "descripcion": "Notificación automática fuera de ventana de 24 hs informando al paciente que una receta, indicación o certificado fue anulado legalmente.",
+        "category": "UTILITY",
+        "header_type": "NONE",
+        "header_content": None,
+        "body_text": (
+            "Hola {{1}}, le informamos que su {{2}} emitida el {{3}} fue ANULADA por el profesional.\n\n"
+            "Motivo: {{4}}\n\n"
+            "Por favor, no utilice el documento anterior. Ante cualquier duda comuníquese con Centro Visión."
+        ),
+        "sample_values": [
+            "Juan Pérez",
+            "Receta Electrónica",
+            "2026-12-06",
+            "Corrección de esquema terapéutico",
+        ],
+        "footer_text": "Centro Visión · Aviso Asistencial",
+        "buttons": [],
+        "variable_mappings": {
+            "1": "paciente_nombre",
+            "2": "tipo_documento",
+            "3": "fecha_emision",
+            "4": "motivo_anulacion",
+        },
+        "grupo_crm": "Prescripciones Electrónicas",
+        "visible_en_chat": False,
+        "visible_en_hce": True,
+        "orden": 3,
+    },
+]
+
+
+async def _registrar_plantillas_prescripciones_core() -> Dict[str, Any]:
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Supabase no inicializado.")
+
+    waba_id, token = get_waba_credentials()
+    if not waba_id or not token:
+        raise HTTPException(
+            status_code=500,
+            detail="Faltan credenciales de Meta WhatsApp Cloud API (WABA_ID o Token).",
+        )
+
+    resultados: List[Dict[str, Any]] = []
+    doc_header_handle: Optional[str] = None
+    necesita_doc_handle = any(s["header_type"] == "DOCUMENT" for s in PRESCRIPCIONES_ELECTRONICAS_TEMPLATES_SPECS)
+    if necesita_doc_handle:
+        doc_header_handle = await _upload_sample_media_for_template_header(token, "DOCUMENT")
+        if not doc_header_handle:
+            raise HTTPException(
+                status_code=502,
+                detail="No se pudo obtener header_handle de muestra desde Meta Resumable Upload API para plantillas DOCUMENT.",
+            )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for tpl_spec in PRESCRIPCIONES_ELECTRONICAS_TEMPLATES_SPECS:
+            tpl_name = tpl_spec["name"]
+            h_type = tpl_spec["header_type"]
+            components: List[Dict[str, Any]] = []
+            if h_type == "DOCUMENT":
+                components.append(
+                    {
+                        "type": "HEADER",
+                        "format": "DOCUMENT",
+                        "example": {"header_handle": [doc_header_handle]},
+                    }
+                )
+            components.append(
+                {
+                    "type": "BODY",
+                    "text": tpl_spec["body_text"],
+                    "example": {"body_text": [tpl_spec["sample_values"]]},
+                }
+            )
+            if tpl_spec.get("footer_text"):
+                components.append({"type": "FOOTER", "text": tpl_spec["footer_text"]})
+
+            meta_payload = {
+                "name": tpl_name,
+                "category": tpl_spec["category"],
+                "language": "es_AR",
+                "components": components,
+            }
+            url = f"https://graph.facebook.com/v21.0/{waba_id}/message_templates"
+            res = await client.post(url, json=meta_payload, headers={"Authorization": f"Bearer {token}"})
+            meta_data = res.json() if res.content else {}
+
+            meta_id: Optional[str] = None
+            meta_status = "PENDING"
+            action = "creada_en_meta"
+
+            if res.status_code in (200, 201):
+                meta_id = meta_data.get("id")
+                meta_status = meta_data.get("status", "PENDING")
+            else:
+                err_obj = meta_data.get("error") or {}
+                err_msg = err_obj.get("message") or res.text
+                err_subcode = err_obj.get("error_subcode")
+                if "already exists" in err_msg.lower() or err_subcode in (2388023, 2388024):
+                    action = "ya_existia_sincronizada"
+                    get_res = await client.get(
+                        f"https://graph.facebook.com/v21.0/{waba_id}/message_templates",
+                        params={"name": tpl_name},
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    if get_res.status_code == 200:
+                        rows = (get_res.json() or {}).get("data") or []
+                        exact = next(
+                            (r for r in rows if r.get("name") == tpl_name and r.get("language") == "es_AR"),
+                            rows[0] if rows else None,
+                        )
+                        if exact:
+                            meta_id = exact.get("id")
+                            meta_status = exact.get("status", "PENDING")
+                else:
+                    resultados.append(
+                        {
+                            "name": tpl_name,
+                            "action": "error_meta",
+                            "status_code": res.status_code,
+                            "error": err_obj.get("error_user_msg") or err_msg,
+                            "raw_error": err_obj,
+                        }
+                    )
+                    continue
+
+            db_record: Dict[str, Any] = {
+                "waba_id": waba_id,
+                "name": tpl_name,
+                "category": tpl_spec["category"],
+                "language": "es_AR",
+                "status": meta_status,
+                "header_type": h_type,
+                "header_content": tpl_spec.get("header_content"),
+                "body_text": tpl_spec["body_text"],
+                "footer_text": tpl_spec.get("footer_text"),
+                "buttons": tpl_spec.get("buttons") or [],
+                "variable_mappings": tpl_spec["variable_mappings"],
+                "activo": True,
+                "visible_en_chat": tpl_spec["visible_en_chat"],
+                "visible_en_hce": tpl_spec["visible_en_hce"],
+                "grupo_crm": tpl_spec["grupo_crm"],
+                "titulo_amigable": tpl_spec["titulo_amigable"],
+                "descripcion": tpl_spec["descripcion"],
+                "orden": tpl_spec["orden"],
+                "updated_at": now_iso,
+            }
+            if meta_id:
+                db_record["meta_template_id"] = str(meta_id)
+
+            supabase.table("whatsapp_templates").upsert(db_record, on_conflict="name").execute()
+            resultados.append(
+                {
+                    "name": tpl_name,
+                    "action": action,
+                    "meta_id": meta_id,
+                    "status": meta_status,
+                }
+            )
+
+    errores = [r for r in resultados if r.get("action") == "error_meta"]
+    return {
+        "status": "partial_error" if errores else "success",
+        "waba_id": waba_id,
+        "resultados": resultados,
+    }
+
+
+@templates_router.post("/registrar-prescripciones")
+async def registrar_plantillas_prescripciones_endpoint():
+    """
+    Registra en Meta Graph API v21.0 las 3 plantillas UTILITY de Prescripciones Electrónicas Ley 27.553
+    (entrega oficial con PDF, fallback local sin validez y aviso de anulación) y las sincroniza en Supabase.
+    """
+    return await _registrar_plantillas_prescripciones_core()

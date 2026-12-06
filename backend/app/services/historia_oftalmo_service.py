@@ -348,6 +348,20 @@ class HistoriaOftalmoService:
             pedidos_res = supabase.table("pedidos_estudios_oftalmo").select("*").eq("paciente_id", paciente_id).order("fecha", desc=True).execute()
             pedidos_estudios = pedidos_res.data or []
 
+            prescripciones_electronicas = []
+            try:
+                pe_res = (
+                    supabase.table("prescripciones_electronicas")
+                    .select("*, prestadores!prescripciones_electronicas_prestador_asignado_id_fkey(id, nombre_apellido, matricula, geclisa_pre_id)")
+                    .eq("paciente_id", paciente_id)
+                    .order("created_at", desc=True)
+                    .limit(100)
+                    .execute()
+                )
+                prescripciones_electronicas = pe_res.data or []
+            except Exception as pe_err:
+                logger.debug(f"Aviso consultando prescripciones_electronicas para {paciente_id}: {pe_err}")
+
             # Coexistencia: Obtener evoluciones vivas de Geclisa para el Timeline Híbrido
             evoluciones_geclisa = []
             ficha_id = paciente.get("geclisa_ficha_id")
@@ -375,7 +389,8 @@ class HistoriaOftalmoService:
                 "estudios": estudios,
                 "recetas_anteojos": recetas_anteojos,
                 "recetas_farmacos": recetas_farmacos,
-                "pedidos_estudios": pedidos_estudios
+                "pedidos_estudios": pedidos_estudios,
+                "prescripciones_electronicas": prescripciones_electronicas,
             }
         except Exception as e:
             logger.error(f"Error en get_or_create_historia para paciente {paciente_id}: {e}")

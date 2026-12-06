@@ -895,6 +895,26 @@ def _append_version_emision(
     if not res_em.data:
         return {"success": False, "error": "Emisión no encontrada en el sistema."}
 
+    # Bloquear reedición silenciosa si ya está vinculada a una prescripción electrónica emitida
+    try:
+        res_pe = (
+            supabase.table("prescripciones_electronicas")
+            .select("id, estado")
+            .eq("emision_legacy_id", emision_id)
+            .neq("estado", "borrador_pendiente")
+            .limit(1)
+            .execute()
+        )
+        if res_pe.data:
+            return {
+                "success": False,
+                "status_code": 409,
+                "conflict": True,
+                "error": "Esta indicación está vinculada a una prescripción electrónica emitida. Anulá y creá un reemplazo desde Prescripciones.",
+            }
+    except Exception:
+        pass
+
     emision = res_em.data[0]
     asesoria = emision.get("asesorias_quirurgicas") or {}
     paciente = emision.get("pacientes") or {}
@@ -1696,6 +1716,31 @@ def preparar_indicaciones_postqx_turno(turno_id: str) -> Dict[str, Any]:
             except Exception as e_ult:
                 logger.warning(f"Aviso cargando ultima emision del turno {turno_id}: {e_ult}")
 
+        prescripcion_electronica = None
+        try:
+            pe_id = t.get("indicaciones_postqx_prescripcion_id")
+            if pe_id and is_valid_uuid(pe_id):
+                res_pe = (
+                    supabase.table("prescripciones_electronicas")
+                    .select("id, tipo, estado, version, origen, titulo_documento, prestador_asignado_id, pdf_storage_path, pdf_es_fallback_local, error_detalle, created_at, updated_at")
+                    .eq("id", pe_id)
+                    .limit(1)
+                    .execute()
+                )
+            else:
+                res_pe = (
+                    supabase.table("prescripciones_electronicas")
+                    .select("id, tipo, estado, version, origen, titulo_documento, prestador_asignado_id, pdf_storage_path, pdf_es_fallback_local, error_detalle, created_at, updated_at")
+                    .eq("turno_quirofano_id", turno_id)
+                    .order("created_at", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+            if res_pe.data:
+                prescripcion_electronica = res_pe.data[0]
+        except Exception as e_pe:
+            logger.warning(f"Aviso cargando prescripcion electronica del turno {turno_id}: {e_pe}")
+
         return {
             "success": True,
             "turno_id": turno_id,
@@ -1724,7 +1769,8 @@ def preparar_indicaciones_postqx_turno(turno_id: str) -> Dict[str, Any]:
             "ya_enviado": bool(t.get("indicaciones_postqx_enviadas")),
             "enviado_at": t.get("indicaciones_postqx_enviadas_at"),
             "pdf_url": t.get("indicaciones_postqx_pdf_url"),
-            "ultima_emision": ultima_emision
+            "ultima_emision": ultima_emision,
+            "prescripcion_electronica": prescripcion_electronica,
         }
     except Exception as e:
         logger.error(f"Error preparando indicaciones post-qx para turno {turno_id}: {e}")

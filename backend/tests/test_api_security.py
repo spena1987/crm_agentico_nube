@@ -180,3 +180,22 @@ def test_forged_unsigned_project_token_is_rejected_with_401():
     )
     assert res.status_code == 401
 
+
+def test_prescripciones_endpoints_require_auth():
+    """Verifica que /api/prescripciones y la descarga de PDF exijan autenticación Bearer (401)."""
+    assert client.get("/api/prescripciones").status_code == 401
+    assert client.get("/api/prescripciones/00000000-0000-0000-0000-000000000001/pdf").status_code == 401
+    assert client.post("/api/prescripciones/emitir", json={}).status_code == 401
+    assert client.post("/api/prescripciones/borradores", json={}).status_code == 401
+
+
+def test_prescripciones_mutations_reject_non_authorized_user_with_403():
+    """Un JWT válido sin vínculo de médico ni permiso debe ser rechazado con 403 en /emitir."""
+    valid_token = generate_test_jwt()
+    res = client.post(
+        "/api/prescripciones/emitir",
+        json={"tipo": "receta", "paciente_id": "00000000-0000-0000-0000-000000000001", "idempotency_key": "12345678"},
+        headers={"Authorization": f"Bearer {valid_token}"},
+    )
+    assert res.status_code == 403
+

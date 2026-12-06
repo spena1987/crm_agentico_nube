@@ -121,6 +121,12 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
         "mostrar_logo": True,
         "mostrar_firma": True,
         "mostrar_qr": True
+    },
+    "prescripciones": {
+        "electronicas_enabled": True,
+        "wa_template_valida": "prescripcion_electronica_entrega_v1",
+        "wa_template_fallback": "prescripcion_fallback_local_v1",
+        "wa_template_anulacion": "prescripcion_anulacion_aviso_v1"
     }
 }
 
@@ -394,3 +400,24 @@ def save_settings(new_settings: Dict[str, Any], actualizado_por: str = "sistema_
     except Exception as e:
         logger.error(f"Error general al guardar configuraciones: {e}")
         raise e
+
+
+def get_prescripciones_config() -> Dict[str, Any]:
+    """
+    Retorna la configuración efectiva del módulo de prescripciones electrónicas,
+    priorizando variables de entorno sobre ajustes_crm.
+    """
+    settings = load_settings()
+    p_cfg = dict(settings.get("prescripciones") or {})
+    env_enabled = os.getenv("PRESCRIPCIONES_ELECTRONICAS_ENABLED")
+    if env_enabled is not None and env_enabled.strip() != "":
+        enabled = env_enabled.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        enabled = bool(p_cfg.get("electronicas_enabled", True))
+
+    return {
+        "electronicas_enabled": enabled,
+        "wa_template_valida": (os.getenv("WA_TEMPLATE_PRESCRIPCION_VALIDA") or p_cfg.get("wa_template_valida") or "prescripcion_electronica_entrega_v1").strip(),
+        "wa_template_fallback": (os.getenv("WA_TEMPLATE_PRESCRIPCION_FALLBACK") or p_cfg.get("wa_template_fallback") or "prescripcion_fallback_local_v1").strip(),
+        "wa_template_anulacion": (os.getenv("WA_TEMPLATE_PRESCRIPCION_ANULACION") or p_cfg.get("wa_template_anulacion") or "prescripcion_anulacion_aviso_v1").strip(),
+    }

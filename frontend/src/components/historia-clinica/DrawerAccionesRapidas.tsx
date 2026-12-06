@@ -21,7 +21,9 @@ import {
   PedidoEstudios,
   EstudioOftalmo
 } from './types'
-import { MEDS, POSOL, PRESETS, ESTUDIOS } from './catalogos'
+import { PRESETS, ESTUDIOS } from './catalogos'
+import CompositorRecetaElectronica from '../prescripciones/CompositorRecetaElectronica'
+import { PrescripcionElectronica, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
 
 export type DrawerTab = 'farmacos' | 'pedidos' | 'estudios'
 
@@ -38,6 +40,9 @@ interface DrawerAccionesRapidasProps {
   onAddRecetaFarmacos: (receta: Omit<RecetaFarmacos, 'id' | 'paciente_id'>) => Promise<void>
   onDeleteRecetaFarmacos: (id: string) => Promise<void>
   onImprimirRecetaFarmacos: (receta: RecetaFarmacos) => void
+  sesionGeclisa?: SesionGeclisaEstado | null
+  onSolicitarLoginGeclisa?: () => void
+  onPrescripcionEmitida?: (p: PrescripcionElectronica) => void
   onAddPedidoEstudios: (pedido: Omit<PedidoEstudios, 'id' | 'paciente_id'>) => Promise<void>
   onDeletePedidoEstudios: (id: string) => Promise<void>
   onImprimirPedidoEstudios: (pedido: PedidoEstudios) => void
@@ -58,6 +63,9 @@ export default function DrawerAccionesRapidas({
   onAddRecetaFarmacos,
   onDeleteRecetaFarmacos,
   onImprimirRecetaFarmacos,
+  sesionGeclisa = null,
+  onSolicitarLoginGeclisa,
+  onPrescripcionEmitida,
   onAddPedidoEstudios,
   onDeletePedidoEstudios,
   onImprimirPedidoEstudios,
@@ -204,118 +212,29 @@ export default function DrawerAccionesRapidas({
 
       {/* Contenido según Tab Activo */}
       <div className="flex-1 overflow-y-auto p-3 text-xs space-y-3">
-        {/* TAB 1: FÁRMACOS (RP) */}
+        {/* TAB 1: FÁRMACOS (RP) -> Geclisa v3.25 */}
         {activeDrawerTab === 'farmacos' && (
-          <div className="space-y-3">
-            <div className="bg-[#f8fafc] border border-[#dde6ec] rounded-lg p-2.5 space-y-2">
-              <span className="text-[9.5px] uppercase font-black text-[#0e7c86] tracking-wider block">
-                Prescribir Colirio / Fármaco
-              </span>
+          <div className="space-y-4">
+            <CompositorRecetaElectronica
+              pacienteId={paciente.id}
+              pacienteDni={paciente.dni}
+              pacienteTelefono={paciente.telefono}
+              consultaId={consultaActiva?.id}
+              diagnosticoInicial={consultaActiva?.conducta?.dx_presuntivo || ''}
+              sesionGeclisa={sesionGeclisa}
+              onSolicitarLoginGeclisa={() => onSolicitarLoginGeclisa && onSolicitarLoginGeclisa()}
+              onEmitida={(res) => {
+                if (onPrescripcionEmitida) onPrescripcionEmitida(res.prescripcion)
+              }}
+            />
 
-              <div className="space-y-1.5">
-                <div>
-                  <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">Colirio o Medicamento</label>
-                  <select
-                    value={farmacoSel}
-                    onChange={e => setFarmacoSel(e.target.value)}
-                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white font-semibold outline-none focus:border-[#0e7c86]"
-                  >
-                    <option value="">Seleccione colirio...</option>
-                    {MEDS.map(m => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-12 gap-1.5">
-                  <div className="col-span-8">
-                    <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">Posología</label>
-                    <select
-                      value={posologiaSel}
-                      onChange={e => setPosologiaSel(e.target.value)}
-                      className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white outline-none focus:border-[#0e7c86]"
-                    >
-                      <option value="">Seleccione esquema...</option>
-                      {POSOL.map(p => (
-                        <option key={p} value={p}>{p}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="col-span-4">
-                    <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5 text-center">Ojo</label>
-                    <select
-                      value={ojoFarmaco}
-                      onChange={e => setOjoFarmaco(e.target.value as any)}
-                      className="w-full border border-[#dde6ec] rounded px-1 py-1 text-xs bg-white font-bold text-center outline-none focus:border-[#0e7c86]"
-                    >
-                      <option>AO</option>
-                      <option>OD</option>
-                      <option>OI</option>
-                    </select>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleAgregarItemFarmaco}
-                  disabled={!farmacoSel}
-                  className="w-full py-1 bg-white border border-[#dde6ec] hover:border-[#0e7c86] hover:bg-[#e4f3f4] text-[#0e7c86] font-bold rounded text-xs transition-colors flex items-center justify-center gap-1 disabled:opacity-40"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Agregar a la receta
-                </button>
-              </div>
-
-              {/* Items en borrador de la receta */}
-              {itemsReceta.length > 0 && (
-                <div className="pt-2 border-t border-[#eef3f6] space-y-1.5">
-                  <span className="text-[8.5px] uppercase font-bold text-[#728a99] block">
-                    Medicamentos incluidos ({itemsReceta.length}):
-                  </span>
-                  <div className="space-y-1">
-                    {itemsReceta.map((it, idx) => (
-                      <div key={idx} className="bg-white p-1.5 rounded border border-[#dde6ec] flex items-center justify-between text-xs">
-                        <div>
-                          <strong className="text-[#16323f]">{it.farmaco}</strong> ({it.ojo})
-                          <div className="text-[10px] text-[#728a99]">{it.posologia}</div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setItemsReceta(prev => prev.filter((_, i) => i !== idx))}
-                          className="text-red-500 hover:text-red-700 p-0.5"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={guardandoFarmacos}
-                    onClick={handleGuardarRecetaCompleta}
-                    className="w-full py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white font-bold rounded text-xs transition-colors shadow-xs"
-                  >
-                    {guardandoFarmacos ? 'Guardando receta...' : 'Emitir Receta Rp'}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {/* Recetas emitidas previamente */}
-            <div className="space-y-1.5">
-              <span className="text-[9.5px] uppercase font-bold text-[#728a99] block">
-                Historial de Recetas Farmacológicas
-              </span>
-              {recetasFarmacos.length === 0 ? (
-                <div className="text-center py-4 text-xs text-[#728a99] italic">
-                  No hay recetas de medicamentos emitidas.
-                </div>
-              ) : (
-                recetasFarmacos.map(r => (
-                  <div key={r.id} className="p-2 rounded-lg border border-[#dde6ec] bg-white flex items-center justify-between">
+            {recetasFarmacos.length > 0 && (
+              <div className="space-y-1.5 pt-2 border-t border-[#eef3f6]">
+                <span className="text-[9.5px] uppercase font-bold text-[#728a99] block">
+                  Histórico previo CRM (solo lectura)
+                </span>
+                {recetasFarmacos.map(r => (
+                  <div key={r.id} className="p-2 rounded-lg border border-[#dde6ec] bg-slate-50 flex items-center justify-between">
                     <div>
                       <div className="font-bold text-xs text-[#16323f]">
                         {r.fecha ? r.fecha.slice(0, 10) : 'Sin fecha'} · {r.items?.length || 0} fármaco(s)
@@ -324,30 +243,18 @@ export default function DrawerAccionesRapidas({
                         {r.items?.map(i => i.farmaco || i.med).join(', ')}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onImprimirRecetaFarmacos(r)}
-                        className="p-1 text-[#0e7c86] hover:bg-[#e4f3f4] rounded"
-                        title="Imprimir receta"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (confirm('¿Eliminar esta receta?')) onDeleteRecetaFarmacos(r.id)
-                        }}
-                        className="p-1 text-red-500 hover:bg-red-50 rounded"
-                        title="Eliminar receta"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onImprimirRecetaFarmacos(r)}
+                      className="p-1 text-[#0e7c86] hover:bg-[#e4f3f4] rounded"
+                      title="Imprimir histórico"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                    </button>
                   </div>
-                ))
-              )}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 

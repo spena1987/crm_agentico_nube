@@ -62,7 +62,8 @@ def generar_pdf_indicacion_medica(
     datos_emision: Dict[str, Any],
     config_diseno: Optional[Dict[str, Any]] = None,
     guardar_en_disco: bool = True,
-    filename_override: Optional[str] = None
+    filename_override: Optional[str] = None,
+    es_fallback_local: bool = False
 ) -> Dict[str, Any]:
     """
     Genera el PDF oficial de Indicaciones Médicas Quirúrgicas u Órdenes Médicas.
@@ -94,7 +95,10 @@ def generar_pdf_indicacion_medica(
 
     nombre_institucion = cfg.get("nombre_institucion") or "CENTRO VISIÓN"
     subtitulo_institucion = cfg.get("subtitulo_institucion") or "Especialidades Oftalmológicas y Cirugía de Alta Complejidad"
-    pie_pagina_custom = cfg.get("pie_pagina") or f"Documento médico oficial emitido electrónicamente por {nombre_institucion}."
+    if es_fallback_local:
+        pie_pagina_custom = "Registro interno sin validación electrónica (Ley 27.553)"
+    else:
+        pie_pagina_custom = cfg.get("pie_pagina") or f"Documento médico oficial emitido electrónicamente por {nombre_institucion}."
 
     # Datos clínicos y demográficos del paciente
     emision_id = str(datos_emision.get("id") or uuid.uuid4())
@@ -672,7 +676,8 @@ def generar_pdf_indicacion_medica(
         canvas.setFont('Helvetica-Bold' if cur_geclisa_id else 'Helvetica', 6.3 if is_compact else 7.2)
         canvas.setFillColor(colors.HexColor("#475569"))
         geclisa_txt = f" • Ref Geclisa: #{cur_geclisa_id}" if cur_geclisa_id else ""
-        trazabilidad = f"ID Emisión: {emision_id[:8]}{geclisa_txt} • Validado clínicamente • Centro Visión"
+        estado_validacion = "Registro interno sin validación electrónica" if es_fallback_local else "Validado clínicamente"
+        trazabilidad = f"ID Emisión: {emision_id[:8]}{geclisa_txt} • {estado_validacion} • Centro Visión"
         canvas.drawString(margin_left, y_sub, trazabilidad)
 
         # Número de página a la derecha si es multi-página

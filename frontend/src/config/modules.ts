@@ -251,6 +251,18 @@ export const SYSTEM_MODULES: ModuleDefinition[] = [
       { code: 'ejecutar', label: 'Ejecutar Lotes', description: 'Correr simulaciones dry_run y disparos manuales' },
     ],
   },
+  {
+    code: 'prescripciones',
+    name: 'Prescripciones Electrónicas',
+    description: 'Emisión, firma médica, anulación y entrega WhatsApp de recetas, indicaciones y certificados Geclisa (Ley 27.553).',
+    icon: 'FileSignature',
+    order: 17,
+    actions: [
+      { code: 'ver', label: 'Ver Prescripciones', description: 'Consultar historial de recetas, indicaciones y certificados electrónicos' },
+      { code: 'crear_borrador', label: 'Crear Borradores', description: 'Preparar borradores delegados desde Asesoramiento y Quirófano' },
+      { code: 'firmar_emitir', label: 'Firmar, Emitir y Anular', description: 'Emitir y anular prescripciones electrónicas bajo sesión Geclisa médica' },
+    ],
+  },
 ]
 
 export interface LandingPageOption {

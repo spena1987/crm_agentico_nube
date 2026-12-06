@@ -60,6 +60,7 @@ interface TemplateItem {
 
 // Grupos funcionales en el CRM
 export const CRM_TEMPLATE_GROUPS = [
+  'Prescripciones Electrónicas',
   'Seguimiento Quirúrgico',
   'Recordatorios de Turnos',
   'Entrega de Estudios',
@@ -407,6 +408,7 @@ export default function WhatsAppTemplatesSettingsCard() {
   const [syncing, setSyncing] = useState<boolean>(false)
   const [registeringFollowUp, setRegisteringFollowUp] = useState<boolean>(false)
   const [registeringEstudios, setRegisteringEstudios] = useState<boolean>(false)
+  const [registeringPrescripciones, setRegisteringPrescripciones] = useState<boolean>(false)
   const [searchFilter, setSearchFilter] = useState<string>('')
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL')
   const [groupFilter, setGroupFilter] = useState<string>('ALL')
@@ -543,6 +545,31 @@ export default function WhatsAppTemplatesSettingsCard() {
       setErrorFeedback(`Error de conexión: ${err.message}`)
     } finally {
       setRegisteringEstudios(false)
+    }
+  }
+
+  // Registrar las 3 plantillas oficiales de Prescripciones Electrónicas (Ley 27.553) en Meta
+  const handleRegisterPrescripcionesTemplates = async () => {
+    try {
+      setRegisteringPrescripciones(true)
+      setErrorFeedback(null)
+      const res = await apiFetch('/api/whatsapp/cloud/templates/registrar-prescripciones', {
+        method: 'POST'
+      })
+      const data = await res.json()
+      if (res.ok && (data.status === 'success' || data.status === 'partial_error')) {
+        const creadas = data.resultados?.filter((r: any) => r.action === 'creada_en_meta').length || 0
+        const existentes = data.resultados?.filter((r: any) => r.action === 'ya_existia_sincronizada').length || 0
+        setSuccessFeedback(`Prescripciones Electrónicas: ${creadas} enviadas a Meta, ${existentes} sincronizadas en el CRM.`)
+        setTimeout(() => setSuccessFeedback(null), 5000)
+        fetchTemplates()
+      } else {
+        setErrorFeedback(data.detail || 'Error registrando plantillas de prescripciones.')
+      }
+    } catch (err: any) {
+      setErrorFeedback(`Error de conexión: ${err.message}`)
+    } finally {
+      setRegisteringPrescripciones(false)
     }
   }
 
@@ -789,7 +816,7 @@ export default function WhatsAppTemplatesSettingsCard() {
     } else if (statusUsageFilter === 'CHAT_ONLY') {
       matchesStatusUsage = tpl.activo !== false && tpl.visible_en_chat !== false && tpl.status === 'APPROVED'
     } else if (statusUsageFilter === 'HCE_ONLY') {
-      matchesStatusUsage = tpl.activo !== false && (tpl.visible_en_hce === true || (tpl.visible_en_hce !== false && tpl.status === 'APPROVED' && (tpl.grupo_crm === 'Seguimiento Quirúrgico' || tpl.grupo_crm === 'Atención General' || tpl.grupo_crm === 'Entrega de Estudios' || tpl.grupo_crm === 'Recordatorios de Turnos')))
+      matchesStatusUsage = tpl.activo !== false && (tpl.visible_en_hce === true || (tpl.visible_en_hce !== false && tpl.status === 'APPROVED' && (tpl.grupo_crm === 'Prescripciones Electrónicas' || tpl.grupo_crm === 'Seguimiento Quirúrgico' || tpl.grupo_crm === 'Atención General' || tpl.grupo_crm === 'Entrega de Estudios' || tpl.grupo_crm === 'Recordatorios de Turnos')))
     }
 
     return matchesSearch && matchesCategory && matchesGroup && matchesStatusUsage
@@ -802,7 +829,7 @@ export default function WhatsAppTemplatesSettingsCard() {
   const countActivas = templates.filter(t => t.activo !== false).length
   const countInactivas = templates.filter(t => t.activo === false).length
   const countChatVisible = templates.filter(t => t.activo !== false && t.visible_en_chat !== false && t.status === 'APPROVED').length
-  const countHceVisible = templates.filter(t => t.activo !== false && (t.visible_en_hce === true || (t.visible_en_hce !== false && t.status === 'APPROVED' && (t.grupo_crm === 'Seguimiento Quirúrgico' || t.grupo_crm === 'Atención General' || t.grupo_crm === 'Entrega de Estudios' || t.grupo_crm === 'Recordatorios de Turnos')))).length
+  const countHceVisible = templates.filter(t => t.activo !== false && (t.visible_en_hce === true || (t.visible_en_hce !== false && t.status === 'APPROVED' && (t.grupo_crm === 'Prescripciones Electrónicas' || t.grupo_crm === 'Seguimiento Quirúrgico' || t.grupo_crm === 'Atención General' || t.grupo_crm === 'Entrega de Estudios' || t.grupo_crm === 'Recordatorios de Turnos')))).length
 
   return (
     <div className="space-y-6">
@@ -825,6 +852,16 @@ export default function WhatsAppTemplatesSettingsCard() {
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+            <button
+              onClick={handleRegisterPrescripcionesTemplates}
+              disabled={registeringPrescripciones}
+              className="flex items-center gap-2 px-3.5 py-2 bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-500 hover:to-purple-500 text-white rounded-lg text-sm font-semibold shadow-sm transition-all disabled:opacity-50"
+              title="Registrar o sincronizar las 3 plantillas oficiales de Prescripciones Electrónicas Ley 27.553 en Meta Graph API"
+            >
+              <FileText className={`w-4 h-4 ${registeringPrescripciones ? 'animate-spin text-white' : 'text-violet-100'}`} />
+              <span>{registeringPrescripciones ? 'Registrando...' : 'Pack Prescripciones'}</span>
+            </button>
+
             <button
               onClick={handleRegisterEstudiosTemplates}
               disabled={registeringEstudios}
@@ -1195,7 +1232,7 @@ export default function WhatsAppTemplatesSettingsCard() {
 
                       {/* Switch: Visible en HCE */}
                       {(() => {
-                        const isHceActive = tpl.visible_en_hce === true || (tpl.visible_en_hce !== false && tpl.status === 'APPROVED' && (tpl.grupo_crm === 'Seguimiento Quirúrgico' || tpl.grupo_crm === 'Atención General' || tpl.grupo_crm === 'Entrega de Estudios' || tpl.grupo_crm === 'Recordatorios de Turnos'))
+                        const isHceActive = tpl.visible_en_hce === true || (tpl.visible_en_hce !== false && tpl.status === 'APPROVED' && (tpl.grupo_crm === 'Prescripciones Electrónicas' || tpl.grupo_crm === 'Seguimiento Quirúrgico' || tpl.grupo_crm === 'Atención General' || tpl.grupo_crm === 'Entrega de Estudios' || tpl.grupo_crm === 'Recordatorios de Turnos'))
                         return (
                           <label className={`flex items-center gap-1.5 select-none ${isInactive ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}`} title="Habilitar en el Centro de Emisión Rápida de la Historia Clínica (HCE)">
                             <input

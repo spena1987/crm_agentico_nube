@@ -3577,6 +3577,7 @@ export default function CasoFormularioActivo({
           <div className="pt-1">
             <SeccionIndicacionesExpediente
               asesoriaId={caso.id}
+              pacienteId={caso.paciente_id}
               practicaId={(caso as any).practica_id}
               practicaNombre={practicaNombre || caso.practica_nombre}
               practicaCodigo={practicaCodigo || caso.practica_codigo}

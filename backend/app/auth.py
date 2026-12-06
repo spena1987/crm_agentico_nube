@@ -2,6 +2,7 @@ import os
 import asyncio
 import logging
 import uuid
+from dataclasses import dataclass
 from typing import Optional, Dict, Any, Tuple
 from fastapi import Request, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -260,7 +261,7 @@ def verificar_permiso_usuario(
         p_res = (
             supabase.table("usuarios_perfil")
             .select("id, rol_id, activo, roles(id, codigo)")
-            .eq("auth_user_id", auth_user_id)
+            .eq("id", auth_user_id)
             .limit(1)
             .execute()
         )
@@ -284,10 +285,11 @@ def verificar_permiso_usuario(
 
         perm_res = (
             supabase.table("rol_permisos")
-            .select("id, modulos!inner(codigo)")
-            .eq("rol_id", rol_id)
+            .select("modulo_codigo, accion, permitido")
+            .eq("rol_id", str(rol_id))
+            .eq("modulo_codigo", modulo_codigo)
             .eq("accion", accion_codigo)
-            .eq("modulos.codigo", modulo_codigo)
+            .eq("permitido", True)
             .limit(1)
             .execute()
         )
@@ -387,6 +389,116 @@ def require_module_permission(modulo_codigo: str, accion_codigo: str):
     Dependencia FastAPI reutilizable para validar autorización RBAC por módulo y acción.
     """
     return require_any_module_permission([(modulo_codigo, accion_codigo)])
+
+
+@dataclass
+class PhysicianContext:
+    usuario_perfil_id: str
+    nombre_completo: str
+    rol_codigo: str
+    prestador_id: str
+    geclisa_pre_id: int
+    geclisa_username: str
+    id_refeps: str
+    sexo: str
+    esp_id_default: int
+    matricula: str
+
+
+def resolve_authenticated_physician(request: Request) -> PhysicianContext:
+    """
+    Valida que el usuario autenticado posea permiso 'prescripciones:firmar_emitir'
+    y un vínculo activo en public.prestadores (sin bypass para 'admin').
+    """
+    user_state = getattr(request.state, "user", None) or {}
+    uid = (user_state.get("sub") or user_state.get("id") or "").strip()
+    jwt_role = (user_state.get("role") or "").strip().lower()
+    if not uid or jwt_role == "anon":
+        raise HTTPException(status_code=403, detail="Se requiere una sesión autenticada de médico.")
+
+    try:
+        uuid.UUID(str(uid))
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Identificador de usuario inválido.")
+
+    from app.db import supabase
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    prof_res = (
+        supabase.table("usuarios_perfil")
+        .select("id, nombre_completo, email, activo, rol_id, roles(codigo)")
+        .eq("id", str(uid))
+        .limit(1)
+        .execute()
+    )
+    if not prof_res.data:
+        raise HTTPException(status_code=403, detail="Perfil de usuario no encontrado.")
+
+    prof = prof_res.data[0]
+    if prof.get("activo") is False:
+        raise HTTPException(status_code=403, detail="El usuario se encuentra inactivo.")
+
+    rol_obj = prof.get("roles") or {}
+    if isinstance(rol_obj, list):
+        rol_obj = rol_obj[0] if rol_obj else {}
+    rol_codigo = (rol_obj.get("codigo") or "").strip().lower()
+    rol_id = prof.get("rol_id")
+    if not rol_id:
+        raise HTTPException(status_code=403, detail="Tu usuario no tiene un rol asignado.")
+
+    perm_res = (
+        supabase.table("rol_permisos")
+        .select("modulo_codigo, accion, permitido")
+        .eq("rol_id", str(rol_id))
+        .eq("modulo_codigo", "prescripciones")
+        .eq("accion", "firmar_emitir")
+        .eq("permitido", True)
+        .limit(1)
+        .execute()
+    )
+    if not perm_res.data:
+        raise HTTPException(
+            status_code=403,
+            detail="Solo médicos habilitados con permiso 'prescripciones:firmar_emitir' pueden firmar, emitir o anular prescripciones.",
+        )
+
+    prest_res = (
+        supabase.table("prestadores")
+        .select("id, nombre_apellido, matricula, geclisa_pre_id, geclisa_username, id_refeps, sexo, esp_id_default, activo")
+        .eq("usuario_perfil_id", str(uid))
+        .limit(1)
+        .execute()
+    )
+    if not prest_res.data:
+        raise HTTPException(
+            status_code=403,
+            detail="Tu usuario no está vinculado a ningún registro en el catálogo de prestadores.",
+        )
+
+    prest = prest_res.data[0]
+    if prest.get("activo") is False:
+        raise HTTPException(status_code=403, detail="Tu registro de prestador se encuentra inactivo.")
+
+    geclisa_pre_id = prest.get("geclisa_pre_id")
+    if not geclisa_pre_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Tu registro de prestador no tiene configurado 'geclisa_pre_id'.",
+        )
+
+    return PhysicianContext(
+        usuario_perfil_id=str(uid),
+        nombre_completo=str(prest.get("nombre_apellido") or prof.get("nombre_completo") or prof.get("email") or uid),
+        rol_codigo=rol_codigo,
+        prestador_id=str(prest["id"]),
+        geclisa_pre_id=int(geclisa_pre_id),
+        geclisa_username=str(prest.get("geclisa_username") or "").strip(),
+        id_refeps=str(prest.get("id_refeps") or "").strip(),
+        sexo=str(prest.get("sexo") or "").strip().upper(),
+        esp_id_default=int(prest.get("esp_id_default") or 37),
+        matricula=str(prest.get("matricula") or "").strip(),
+    )
 
 
 async def verify_webhook_secret(request: Request) -> bool:

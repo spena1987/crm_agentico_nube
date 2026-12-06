@@ -569,6 +569,13 @@ try:
 except Exception as e:
     logger.warning(f"Aviso al cargar router de encuestas de satisfacción: {e}")
 
+# Módulo de Prescripciones Electrónicas (Geclisa v3.25 — Ley 27.553)
+try:
+    from app.routers.prescripciones import router as prescripciones_router
+    app.include_router(prescripciones_router)
+except Exception as e:
+    logger.warning(f"Aviso al cargar router de prescripciones electrónicas: {e}")
+
 # ====================================================================
 # SERVIDOR INTELIGENTE DE ESTÁTICOS Y PDFs ON-DEMAND (CON AUTO-REGENERACIÓN)
 # ====================================================================
@@ -4285,11 +4292,16 @@ def save_plantilla_indicacion_crm_api(payload: Dict[str, Any] = Body(...)):
             raise HTTPException(status_code=400, detail="El título y el cuerpo de indicaciones son obligatorios.")
 
         plantilla_id = payload.get("id")
+        tipo_prescripcion = payload.get("tipo_prescripcion") or "indicacion"
+        if tipo_prescripcion not in ("indicacion", "certificado"):
+            raise HTTPException(status_code=422, detail="tipo_prescripcion debe ser 'indicacion' o 'certificado'.")
         datos = {
             "titulo": titulo,
             "categoria": payload.get("categoria", "Oftalmología"),
             "geclisa_pim_id": payload.get("geclisa_pim_id"),
             "tipo_fase": payload.get("tipo_fase", "postquirurgico"),
+            "tipo_prescripcion": tipo_prescripcion,
+            "soporta_prescripcion_electronica": bool(payload.get("soporta_prescripcion_electronica", False)),
             "cuerpo_indicaciones": cuerpo,
             "medicamentos": payload.get("medicamentos") or [],
             "cuidados_generales": payload.get("cuidados_generales") or "",
@@ -4511,10 +4523,10 @@ def _resolver_operador_autenticado(request: Request) -> Tuple[str, str]:
     op_nombre = meta.get("nombre_completo") or meta.get("full_name") or meta.get("nombre")
     if not op_nombre and supabase:
         try:
-            u_res = supabase.table("usuarios").select("nombre, apellido, nombre_completo").eq("id", op_id).limit(1).execute()
+            u_res = supabase.table("usuarios_perfil").select("nombre_completo, email").eq("id", op_id).limit(1).execute()
             if u_res.data:
                 u = u_res.data[0]
-                op_nombre = u.get("nombre_completo") or f"{u.get('nombre') or ''} {u.get('apellido') or ''}".strip()
+                op_nombre = u.get("nombre_completo") or u.get("email") or ""
         except Exception:
             pass
     if not op_nombre:
@@ -4529,6 +4541,7 @@ def emitir_indicaciones_expediente_api(asesoria_id: str, request: Request, paylo
     por la asesora, genera el PDF institucional y opcionalmente envía el mensaje por WhatsApp al paciente.
     """
     try:
+        _verificar_conflicto_prescripcion_legacy("asesoria_id", asesoria_id)
         from app.services.indicaciones_service import emitir_indicaciones_expediente
         operador_id, operador_nombre = _resolver_operador_autenticado(request)
         enviar_wa = payload.get("enviar_whatsapp", True)
@@ -7476,11 +7489,59 @@ def listar_prestadores_endpoint(
         logger.error(f"Error listando prestadores: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+def _verificar_conflicto_prescripcion_legacy(fk_col: str, fk_val: str) -> None:
+    if not supabase or not fk_val or not is_valid_uuid(fk_val):
+        return
+    try:
+        res_pe = (
+            supabase.table("prescripciones_electronicas")
+            .select("id, estado")
+            .eq(fk_col, fk_val)
+            .not_.in_("estado", ["borrador_pendiente", "anulada", "error_emision"])
+            .limit(1)
+            .execute()
+        )
+        if res_pe.data:
+            raise HTTPException(
+                status_code=409,
+                detail="Ya existe una prescripción electrónica emitida para este caso/turno. Anulá y creá un reemplazo desde Prescripciones.",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+
+def _normalizar_campos_pe_prestador(payload: Dict[str, Any]) -> Dict[str, Any]:
+    datos = dict(payload)
+    if "usuario_perfil_id" in datos:
+        raw_uid = str(datos["usuario_perfil_id"] or "").strip()
+        datos["usuario_perfil_id"] = raw_uid if (raw_uid and is_valid_uuid(raw_uid)) else None
+    if "geclisa_username" in datos:
+        raw_user = str(datos["geclisa_username"] or "").strip()
+        datos["geclisa_username"] = raw_user or None
+    if "id_refeps" in datos:
+        raw_refeps = str(datos["id_refeps"] or "").strip()
+        datos["id_refeps"] = raw_refeps or None
+    if "sexo" in datos:
+        raw_sexo = str(datos["sexo"] or "").strip().upper()
+        datos["sexo"] = raw_sexo if raw_sexo in ("M", "F") else None
+    if "esp_id_default" in datos:
+        raw_esp = datos["esp_id_default"]
+        try:
+            datos["esp_id_default"] = int(raw_esp) if raw_esp not in (None, "") else None
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="esp_id_default debe ser un número entero.")
+    return datos
+
+
 @app.post("/api/prestadores")
 def crear_prestador_endpoint(payload: Dict[str, Any] = Body(...)):
     try:
-        nuevo = crear_prestador(payload)
+        nuevo = crear_prestador(_normalizar_campos_pe_prestador(payload))
         return {"success": True, "prestador": nuevo}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error creando prestador: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -7492,8 +7553,10 @@ def actualizar_prestador_endpoint(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     try:
-        act = actualizar_prestador(prestador_id, payload)
+        act = actualizar_prestador(prestador_id, _normalizar_campos_pe_prestador(payload))
         return {"success": True, "prestador": act}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error actualizando prestador {prestador_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -8192,6 +8255,7 @@ def enviar_indicaciones_postqx_api(turno_id: str, request: Request, payload: Dic
     las envía por WhatsApp al paciente y actualiza la tarjeta de la Pizarra de Quirófano en tiempo real.
     """
     try:
+        _verificar_conflicto_prescripcion_legacy("turno_quirofano_id", turno_id)
         from app.services.indicaciones_service import emitir_indicaciones_turno_quirofano
         operador_id, operador_nombre = _resolver_operador_autenticado(request)
         res = emitir_indicaciones_turno_quirofano(

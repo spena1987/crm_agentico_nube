@@ -151,3 +151,70 @@ def test_emitir_indicacion_con_texto_override_sin_error_sug_data(monkeypatch):
     assert resultado["success"] is True
     assert resultado["emision_id"] == "emi-1"
     assert resultado["geclisa_im_id"] == 777
+
+
+def test_append_version_emision_bloqueado_por_prescripcion_electronica(monkeypatch):
+    """Si la emisión legacy está vinculada a una prescripción electrónica emitida, debe devolver 409."""
+    import uuid
+    from types import SimpleNamespace
+    from app.services import indicaciones_service as ind_svc
+
+    emision_id = str(uuid.uuid4())
+
+    class _MockQuery:
+        def __init__(self, table):
+            self.table = table
+
+        def select(self, *args, **kwargs):
+            return self
+
+        def eq(self, *args, **kwargs):
+            return self
+
+        def neq(self, *args, **kwargs):
+            return self
+
+        def limit(self, *args, **kwargs):
+            return self
+
+        def execute(self):
+            if self.table == "emisiones_indicaciones_geclisa":
+                return SimpleNamespace(data=[{"id": emision_id, "version_actual": 1}])
+            if self.table == "prescripciones_electronicas":
+                return SimpleNamespace(data=[{"id": str(uuid.uuid4()), "estado": "emitida_electronica"}])
+            return SimpleNamespace(data=[])
+
+    class _MockSb:
+        def table(self, name):
+            return _MockQuery(name)
+
+    monkeypatch.setattr(ind_svc, "supabase", _MockSb())
+
+    res = ind_svc._append_version_emision(
+        emision_id=emision_id,
+        texto_indicaciones="Cambio de colirio",
+    )
+    assert res["success"] is False
+    assert res.get("status_code") == 409
+    assert res.get("conflict") is True
+
+
+def test_generar_pdf_indicacion_medica_fallback_local_banner():
+    """El PDF generado con es_fallback_local=True debe advertir que carece de validez electrónica."""
+    import io
+    from pypdf import PdfReader
+
+    datos = {
+        "paciente_nombre": "Ana Frank",
+        "paciente_dni": "12345678",
+        "practica_nombre": "Cirugía Refractiva LASIK",
+        "ojo": "OI",
+        "medico_nombre": "Dra. Gabriela Pagano",
+        "medico_matricula": "9988",
+        "cuerpo_indicaciones": "Instilar gotas antibióticas según protocolo.",
+    }
+    pdf_res = generar_pdf_indicacion_medica(datos, guardar_en_disco=False, es_fallback_local=True)
+    assert pdf_res["pdf_bytes"] is not None
+    txt = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf_res["pdf_bytes"])).pages)
+    assert "SIN VALIDACIÓN ELECTRÓNICA" in txt.upper()
+    assert "Validado clínicamente" not in txt
