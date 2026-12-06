@@ -723,7 +723,7 @@ def _emitir_receta_geclisa(
                 "presentacion": str(item.get("presentacion") or "").strip(),
                 "cant": int(item.get("cant") or 1),
                 "sugerencia": str(item.get("sugerencia") or "").strip(),
-                "frecuencia": str(item.get("frecuencia") or "").strip(),
+                "frecuencia": _normalizar_frecuencia_geclisa(str(item.get("frecuencia") or "")),
                 "dosis": str(item.get("dosis") or "").strip(),
                 "madId": mad_id,
                 "madDescripcion": mad_desc,
@@ -1358,6 +1358,32 @@ def _despachar_aviso_anulacion_whatsapp(row: Dict[str, Any], motivo: str) -> Dic
         return {"success": True, "wamid": res.get("wamid")}
     except Exception as exc:
         return {"success": False, "error": f"No se pudo enviar aviso de anulación por WhatsApp ({exc}). Contactar telefónicamente."}
+
+
+_FRECUENCIA_ALIAS_MAP = {
+    "1c/4hs": "1c/4hs",
+    "1c/6hs": "1c/6hs",
+    "1c/8hs": "1c/8 hs",
+    "1c/12hs": "1c/12hs",
+    "cada4horas": "1c/4hs",
+    "cada6horas": "1c/6hs",
+    "cada8horas": "1c/8 hs",
+    "cada12horas": "1c/12hs",
+    "c/4hs": "1c/4hs",
+    "c/6hs": "1c/6hs",
+    "c/8hs": "1c/8 hs",
+    "c/12hs": "1c/12hs",
+}
+
+
+def _normalizar_frecuencia_geclisa(raw: str) -> str:
+    txt = (raw or "").strip()
+    if not txt:
+        return "1c/8 hs"
+    compact = re.sub(r"\s+", "", txt.lower())
+    if compact in _FRECUENCIA_ALIAS_MAP:
+        return _FRECUENCIA_ALIAS_MAP[compact]
+    return txt
 
 
 def _validar_items_receta(meds: List[Dict[str, Any]]) -> None:

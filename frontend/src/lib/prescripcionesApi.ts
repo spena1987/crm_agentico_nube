@@ -24,6 +24,12 @@ export interface DuracionMedicacionItem {
   madObservaciones?: string | null
 }
 
+export interface FrecuenciaMedicacionItem {
+  id: number
+  value: string
+  dispenser?: string | null
+}
+
 export interface RecetaMedicamentoPayloadItem {
   nroreg: number
   generico: string
@@ -197,6 +203,11 @@ export const prescripcionesApi = {
   async listarDuracionesMedicacion(): Promise<{ items: DuracionMedicacionItem[] }> {
     const res = await apiFetch('/api/prescripciones/medicamentos/duraciones')
     return parseJsonOrThrow<{ items: DuracionMedicacionItem[] }>(res)
+  },
+
+  async listarFrecuenciasMedicacion(): Promise<{ items: FrecuenciaMedicacionItem[] }> {
+    const res = await apiFetch('/api/prescripciones/medicamentos/frecuencias')
+    return parseJsonOrThrow<{ items: FrecuenciaMedicacionItem[] }>(res)
   },
 
   async getHabilitacion(params: {

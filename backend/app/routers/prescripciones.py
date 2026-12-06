@@ -188,6 +188,16 @@ def listar_duraciones_medicacion(
     )
 
 
+@router.get("/medicamentos/frecuencias")
+def listar_frecuencias_medicacion(
+    _: str = Depends(require_module_permission("prescripciones", "ver")),
+):
+    return _run_endpoint(
+        "listar frecuencias de medicación",
+        lambda: {"items": geclisa_client.listar_frecuencias_medicacion()},
+    )
+
+
 @router.get("/habilitacion")
 def verificar_habilitacion(
     paciente_dni: Optional[str] = Query(default=None),

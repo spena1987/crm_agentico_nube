@@ -641,3 +641,6 @@ def test_emitir_receta_envia_mad_id_y_mad_descripcion():
         det = captured_dto["payload"]["detalle"][0]
         assert det["madId"] == 3
         assert det["madDescripcion"] == "5 días"
+        assert det["frecuencia"] == "1c/8 hs"
+        assert svc._normalizar_frecuencia_geclisa("1c/12hs") == "1c/12hs"
+        assert svc._normalizar_frecuencia_geclisa("Cada 6 horas") == "1c/6hs"

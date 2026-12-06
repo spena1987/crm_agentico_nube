@@ -81,6 +81,7 @@ class GeclisaClient:
         self._pe_componentes_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_plantillas_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_duraciones_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
+        self._pe_frecuencias_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_cache_ttl: float = 600.0
 
     def _do_request(self, method: str, url: str, **kwargs) -> requests.Response:
@@ -2552,6 +2553,33 @@ class GeclisaClient:
         except Exception as exc:
             logger.warning(f"No se pudo consultar catálogo de duraciones Geclisa; usando fallback estándar: {exc}")
         return list(self.DEFAULT_DURACIONES_MEDICACION)
+
+    DEFAULT_FRECUENCIAS_MEDICACION: List[Dict[str, Any]] = [
+        {"id": 1, "value": "1c/8 hs", "dispenser": None},
+        {"id": 2, "value": "1c/4hs", "dispenser": None},
+        {"id": 3, "value": "1c/12hs", "dispenser": None},
+        {"id": 4, "value": "1c/6hs", "dispenser": None},
+    ]
+
+    def listar_frecuencias_medicacion(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
+        now = time.time()
+        if (
+            not force_refresh
+            and self._pe_frecuencias_cache["data"] is not None
+            and now < self._pe_frecuencias_cache["expires_at"]
+        ):
+            return self._pe_frecuencias_cache["data"]
+        try:
+            url = f"{self.base_url}/api/Taxonomy/frecuencias-amb"
+            resp = self._do_request("GET", url, headers=self._get_headers(), timeout=15)
+            resp.raise_for_status()
+            data = resp.json() or []
+            if isinstance(data, list) and len(data) > 0:
+                self._pe_frecuencias_cache = {"data": data, "expires_at": now + 900.0}
+                return data
+        except Exception as exc:
+            logger.warning(f"No se pudo consultar catálogo de frecuencias Geclisa; usando fallback estándar: {exc}")
+        return list(self.DEFAULT_FRECUENCIAS_MEDICACION)
 
     def listar_prestadores_prescripcion_electronica(
         self,

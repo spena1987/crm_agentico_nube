@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import {
   DuracionMedicacionItem,
+  FrecuenciaMedicacionItem,
   HabilitacionResponse,
   MedicamentoBuscarItem,
   newIdempotencyKey,
@@ -22,6 +23,13 @@ import {
   RecetaMedicamentoPayloadItem,
   SesionGeclisaEstado,
 } from '@/lib/prescripcionesApi'
+
+const DEFAULT_FRECUENCIAS: FrecuenciaMedicacionItem[] = [
+  { id: 1, value: '1c/8 hs' },
+  { id: 2, value: '1c/4hs' },
+  { id: 4, value: '1c/6hs' },
+  { id: 3, value: '1c/12hs' },
+]
 
 const DEFAULT_DURACIONES: DuracionMedicacionItem[] = [
   { madId: 1, madDescripcion: '1 día' },
@@ -75,6 +83,7 @@ export default function CompositorRecetaElectronica({
 
   const [items, setItems] = useState<RecetaMedicamentoPayloadItem[]>([])
   const [duraciones, setDuraciones] = useState<DuracionMedicacionItem[]>(DEFAULT_DURACIONES)
+  const [frecuencias, setFrecuencias] = useState<FrecuenciaMedicacionItem[]>(DEFAULT_FRECUENCIAS)
   const [idemKey, setIdemKey] = useState<string>(() => newIdempotencyKey())
   const [emitiendo, setEmitiendo] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -90,6 +99,15 @@ export default function CompositorRecetaElectronica({
       .then((res) => {
         if (Array.isArray(res.items) && res.items.length > 0) {
           setDuraciones(res.items)
+        }
+      })
+      .catch(() => {})
+
+    prescripcionesApi
+      .listarFrecuenciasMedicacion()
+      .then((res) => {
+        if (Array.isArray(res.items) && res.items.length > 0) {
+          setFrecuencias(res.items)
         }
       })
       .catch(() => {})
@@ -122,6 +140,7 @@ export default function CompositorRecetaElectronica({
 
   const handleAgregarMed = (med: MedicamentoBuscarItem) => {
     const defDur = duraciones.find((d) => d.madId === 4) || duraciones[0] || { madId: 4, madDescripcion: '7 días' }
+    const defFrec = frecuencias.find((f) => f.value === '1c/8 hs') || frecuencias[0] || { id: 1, value: '1c/8 hs' }
     setItems((prev) => [
       ...prev,
       {
@@ -131,7 +150,7 @@ export default function CompositorRecetaElectronica({
         sugerencia: (med.sugerencia || '').trim(),
         cant: 1,
         dosis: '1 gota',
-        frecuencia: 'Cada 8 horas',
+        frecuencia: defFrec.value,
         madId: defDur.madId,
         madDescripcion: defDur.madDescripcion,
         observaciones: '',
@@ -389,13 +408,18 @@ export default function CompositorRecetaElectronica({
                   placeholder="Dosis (ej: 1 gota)"
                   className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                 />
-                <input
-                  type="text"
+                <select
                   value={it.frecuencia}
                   onChange={(e) => handleUpdateItem(idx, { frecuencia: e.target.value })}
-                  placeholder="Frecuencia (ej: c/ 8 hs)"
+                  title="Frecuencia (catálogo Geclisa)"
                   className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-                />
+                >
+                  {frecuencias.map((f) => (
+                    <option key={f.id} value={f.value}>
+                      Frec.: {f.value}
+                    </option>
+                  ))}
+                </select>
                 <select
                   value={it.madId || 4}
                   onChange={(e) => {
