@@ -726,3 +726,46 @@ def test_emitir_receta_paso2_rechazo_qbi2_guarda_motivo_exacto():
         )
         assert out["prescripcion"]["estado"] == "emitida_fallback_local"
         assert "Falta REFEPS del profesional" in (out["prescripcion"]["fallback_motivo"] or "")
+
+
+def test_crear_borrador_particular_no_hereda_plan_por_defecto():
+    phys = _make_physician_ctx()
+    pac_id = str(uuid.uuid4())
+    fake_sb = _FakeSupabase(
+        {
+            "pacientes": [{"id": pac_id, "nombre": "Juan Test", "dni": "33516799", "geclisa_ficha_id": 242646}],
+        }
+    )
+    with patch.object(svc, "supabase", fake_sb), \
+         patch.object(svc, "_resolver_paciente_y_cobertura", return_value={
+             "paciente": {"id": pac_id, "obra_social": "SWISS MEDICAL S.A."},
+             "ficha_id": 242646,
+             "selected_plan": {"plan_id": 23, "obra_social": "SWISS MEDICAL S.A.", "nro_afiliado": "800061154099011010"},
+         }):
+        created = svc.crear_borrador(
+            {
+                "tipo": "receta",
+                "origen": "historia_clinica",
+                "paciente_id": pac_id,
+                "prestador_asignado_id": phys.prestador_id,
+                "plan_id": None,
+                "os_plan": "PARTICULAR",
+                "nro_afiliado": "",
+                "detalle_medicamentos": [
+                    {
+                        "nroreg": 12345,
+                        "generico": "Ibuprofeno",
+                        "presentacion": "600 mg",
+                        "cant": 1,
+                        "dosis": "1 cápsula",
+                        "frecuencia": "1c/8 hs",
+                        "madId": 4,
+                        "madDescripcion": "7 días",
+                    }
+                ],
+            },
+            creador_id=str(uuid.uuid4()),
+        )
+        assert created["plan_id"] is None
+        assert created["os_plan"] == "PARTICULAR"
+        assert created["nro_afiliado"] == ""

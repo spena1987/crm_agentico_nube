@@ -438,6 +438,8 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
         plan_id_override=data.get("plan_id"),
     )
     selected_plan = ctx_pac.get("selected_plan") or {}
+    raw_os_plan = (data.get("os_plan") or "").strip()
+    es_particular = raw_os_plan.upper() == "PARTICULAR"
 
     consulta_id_val = None
     raw_consulta_id = data.get("consulta_id")
@@ -467,9 +469,9 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
         "geclisa_pim_id": data.get("geclisa_pim_id"),
         "titulo_documento": data.get("titulo_documento") or _default_titulo(tipo),
         "diagnostico": (data.get("diagnostico") or "").strip() or None,
-        "plan_id": data.get("plan_id") if data.get("plan_id") is not None else selected_plan.get("plan_id"),
-        "os_plan": data.get("os_plan") or selected_plan.get("obra_social") or (ctx_pac["paciente"].get("obra_social") or ""),
-        "nro_afiliado": data.get("nro_afiliado") or selected_plan.get("nro_afiliado") or "",
+        "plan_id": data.get("plan_id") if (es_particular or data.get("plan_id") is not None) else selected_plan.get("plan_id"),
+        "os_plan": "PARTICULAR" if es_particular else (raw_os_plan or selected_plan.get("obra_social") or (ctx_pac["paciente"].get("obra_social") or "")),
+        "nro_afiliado": "" if es_particular else (data.get("nro_afiliado") or selected_plan.get("nro_afiliado") or ""),
         "esp_id": data.get("esp_id") or 37,
         "detalle_medicamentos_json": detalle_meds,
         "texto_indicacion": texto_ind.strip() if isinstance(texto_ind, str) else None,
