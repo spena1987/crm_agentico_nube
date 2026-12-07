@@ -11,7 +11,8 @@ import {
   ClipboardList, 
   FolderDown, 
   Loader2,
-  MessageSquare
+  MessageSquare,
+  Lock
 } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
@@ -27,6 +28,8 @@ import TabIndicaciones from './historia-clinica/tabs/TabIndicaciones'
 import TabPedidosEstudios from './historia-clinica/tabs/TabPedidosEstudios'
 import TabConversacionHCE from './historia-clinica/tabs/TabConversacionHCE'
 import TabGeclisaLegado from './historia-clinica/tabs/TabGeclisaLegado'
+import TabNotasInternas from './historia-clinica/tabs/TabNotasInternas'
+import { buildFallbackHceConfig, cuadrosConDatosNoVacios } from './historia-clinica/catalogos'
 import ModalTicketOCR from './historia-clinica/ocr/ModalTicketOCR'
 import ModalResumenWhatsApp from './historia-clinica/whatsapp/ModalResumenWhatsApp'
 import ModalVideosWhatsApp from './historia-clinica/whatsapp/ModalVideosWhatsApp'
@@ -41,7 +44,9 @@ import {
   EstudioOftalmo, 
   RecetaAnteojos, 
   RecetaFarmacos, 
-  PedidoEstudios 
+  PedidoEstudios,
+  HceConfigMap,
+  CuadroKey
 } from './historia-clinica/types'
 
 const generateUUID = (): string => {
@@ -62,6 +67,7 @@ type TabTipo =
   | 'recetas_farmacos' 
   | 'indicaciones' 
   | 'pedidos_estudios' 
+  | 'notas_internas'
   | 'conversacion'
   | 'geclisa'
 
@@ -105,6 +111,7 @@ export default function ModalHistoriaClinica({
   const [legacyIndicaciones, setLegacyIndicaciones] = useState<any[]>([])
   const [sesionGeclisa, setSesionGeclisa] = useState<SesionGeclisaEstado | null>(null)
   const [modalSesionGeclisaOpen, setModalSesionGeclisaOpen] = useState(false)
+  const [hceConfig, setHceConfig] = useState<HceConfigMap>(() => buildFallbackHceConfig())
 
   const [cargando, setCargando] = useState<boolean>(true)
   const [guardando, setGuardando] = useState<boolean>(false)
@@ -168,6 +175,20 @@ export default function ModalHistoriaClinica({
         console.warn('Backend API no disponible temporalmente, consultando Supabase:', backendErr)
       }
 
+      try {
+        const cfgRes = await fetch(`${BACKEND_URL}/api/oftalmo/config`, {
+          headers: await getAuthHeaders()
+        })
+        if (cfgRes.ok) {
+          const cfgData = await cfgRes.json()
+          if (cfgData?.catalogos) {
+            setHceConfig({ ...buildFallbackHceConfig(), ...cfgData.catalogos })
+          }
+        }
+      } catch {
+        // fallback silencioso a buildFallbackHceConfig()
+      }
+
       if (!data) {
         // Fallback directo a Supabase
         const [pRes, hRes, cRes, enmRes, eRes, raRes, rfRes, peRes] = await Promise.all([
@@ -228,8 +249,7 @@ export default function ModalHistoriaClinica({
         antecedentes_generales: [],
         medicacion_habitual: [],
         medicacion_otra: '',
-        alergias: '',
-        observaciones_permanentes: ''
+        alergias: ''
       }
       setHistoriaData(h)
 
@@ -358,8 +378,7 @@ export default function ModalHistoriaClinica({
             antecedentes_generales: newHistoria.antecedentes_generales || [],
             medicacion_habitual: newHistoria.medicacion_habitual || [],
             medicacion_otra: newHistoria.medicacion_otra || '',
-            alergias: newHistoria.alergias || '',
-            observaciones_permanentes: newHistoria.observaciones_permanentes || ''
+            alergias: newHistoria.alergias || ''
           }, { onConflict: 'paciente_id' })
 
           if (currentConsulta && !isConsultaInmutable) {
@@ -419,10 +438,25 @@ export default function ModalHistoriaClinica({
   const handleNuevaConsulta = async (tipo: 'consulta' | 'postop') => {
     if (!paciente?.id) return
     const hoy = new Date().toISOString().slice(0, 10)
+    const motivoDefault = tipo === 'postop' ? 'Control postoperatorio' : 'Control de rutina'
+    const motivoCfg = (hceConfig.motivos?.items || []).find(
+      m => m.label.toLowerCase() === motivoDefault.toLowerCase()
+    )
+    const cuadrosInit: CuadroKey[] = motivoCfg?.cuadros_default?.length
+      ? ['motivo_observaciones', ...motivoCfg.cuadros_default]
+      : tipo === 'postop'
+      ? [
+          'motivo_observaciones', 'datos_cirugia_postop', 'agudeza_visual', 'refraccion',
+          'queratometria', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo',
+          'complicaciones_postop', 'satisfaccion_postop', 'conducta'
+        ]
+      : ['motivo_observaciones', 'agudeza_visual', 'refraccion', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo', 'conducta']
     const baseConsulta: Partial<ConsultaOftalmo> = {
       tipo,
       fecha: hoy,
-      motivo_consulta: tipo === 'postop' ? 'Control Postoperatorio' : 'Consulta Oftalmologica',
+      motivo_consulta: motivoDefault,
+      motivos_consulta: [motivoDefault],
+      cuadros_activos: cuadrosInit,
       agudeza_visual: { od: {}, oi: {}, ao: {} },
       refraccion: { od: {}, oi: {} },
       queratometria: { od: {}, oi: {} },
@@ -924,6 +958,7 @@ export default function ModalHistoriaClinica({
           <HeaderPacienteFijo
             paciente={pacienteData}
             historia={historiaData}
+            hceConfig={hceConfig}
             onUpdatePaciente={handleUpdatePaciente}
             onUpdateHistoria={handleUpdateHistoria}
             guardando={guardando}
@@ -1019,6 +1054,19 @@ export default function ModalHistoriaClinica({
 
             <button
               type="button"
+              onClick={() => setActiveTab('notas_internas')}
+              className={`transition-all flex items-center gap-1.5 whitespace-nowrap rounded-t-lg text-xs ${
+                activeTab === 'notas_internas'
+                  ? 'bg-white text-amber-700 border-t-[3px] border-l border-r border-t-amber-500 border-l-[#b8cdd6] border-r-[#b8cdd6] font-black px-3 py-1.5 -mb-[2px] shadow-xs z-10'
+                  : 'bg-[#cad9e2] hover:bg-white/70 text-[#4d6675] hover:text-[#16323f] border-t border-l border-r border-transparent hover:border-[#b8cdd6] px-2.5 py-1.5 font-bold mb-0'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5 text-amber-600" />
+              Notas Internas
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab('conversacion')}
               className={`transition-all flex items-center gap-1.5 whitespace-nowrap rounded-t-lg text-xs ${
                 activeTab === 'conversacion'
@@ -1069,6 +1117,7 @@ export default function ModalHistoriaClinica({
                   paciente={pacienteData}
                   consultas={consultas}
                   consultaActivaId={consultaActivaId}
+                  hceConfig={hceConfig}
                   onSelectConsulta={id => setConsultaActivaId(id)}
                   onNuevaConsulta={handleNuevaConsulta}
                   onEliminarConsulta={handleEliminarConsulta}
@@ -1167,6 +1216,13 @@ export default function ModalHistoriaClinica({
                 />
               )}
 
+              {activeTab === 'notas_internas' && pacienteData && (
+                <TabNotasInternas
+                  pacienteId={pacienteData.id}
+                  consultaActivaId={consultaActivaId}
+                />
+              )}
+
               {activeTab === 'conversacion' && (
                 <TabConversacionHCE
                   paciente={pacienteData}
@@ -1194,7 +1250,14 @@ export default function ModalHistoriaClinica({
             isOpen={modalOcrOpen}
             onClose={() => setModalOcrOpen(false)}
             consultaActiva={consultaActiva}
-            onApplyData={fields => handleUpdateConsultaActiva(fields)}
+            onApplyData={fields => {
+              const merged = { ...consultaActiva, ...fields }
+              const detectados = cuadrosConDatosNoVacios(merged)
+              const nextCuadros = Array.from(
+                new Set<CuadroKey>([...(consultaActiva.cuadros_activos || []), ...detectados])
+              )
+              handleUpdateConsultaActiva({ ...fields, cuadros_activos: nextCuadros })
+            }}
           />
         )}
 

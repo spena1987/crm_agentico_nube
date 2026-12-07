@@ -3,25 +3,30 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react'
 import { Plus, X, Search, AlertTriangle } from 'lucide-react'
 import { CAT } from './catalogos'
+import { HceCatalogoItem } from './types'
 
 interface TagSelectorPopoverProps {
-  catKey: string // 'antOc' | 'antGr' | 'medic' | 'complic' | 'explico' | 'valores'
+  catKey: string // 'antOc' | 'antGr' | 'medic' | 'complic' | 'explico' | 'valores' | 'motivos'
+  configItems?: HceCatalogoItem[]
   values: string[]
   onChange: (newValues: string[]) => void
   placeholder?: string
   extraItems?: string[]
   onAddExtra?: (item: string) => void
   label?: string
+  disabled?: boolean
 }
 
 export default function TagSelectorPopover({
   catKey,
+  configItems,
   values = [],
   onChange,
   placeholder = 'agregar',
   extraItems = [],
   onAddExtra,
-  label
+  label,
+  disabled = false
 }: TagSelectorPopoverProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [search, setSearch] = useState('')
@@ -34,7 +39,18 @@ export default function TagSelectorPopover({
 
   const items = useMemo(() => {
     const list: { label: string; alert: boolean; grupo: string }[] = []
-    if (catalogDefinition && catalogDefinition.grupos) {
+    if (configItems && configItems.length > 0) {
+      [...configItems]
+        .filter(it => it.activo !== false)
+        .sort((a, b) => (a.orden || 0) - (b.orden || 0))
+        .forEach(it => {
+          list.push({
+            label: it.label,
+            alert: !!it.alerta,
+            grupo: it.grupo || 'Opciones'
+          })
+        })
+    } else if (catalogDefinition && catalogDefinition.grupos) {
       for (const grupo in catalogDefinition.grupos) {
         catalogDefinition.grupos[grupo].forEach(it => {
           const l = Array.isArray(it) ? it[0] : it
@@ -44,10 +60,12 @@ export default function TagSelectorPopover({
       }
     }
     extraItems.forEach(l => {
-      list.push({ label: l, alert: false, grupo: 'Agregados por ustedes' })
+      if (!list.some(x => x.label === l)) {
+        list.push({ label: l, alert: false, grupo: 'Agregados por ustedes' })
+      }
     })
     return list
-  }, [catalogDefinition, extraItems])
+  }, [configItems, catalogDefinition, extraItems])
 
   const isItemAlert = (tagLabel: string) => {
     const found = items.find(i => i.label === tagLabel)
@@ -106,8 +124,12 @@ export default function TagSelectorPopover({
     <div className="relative w-full" ref={containerRef}>
       {/* Contenedor clickeable de tags */}
       <div
-        onClick={() => setIsOpen(!isOpen)}
-        className="min-h-[26px] p-1 border border-[#dde6ec] rounded bg-white hover:border-[#0e7c86] transition-colors cursor-pointer flex flex-wrap gap-1.5 items-center"
+        onClick={() => {
+          if (!disabled) setIsOpen(!isOpen)
+        }}
+        className={`min-h-[26px] p-1 border border-[#dde6ec] rounded transition-colors flex flex-wrap gap-1.5 items-center ${
+          disabled ? 'bg-slate-100 cursor-default' : 'bg-white hover:border-[#0e7c86] cursor-pointer'
+        }`}
       >
         {values.length === 0 ? (
           <span className="text-[11px] text-[#728a99] italic flex items-center gap-1">

@@ -10476,7 +10476,12 @@ def reservar_stock_lio_endpoint(turno_id: str, payload: ReservarStockPayload):
 # ====================================================================
 # ENDPOINTS HISTORIA CLÍNICA OFTALMOLÓGICA INTEGRAL
 # ====================================================================
-from app.services.historia_oftalmo_service import HistoriaOftalmoService
+from app.services.historia_oftalmo_service import HistoriaOftalmoService, ConflictError
+import asyncio
+from collections import defaultdict
+import time as _time_mod
+
+_DICTADO_RATE_LIMIT: Dict[str, List[float]] = defaultdict(list)
 
 @app.get("/api/oftalmo/historia/{paciente_id}")
 def get_historia_oftalmo_endpoint(paciente_id: str):
@@ -10505,6 +10510,8 @@ def save_consulta_oftalmo_endpoint(paciente_id: str, payload: Dict[str, Any] = B
     """Guarda o actualiza una consulta o control postoperatorio con cálculos automáticos."""
     try:
         return HistoriaOftalmoService.save_consulta(paciente_id, payload)
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
     except ValueError as ve:
         raise HTTPException(status_code=403, detail=str(ve))
     except Exception as e:
@@ -11010,6 +11017,111 @@ def delete_pedidos_estudios_endpoint(lote_o_id: str):
         return HistoriaOftalmoService.delete_pedidos_estudios(lote_o_id)
     except Exception as e:
         logger.error(f"Error eliminando pedidos de estudios {lote_o_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/oftalmo/config")
+def get_hce_config_endpoint(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Obtiene los catálogos globales configurables de Historia Clínica."""
+    try:
+        return HistoriaOftalmoService.get_hce_config()
+    except Exception as e:
+        logger.error(f"Error obteniendo configuración HCE: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/oftalmo/config/{clave}")
+def save_hce_config_endpoint(
+    clave: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar_config_hce")])),
+):
+    """Guarda un catálogo global HCE con control de concurrencia optimista y baja lógica."""
+    try:
+        items = payload.get("items")
+        if not isinstance(items, list):
+            raise ValueError("El campo 'items' debe ser una lista")
+        expected_updated_at = payload.get("expected_updated_at")
+        user_id = current_user.get("sub") or current_user.get("id")
+        return HistoriaOftalmoService.save_hce_config(
+            clave=clave,
+            items=items,
+            expected_updated_at=expected_updated_at,
+            user_id=user_id,
+        )
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error guardando configuración HCE ({clave}): {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/oftalmo/pacientes/{paciente_id}/notas-internas")
+def get_notas_internas_endpoint(
+    paciente_id: str,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Lista las notas internas cronológicas append-only (incluyendo notas legacy en solo lectura)."""
+    try:
+        return HistoriaOftalmoService.get_notas_internas(paciente_id, limit=limit, offset=offset)
+    except Exception as e:
+        logger.error(f"Error obteniendo notas internas para {paciente_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/oftalmo/pacientes/{paciente_id}/notas-internas")
+def add_nota_interna_endpoint(
+    paciente_id: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Agrega una nueva nota interna append-only derivando la autoría exclusivamente del JWT."""
+    try:
+        return HistoriaOftalmoService.add_nota_interna(
+            paciente_id=paciente_id,
+            texto=payload.get("texto", ""),
+            user_payload=current_user,
+            consulta_id=payload.get("consulta_id"),
+            anula_nota_id=payload.get("anula_nota_id"),
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error agregando nota interna para {paciente_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/oftalmo/dictado-resumir")
+async def resumir_dictado_ia_endpoint(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(
+        require_any_module_permission([("historias_clinicas", "editar"), ("historias_clinicas", "crear")])
+    ),
+):
+    """Resume una transcripción de dictado y extrae líneas canónicas para Carga Rápida."""
+    uid_key = str(current_user.get("sub") or current_user.get("id") or "anon")
+    now_ts = _time_mod.time()
+    _DICTADO_RATE_LIMIT[uid_key] = [t for t in _DICTADO_RATE_LIMIT[uid_key] if now_ts - t < 60]
+    if len(_DICTADO_RATE_LIMIT[uid_key]) >= 10:
+        raise HTTPException(status_code=429, detail="Límite de solicitudes de dictado IA alcanzado (10/min)")
+    _DICTADO_RATE_LIMIT[uid_key].append(now_ts)
+
+    texto = payload.get("texto") or payload.get("transcripcion") or ""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(HistoriaOftalmoService.resumir_dictado_ia, texto),
+            timeout=15.0,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Tiempo de espera agotado al resumir el dictado con IA")
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error en resumir_dictado_ia: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

@@ -1,9 +1,8 @@
 'use client'
 
 import React, { useState } from 'react'
-import { ConsultaOftalmo, PacienteData, RecetaAnteojos } from '../types'
+import { ConsultaOftalmo, PacienteData, RecetaAnteojos, HceConfigMap } from '../types'
 import FormConsulta from './FormConsulta'
-import FormPostop from './FormPostop'
 import TablaEvolucionClinica, { TipoEvolucion } from './TablaEvolucionClinica'
 import { 
   Plus, 
@@ -28,6 +27,7 @@ interface TabEvolucionProps {
   paciente: PacienteData
   consultas: ConsultaOftalmo[]
   consultaActivaId: string | null
+  hceConfig?: HceConfigMap
   onSelectConsulta: (id: string) => void
   onNuevaConsulta: (tipo: 'consulta' | 'postop') => void
   onEliminarConsulta: (id: string) => void
@@ -50,6 +50,7 @@ export default function TabEvolucion({
   paciente,
   consultas,
   consultaActivaId,
+  hceConfig,
   onSelectConsulta,
   onNuevaConsulta,
   onEliminarConsulta,
@@ -397,24 +398,17 @@ export default function TabEvolucion({
               </div>
             </div>
 
-            {/* Formulario Activo (Consulta o Postop) */}
-            {consultaActiva.tipo === 'postop' ? (
-              <FormPostop
-                consulta={consultaActiva}
-                onChange={onUpdateConsultaActiva}
-                onOpenVideosWA={onOpenVideosWA}
-              />
-            ) : (
-              <FormConsulta
-                consulta={consultaActiva}
-                consultaPrevia={consultaPrevia}
-                onChange={onUpdateConsultaActiva}
-                onOpenResumenWA={onOpenResumenWA}
-                onOpenVideosWA={onOpenVideosWA}
-                onGenerarRecetaAnteojos={onGenerarRecetaAnteojos}
-                onOpenDrawer={onOpenDrawer}
-              />
-            )}
+            {/* Formulario Unificado Dinámico */}
+            <FormConsulta
+              consulta={consultaActiva}
+              consultaPrevia={consultaPrevia}
+              hceConfig={hceConfig}
+              onChange={onUpdateConsultaActiva}
+              onOpenResumenWA={onOpenResumenWA}
+              onOpenVideosWA={onOpenVideosWA}
+              onGenerarRecetaAnteojos={onGenerarRecetaAnteojos}
+              onOpenDrawer={onOpenDrawer}
+            />
 
             {/* Registro de Adendas y Modificaciones Foliadas (Art. 15 Ley 26.529) */}
             {consultaActiva.enmiendas && consultaActiva.enmiendas.length > 0 && (

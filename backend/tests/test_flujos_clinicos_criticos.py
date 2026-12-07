@@ -876,3 +876,138 @@ class TestConsentimientoInformado:
             assert res.status_code != 401, (
                 "Endpoint de firma de consentimiento bloquea con 401 — el paciente no puede firmar"
             )
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# SECCIÓN 8: HCE CONFIGURABLE, NOTAS INTERNAS APPEND-ONLY Y GECLISA POSTOP
+# ════════════════════════════════════════════════════════════════════════════
+
+class TestHceConfigurableYNotasInternas:
+    """
+    Verifica los contratos del rediseño HCE:
+    - formatear_evolucion_texto_geclisa con datos_postop en consulta unificada y sin notas_internas
+    - verify_consulta_signature (v1 y v2)
+    - Validación y baja lógica en save_hce_config / ConflictError
+    - Notas internas append-only y exclusión de rutas PUT/DELETE
+    """
+
+    def test_geclisa_emite_postop_por_datos_o_cuadro_y_excluye_notas_internas(self):
+        from app.services.historia_oftalmo_service import formatear_evolucion_texto_geclisa
+
+        consulta = {
+            "tipo": "consulta",
+            "fecha": "2026-12-07",
+            "profesional_nombre": "Dra. Test",
+            "motivos_consulta": ["Control postoperatorio"],
+            "cuadros_activos": ["motivo_observaciones", "datos_cirugia_postop"],
+            "datos_postop": {
+                "cx_realizada": "Faco + monofocal",
+                "ojo": "OD",
+                "fecha_cx": "2026-12-01",
+                "evolucion": "Favorable"
+            },
+            "notas_internas": "CONFIDENCIAL EQUIPO NO EXPORTAR"
+        }
+        paciente = {"nombre": "PACIENTE TEST", "dni": "30111222", "geclisa_ficha_id": 99}
+        texto = formatear_evolucion_texto_geclisa(consulta, paciente)
+        assert "CONTROL POSTOPERATORIO" in texto
+        assert "Faco + monofocal" in texto
+        assert "CONFIDENCIAL EQUIPO NO EXPORTAR" not in texto
+
+    def test_verify_consulta_signature_v1_y_v2(self):
+        import hashlib, json
+        from app.services.historia_oftalmo_service import HistoriaOftalmoService
+
+        c_v2 = {
+            "id": "c-2",
+            "paciente_id": "p-1",
+            "fecha": "2026-12-07",
+            "profesional_nombre": "Dra. Test",
+            "profesional_matricula": "MP 123",
+            "motivo_consulta": "Control",
+            "motivos_consulta": ["Control"],
+            "cuadros_activos": ["motivo_observaciones", "agudeza_visual"],
+            "observaciones_consulta": "Sin novedad",
+            "agudeza_visual": {"od": {"sc": "20/20"}},
+            "refraccion": {},
+            "lentes_anteriores": {},
+            "arm_cicloplejia": {},
+            "queratometria": {},
+            "presion_intraocular": {},
+            "lentes_contacto": {},
+            "examen_sensoriomotor": {},
+            "superficie_ocular": {},
+            "biomicroscopia": {},
+            "fondo_ojo": {},
+            "conducta": {},
+            "datos_postop": {},
+            "signed_at": "2026-12-07T10:00:00+00:00",
+            "signature_version": 2
+        }
+        canonical = {
+            "consulta_id": "c-2",
+            "paciente_id": "p-1",
+            "fecha": "2026-12-07",
+            "profesional_nombre": "Dra. Test",
+            "profesional_matricula": "MP 123",
+            "motivo_consulta": "Control",
+            "motivos_consulta": ["Control"],
+            "cuadros_activos": ["motivo_observaciones", "agudeza_visual"],
+            "observaciones_consulta": "Sin novedad",
+            "agudeza_visual": {"od": {"sc": "20/20"}},
+            "refraccion": {},
+            "lentes_anteriores": {},
+            "arm_cicloplejia": {},
+            "queratometria": {},
+            "presion_intraocular": {},
+            "lentes_contacto": {},
+            "examen_sensoriomotor": {},
+            "superficie_ocular": {},
+            "biomicroscopia": {},
+            "fondo_ojo": {},
+            "conducta": {},
+            "datos_postop": {},
+            "signed_at": "2026-12-07T10:00:00+00:00"
+        }
+        c_v2["signature_sha256"] = hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        assert HistoriaOftalmoService.verify_consulta_signature(c_v2) is True
+        c_v2["cuadros_activos"] = ["motivo_observaciones"]
+        assert HistoriaOftalmoService.verify_consulta_signature(c_v2) is False
+
+    def test_save_hce_config_valida_clave_y_cuadro_key(self):
+        from app.services.historia_oftalmo_service import HistoriaOftalmoService
+        try:
+            HistoriaOftalmoService.save_hce_config("clave_inexistente", [{"id": "1", "label": "X"}])
+            assert False, "Debió fallar por clave inválida"
+        except ValueError as ve:
+            assert "Clave de catálogo inválida" in str(ve)
+
+        try:
+            HistoriaOftalmoService.save_hce_config(
+                "motivos",
+                [{"id": "m1", "label": "Control", "cuadros_default": ["cuadro_falso"]}]
+            )
+            assert False, "Debió fallar por CuadroKey inválido"
+        except ValueError as ve:
+            assert "CuadroKey inválido" in str(ve)
+
+    def test_notas_internas_no_expone_put_ni_delete(self):
+        rutas_notas = [
+            (r.path, r.methods)
+            for r in app.routes
+            if getattr(r, "path", "").endswith("/notas-internas")
+        ]
+        assert len(rutas_notas) >= 2
+        metodos = set()
+        for _, m in rutas_notas:
+            metodos.update(m or set())
+        assert "PUT" not in metodos
+        assert "PATCH" not in metodos
+        assert "DELETE" not in metodos
+
+    def test_put_config_requiere_autenticacion(self):
+        res = client.put("/api/oftalmo/config/motivos", json={"items": []})
+        assert res.status_code in (401, 403)
+

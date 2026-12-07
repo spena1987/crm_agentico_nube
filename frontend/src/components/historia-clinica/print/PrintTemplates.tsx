@@ -67,7 +67,9 @@ export default function PrintContainer({
       {tipo === 'ficha' && consulta && (
         <div className="space-y-4">
           <div className="text-center font-bold uppercase text-sm border-b pb-1">
-            {consulta.tipo === 'postop' ? 'Ficha de Control Postoperatorio' : 'Evolución Clínica Oftalmológica'}
+            {consulta.tipo === 'postop' || consulta.cuadros_activos?.includes('datos_cirugia_postop')
+              ? 'Ficha de Control Postoperatorio'
+              : 'Evolución Clínica Oftalmológica'}
           </div>
 
           <div className="grid grid-cols-2 gap-4">

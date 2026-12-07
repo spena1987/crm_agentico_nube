@@ -13,17 +13,16 @@ import {
   Edit3,
   X,
   AlertTriangle,
-  ChevronDown,
-  ChevronUp,
   MapPin,
   CreditCard
 } from 'lucide-react'
-import { PacienteData, HistoriaClinicaOftalmo } from './types'
+import { PacienteData, HistoriaClinicaOftalmo, HceConfigMap } from './types'
 import TagSelectorPopover from './TagSelectorPopover'
 
 interface HeaderPacienteFijoProps {
   paciente: PacienteData
   historia: HistoriaClinicaOftalmo
+  hceConfig?: HceConfigMap
   onUpdatePaciente: (fields: Partial<PacienteData>) => void
   onUpdateHistoria: (fields: Partial<HistoriaClinicaOftalmo>) => void
   guardando: boolean
@@ -33,13 +32,13 @@ interface HeaderPacienteFijoProps {
 export default function HeaderPacienteFijo({
   paciente,
   historia,
+  hceConfig,
   onUpdatePaciente,
   onUpdateHistoria,
   guardando,
   ultimoGuardado
 }: HeaderPacienteFijoProps) {
   const [modalEditarFiliacion, setModalEditarFiliacion] = useState(false)
-  const [expandirObservaciones, setExpandirObservaciones] = useState(false)
 
   // Cálculo dinámico de edad
   const edadCalculada = useMemo(() => {
@@ -68,15 +67,6 @@ export default function HeaderPacienteFijo({
       })
     }
   }
-
-  // Ref y efecto para auto-crecimiento del textarea de observaciones fijas
-  const obsRef = useRef<HTMLTextAreaElement>(null)
-  useEffect(() => {
-    if (obsRef.current) {
-      obsRef.current.style.height = 'auto'
-      obsRef.current.style.height = `${Math.min(Math.max(obsRef.current.scrollHeight, 26), 110)}px`
-    }
-  }, [historia.observaciones_permanentes, expandirObservaciones])
 
   const tieneAlergias = !!historia.alergias?.trim()
 
@@ -190,6 +180,7 @@ export default function HeaderPacienteFijo({
           <div className="flex-1 min-w-[200px]">
             <TagSelectorPopover
               catKey="antOc"
+              configItems={hceConfig?.antOc?.items}
               values={historia.antecedentes_oculares || []}
               onChange={tags => onUpdateHistoria({ antecedentes_oculares: tags })}
               placeholder="antecedentes oculares..."
@@ -203,6 +194,7 @@ export default function HeaderPacienteFijo({
           <div className="flex-1 min-w-[190px]">
             <TagSelectorPopover
               catKey="antGr"
+              configItems={hceConfig?.antGr?.items}
               values={historia.antecedentes_generales || []}
               onChange={tags => onUpdateHistoria({ antecedentes_generales: tags })}
               placeholder="antec. generales..."
@@ -216,6 +208,7 @@ export default function HeaderPacienteFijo({
           <div className="flex-1 min-w-[200px]">
             <TagSelectorPopover
               catKey="medic"
+              configItems={hceConfig?.medic?.items}
               values={historia.medicacion_habitual || []}
               onChange={tags => onUpdateHistoria({ medicacion_habitual: tags })}
               placeholder="gotas / medicación..."
@@ -224,38 +217,7 @@ export default function HeaderPacienteFijo({
               onAddExtra={tag => handleAddExtraTag('medic', tag)}
             />
           </div>
-
-          {/* Botón toggle observaciones permanentes */}
-          <button
-            type="button"
-            onClick={() => setExpandirObservaciones(!expandirObservaciones)}
-            className="text-[10px] font-bold text-[#0e7c86] hover:bg-[#e4f3f4] px-2 py-1 rounded border border-[#c3e2e4] flex items-center gap-1 transition-colors flex-shrink-0"
-            title="Ver o editar observaciones permanentes de la historia clínica"
-          >
-            <span>Obs. Fijas</span>
-            {expandirObservaciones ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-          </button>
         </div>
-
-        {/* Observaciones Fijas (Desplegable o con contenido) */}
-        {(expandirObservaciones || !!historia.observaciones_permanentes?.trim()) && (
-          <div className="pt-1 border-t border-[#eef3f6]">
-            <div className="flex items-center justify-between mb-0.5">
-              <span className="text-[8.5px] uppercase font-bold text-[#728a99]">
-                Observaciones Clínicas Permanentes (historial previo, notas de cuidado continuo):
-              </span>
-            </div>
-            <textarea
-              ref={obsRef}
-              rows={1}
-              placeholder="texto libre permanente de la historia clínica..."
-              value={historia.observaciones_permanentes || ''}
-              onChange={e => onUpdateHistoria({ observaciones_permanentes: e.target.value })}
-              className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white focus:border-[#0e7c86] outline-none transition-all duration-150 leading-relaxed resize-y overflow-y-auto"
-              style={{ minHeight: '26px', maxHeight: '100px' }}
-            />
-          </div>
-        )}
       </div>
 
       {/* MODAL POPOVER PARA EDITAR FILIACIÓN Y COBERTURA (Bajo demanda) */}

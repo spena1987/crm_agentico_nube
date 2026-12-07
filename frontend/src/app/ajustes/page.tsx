@@ -45,6 +45,7 @@ import QuirofanoSettingsCard from '@/components/settings/QuirofanoSettingsCard'
 import PrestadoresSettingsCard from '@/components/settings/PrestadoresSettingsCard'
 import LioSettingsCard from '@/components/settings/LioSettingsCard'
 import EstudiosOftalmologicosSettingsCard from '@/components/settings/EstudiosOftalmologicosSettingsCard'
+import HceConfigSettingsCard from '@/components/settings/HceConfigSettingsCard'
 import { usePermissions } from '@/hooks/usePermissions'
 
 type TabType = 
@@ -57,6 +58,7 @@ type TabType =
   | 'lios'
   | 'quirurgico' 
   | 'estudios_oftalmologicos'
+  | 'config_hce'
   | 'clinica' 
   | 'nomenclador' 
   | 'plantilla_presupuesto' 
@@ -74,6 +76,7 @@ const TAB_PERMISSION_MAP: Record<TabType, string> = {
   lios: 'ver_lios',
   quirurgico: 'ver_quirurgico',
   estudios_oftalmologicos: 'ver_estudios_oftalmologicos',
+  config_hce: 'ver_config_hce',
   clinica: 'ver_clinica',
   nomenclador: 'ver_nomencladores',
   plantilla_presupuesto: 'ver_plantilla_presupuesto',
@@ -119,6 +122,7 @@ const tabCategories: TabCategory[] = [
       { id: 'lios', label: 'Lentes Intraoculares (LIO)', icon: Eye, description: 'Catálogo de marcas, modelos y ópticas' },
       { id: 'quirurgico', label: 'Asesoría & Lead-to-Surgery', icon: Stethoscope, description: 'SLA, alertas y checklist quirúrgico' },
       { id: 'estudios_oftalmologicos', label: 'Estudios Oftalmológicos', icon: FileText, description: 'Etiquetas rápidas, carátula PDF y parámetros del módulo de estudios', badge: 'Híbrido' },
+      { id: 'config_hce', label: 'Historia Clínica Oftalmológica', icon: SlidersHorizontal, description: 'Listas desplegables y cuadros de evolución por motivo de consulta' },
     ]
   },
   {
@@ -504,6 +508,7 @@ function AjustesContent() {
             {activeTab === 'plantilla_presupuesto' && isTabAllowed('plantilla_presupuesto') && <BudgetTemplateDesignerCard />}
             {activeTab === 'plantilla_indicaciones' && isTabAllowed('plantilla_indicaciones') && <IndicacionesTemplateDesignerCard />}
             {activeTab === 'estudios_oftalmologicos' && isTabAllowed('estudios_oftalmologicos') && <EstudiosOftalmologicosSettingsCard initialSubSection={subParam} />}
+            {activeTab === 'config_hce' && isTabAllowed('config_hce') && <HceConfigSettingsCard />}
             {activeTab === 'seguridad' && isTabAllowed('seguridad') && <SecuritySettingsCard />}
             {activeTab === 'logs' && isTabAllowed('logs') && <SystemLogsCard />}
           </div>

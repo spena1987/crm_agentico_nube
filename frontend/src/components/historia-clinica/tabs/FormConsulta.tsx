@@ -1,14 +1,21 @@
 'use client'
 
 import React, { useMemo, useState, useRef, useEffect } from 'react'
-import { ConsultaOftalmo, RecetaAnteojos } from '../types'
+import { ConsultaOftalmo, RecetaAnteojos, HceConfigMap, CuadroKey } from '../types'
 import TagSelectorPopover from '../TagSelectorPopover'
-import { 
-  MOTIVOS, 
-  USO_LENTES, 
-  CATARATA, 
-  CONDUCTAS 
+import ComboBuscable from '../ComboBuscable'
+import {
+  MOTIVOS,
+  USO_LENTES,
+  CATARATA,
+  CONDUCTAS,
+  CIRUGIAS,
+  DX_COMUNES,
+  CUADROS_CLINICOS_META,
+  cuadrosConDatosNoVacios
 } from '../catalogos'
+import { parseQuickEntry, QeChip } from '../quickEntryParser'
+import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import { 
   MessageSquare, 
   Video, 
@@ -23,7 +30,12 @@ import {
   FileText,
   UserCheck,
   Lock,
-  ShieldCheck
+  ShieldCheck,
+  Mic,
+  MicOff,
+  Zap,
+  PlusCircle,
+  X
 } from 'lucide-react'
 import { useAuth } from '@/context/AuthContext'
 import { usePermissions } from '@/hooks/usePermissions'
@@ -31,6 +43,7 @@ import { usePermissions } from '@/hooks/usePermissions'
 interface FormConsultaProps {
   consulta: ConsultaOftalmo
   consultaPrevia?: ConsultaOftalmo | null
+  hceConfig?: HceConfigMap
   onChange: (fields: Partial<ConsultaOftalmo>) => void
   onOpenResumenWA: () => void
   onOpenVideosWA: (esp?: boolean) => void
@@ -41,6 +54,7 @@ interface FormConsultaProps {
 export default function FormConsulta({
   consulta,
   consultaPrevia,
+  hceConfig,
   onChange,
   onOpenResumenWA,
   onOpenVideosWA,
@@ -51,6 +65,184 @@ export default function FormConsulta({
   const { profile } = usePermissions()
 
   const isReadOnly = consulta.estado_legal === 'SIGNED' || consulta.estado_legal === 'AMENDED'
+
+  // Estado Carga Rápida y Dictado por Voz (solo en DRAFT)
+  const [qeText, setQeText] = useState('')
+  const [qeChips, setQeChips] = useState<QeChip[]>([])
+  const [qeWarnings, setQeWarnings] = useState<string[]>([])
+  const [dictOn, setDictOn] = useState(false)
+  const [dictInterim, setDictInterim] = useState('')
+  const [iaLoading, setIaLoading] = useState(false)
+  const [iaModal, setIaModal] = useState<{
+    resumen: string
+    cargaTexto: string
+    guardarResumenEnObs: boolean
+    sobrescribirConflictos: boolean
+  } | null>(null)
+  const [addCuadroOpen, setAddCuadroOpen] = useState(false)
+  const recRef = useRef<any>(null)
+
+  const motivosSeleccionados = useMemo<string[]>(() => {
+    if (Array.isArray(consulta.motivos_consulta) && consulta.motivos_consulta.length > 0) {
+      return consulta.motivos_consulta
+    }
+    return consulta.motivo_consulta ? [consulta.motivo_consulta] : []
+  }, [consulta.motivos_consulta, consulta.motivo_consulta])
+
+  // Regla de inmutabilidad: SIGNED/AMENDED o consultas sin cuadros_activos ignoran filtros vigentes de /ajustes
+  const cuadrosVisibles = useMemo<Set<CuadroKey>>(() => {
+    const conDatos = cuadrosConDatosNoVacios(consulta)
+    const activos = consulta.cuadros_activos || []
+    if (isReadOnly || !consulta.cuadros_activos) {
+      return new Set<CuadroKey>(['motivo_observaciones', ...activos, ...conDatos])
+    }
+    return new Set<CuadroKey>(['motivo_observaciones', ...activos, ...conDatos])
+  }, [consulta, isReadOnly])
+
+  const isCuadroVisible = (key: CuadroKey) => cuadrosVisibles.has(key)
+
+  const handleMotivosChange = (nuevosMotivos: string[]) => {
+    if (isReadOnly) return
+    const motivosItems = hceConfig?.motivos?.items || []
+    const unionDefault = new Set<CuadroKey>(['motivo_observaciones', ...cuadrosConDatosNoVacios(consulta)])
+    nuevosMotivos.forEach(mLabel => {
+      const cfg = motivosItems.find(it => it.label.toLowerCase() === mLabel.toLowerCase())
+      if (cfg?.cuadros_default) {
+        cfg.cuadros_default.forEach(k => unionDefault.add(k))
+      }
+    })
+    if (nuevosMotivos.length === 0 && consulta.cuadros_activos) {
+      consulta.cuadros_activos.forEach(k => unionDefault.add(k))
+    }
+    onChange({
+      motivos_consulta: nuevosMotivos,
+      motivo_consulta: nuevosMotivos.join(', '),
+      cuadros_activos: Array.from(unionDefault)
+    })
+  }
+
+  const handleAgregarCuadro = (key: CuadroKey) => {
+    if (isReadOnly) return
+    const next = Array.from(new Set<CuadroKey>([...Array.from(cuadrosVisibles), key]))
+    onChange({ cuadros_activos: next })
+    setAddCuadroOpen(false)
+  }
+
+  const deepMergeNonDestructive = (base: any, patch: any, overwrite: boolean): any => {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return overwrite || base == null || base === '' ? patch : base
+    }
+    const out = { ...(base || {}) }
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        out[k] = deepMergeNonDestructive(out[k], v, overwrite)
+      } else if (overwrite || out[k] == null || out[k] === '') {
+        out[k] = v
+      }
+    }
+    return out
+  }
+
+  const aplicarQuickEntry = (texto: string, overwrite = true, extraObsResumen?: string) => {
+    if (isReadOnly || !texto.trim()) return
+    const parsed = parseQuickEntry(texto)
+    const nextPatch = deepMergeNonDestructive(consulta, parsed.patch, overwrite)
+    if (extraObsResumen) {
+      const prevObs = (nextPatch.observaciones_consulta || '').trim()
+      nextPatch.observaciones_consulta = prevObs ? `${prevObs}\n${extraObsResumen}` : extraObsResumen
+    }
+    const nextCuadros = Array.from(
+      new Set<CuadroKey>([...Array.from(cuadrosVisibles), ...parsed.cuadrosActivados])
+    )
+    onChange({ ...nextPatch, cuadros_activos: nextCuadros })
+    setQeChips(parsed.chips)
+    setQeWarnings(parsed.warnings)
+  }
+
+  const toggleDictado = () => {
+    if (isReadOnly) return
+    if (dictOn) {
+      setDictOn(false)
+      try { recRef.current?.stop() } catch {}
+      return
+    }
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+    if (!SR) {
+      setQeWarnings(['Tu navegador no soporta dictado por voz (usá Chrome o Edge, o escribí directo en Carga Rápida).'])
+      return
+    }
+    const rec = new SR()
+    rec.lang = 'es-AR'
+    rec.continuous = true
+    rec.interimResults = true
+    rec.onresult = (e: any) => {
+      let finals = ''
+      let interim = ''
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const tr = e.results[i][0].transcript
+        if (e.results[i].isFinal) finals += tr + ' '
+        else interim += tr
+      }
+      if (finals.trim()) {
+        setQeText(prev => (prev ? `${prev.trim()} ${finals.trim()}` : finals.trim()))
+      }
+      setDictInterim(interim)
+    }
+    rec.onerror = () => {
+      setDictOn(false)
+      setQeWarnings(['No se pudo acceder al micrófono. Verificá permisos del navegador.'])
+    }
+    rec.onend = () => {
+      setDictOn(false)
+      setDictInterim('')
+    }
+    recRef.current = rec
+    setDictOn(true)
+    try { rec.start() } catch {}
+  }
+
+  const handleResumirConIA = async () => {
+    if (isReadOnly || !qeText.trim() || iaLoading) return
+    setIaLoading(true)
+    setQeWarnings([])
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/dictado-resumir`, {
+        method: 'POST',
+        headers: await getAuthHeaders(),
+        body: JSON.stringify({ texto: qeText })
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = await res.json()
+      setIaModal({
+        resumen: data.resumen || '',
+        cargaTexto: data.carga_rapida_texto || '',
+        guardarResumenEnObs: true,
+        sobrescribirConflictos: false
+      })
+    } catch {
+      setQeWarnings(['El resumen IA no respondió; aplicando parser local directo sobre la transcripción.'])
+      aplicarQuickEntry(qeText, false)
+    } finally {
+      setIaLoading(false)
+    }
+  }
+
+  const diasPostopCalc = useMemo(() => {
+    const fechaCx = consulta.datos_postop?.fecha_cx
+    const fechaVisita = consulta.fecha
+    if (!fechaCx || !fechaVisita) return ''
+    const fCx = new Date(fechaCx)
+    const fV = new Date(fechaVisita)
+    const diff = Math.round((fV.getTime() - fCx.getTime()) / 86400000)
+    if (isNaN(diff)) return ''
+    if (diff === 0) return 'el mismo día'
+    if (diff === 1) return '1 día'
+    if (diff < 0) return 'cirugía posterior (revisar)'
+    if (diff < 30) return `${diff} días`
+    if (diff < 365) return `${diff} días (${(diff / 30.44).toFixed(1)} meses)`
+    return `${diff} días (${(diff / 365.25).toFixed(1)} años)`
+  }, [consulta.datos_postop?.fecha_cx, consulta.fecha])
 
   // Autocompletar profesional si viene vacio (solo en borradores editables)
   useEffect(() => {
@@ -357,6 +549,195 @@ export default function FormConsulta({
         </div>
       )}
 
+      {/* Barra de Carga Rápida + Dictado por Voz (solo en DRAFT) */}
+      {!isReadOnly && (
+        <div className="bg-white border border-[#bfe0e3] rounded-lg p-2.5 shadow-xs space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-black uppercase text-[#0e7c86]">
+              <Zap className="w-3.5 h-3.5" />
+              <span>Carga rápida y dictado</span>
+              <span className="text-[10px] font-normal normal-case text-[#728a99] hidden sm:inline">
+                Ej: &quot;od 20/20 sc pio 14/15 dx: ojo seco&quot;
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 relative">
+              <button
+                type="button"
+                onClick={() => setAddCuadroOpen(o => !o)}
+                className="px-2.5 py-1 text-[11px] font-bold bg-[#f0f7f8] hover:bg-[#e4f3f4] text-[#0e7c86] border border-[#bfe0e3] rounded flex items-center gap-1"
+              >
+                <PlusCircle className="w-3.5 h-3.5" />
+                Agregar cuadro clínico
+              </button>
+              {addCuadroOpen && (
+                <div className="absolute right-0 top-full mt-1 z-50 w-64 bg-white border border-[#dde6ec] rounded-lg shadow-xl p-1.5 max-h-72 overflow-y-auto">
+                  {CUADROS_CLINICOS_META.filter(m => !m.siempreVisible && !isCuadroVisible(m.key)).map(m => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      onClick={() => handleAgregarCuadro(m.key)}
+                      className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-[#e7f4f5] hover:text-[#0a636b] rounded font-medium"
+                    >
+                      + {m.label}
+                    </button>
+                  ))}
+                  {CUADROS_CLINICOS_META.every(m => m.siempreVisible || isCuadroVisible(m.key)) && (
+                    <div className="px-2.5 py-2 text-[11px] text-slate-400">Todos los cuadros ya están visibles</div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <textarea
+              rows={2}
+              value={qeText + (dictInterim ? ` ${dictInterim}` : '')}
+              onChange={e => setQeText(e.target.value)}
+              onKeyDown={e => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault()
+                  aplicarQuickEntry(qeText, true)
+                }
+              }}
+              placeholder="Escribí o dictá valores de AV, Rx, ARM, K, PIO, Paq, BMC, FO, Dx o indicaciones..."
+              className="flex-1 border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none resize-y"
+            />
+            <div className="flex sm:flex-col gap-1.5 sm:w-40 flex-shrink-0">
+              <button
+                type="button"
+                onClick={() => aplicarQuickEntry(qeText, true)}
+                className="flex-1 px-2.5 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold"
+              >
+                Cargar (Ctrl+Enter)
+              </button>
+              <div className="flex gap-1">
+                <button
+                  type="button"
+                  onClick={toggleDictado}
+                  className={`flex-1 px-2 py-1 rounded text-[11px] font-bold border flex items-center justify-center gap-1 ${
+                    dictOn
+                      ? 'bg-red-600 text-white border-red-600 animate-pulse'
+                      : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
+                  }`}
+                >
+                  {dictOn ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                  {dictOn ? 'Detener' : 'Dictar'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!qeText.trim() || iaLoading}
+                  onClick={handleResumirConIA}
+                  className="px-2 py-1 rounded text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50"
+                  title="Resumir dictado con IA y prellenar borrador"
+                >
+                  {iaLoading ? 'IA...' : 'IA'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {(qeChips.length > 0 || qeWarnings.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              {qeChips.map((ch, idx) => (
+                <span
+                  key={`${ch.key}_${idx}`}
+                  className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-semibold"
+                >
+                  ✓ {ch.label}: <strong>{ch.value}</strong>
+                </span>
+              ))}
+              {qeWarnings.map((w, idx) => (
+                <span
+                  key={`w_${idx}`}
+                  className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold"
+                >
+                  ⚠ {w}
+                </span>
+              ))}
+              <button
+                type="button"
+                onClick={() => { setQeChips([]); setQeWarnings([]) }}
+                className="text-[10px] text-slate-400 hover:text-slate-700 ml-1"
+              >
+                ocultar
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modal de confirmación de resumen IA (merge no destructivo) */}
+      {iaModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-[#dde6ec] shadow-2xl max-w-2xl w-full p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between border-b border-[#eef3f6] pb-2">
+              <h3 className="font-black text-sm text-[#16323f]">Confirmar Resumen IA del Dictado</h3>
+              <button type="button" onClick={() => setIaModal(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              <label className="font-bold text-[#728a99] uppercase text-[10px]">Resumen clínico</label>
+              <textarea
+                rows={4}
+                value={iaModal.resumen}
+                onChange={e => setIaModal({ ...iaModal, resumen: e.target.value })}
+                className="w-full border border-[#dde6ec] rounded p-2 text-xs"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="font-bold text-[#728a99] uppercase text-[10px]">Valores canónicos para Carga Rápida</label>
+              <textarea
+                rows={4}
+                value={iaModal.cargaTexto}
+                onChange={e => setIaModal({ ...iaModal, cargaTexto: e.target.value })}
+                className="w-full border border-[#dde6ec] rounded p-2 text-xs font-mono"
+              />
+            </div>
+            <div className="flex flex-wrap gap-4 pt-1">
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={iaModal.guardarResumenEnObs}
+                  onChange={e => setIaModal({ ...iaModal, guardarResumenEnObs: e.target.checked })}
+                  className="accent-[#0e7c86]"
+                />
+                <span>Agregar resumen a Observaciones de la consulta</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={iaModal.sobrescribirConflictos}
+                  onChange={e => setIaModal({ ...iaModal, sobrescribirConflictos: e.target.checked })}
+                  className="accent-[#0e7c86]"
+                />
+                <span>Sobrescribir campos ya cargados en el borrador</span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#eef3f6]">
+              <button type="button" onClick={() => setIaModal(null)} className="px-3 py-1.5 rounded border border-slate-200 font-semibold">
+                Descartar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  aplicarQuickEntry(
+                    iaModal.cargaTexto,
+                    iaModal.sobrescribirConflictos,
+                    iaModal.guardarResumenEnObs ? iaModal.resumen : undefined
+                  )
+                  setIaModal(null)
+                }}
+                className="px-4 py-1.5 rounded bg-[#0e7c86] hover:bg-[#0a636b] text-white font-bold"
+              >
+                Aplicar al borrador
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <fieldset disabled={isReadOnly} className="contents">
       {/* 1. Datos de la consulta (Compacto y Ergonómico) */}
       <div className="bg-white border border-[#dde6ec] rounded-lg p-2.5 shadow-xs space-y-1.5">
@@ -367,18 +748,19 @@ export default function FormConsulta({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-1.5 text-xs items-end">
-          <div className="md:col-span-4">
-            <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">Motivo de consulta</label>
-            <select
-              value={consulta.motivo_consulta || ''}
-              onChange={e => onChange({ motivo_consulta: e.target.value })}
-              className="w-full border border-[#dde6ec] rounded px-2 py-1 bg-white focus:border-[#0e7c86] outline-none text-xs font-semibold"
-            >
-              <option value="">Seleccione motivo...</option>
-              {MOTIVOS.map(m => (
-                <option key={m} value={m}>{m}</option>
-              ))}
-            </select>
+          <div className="md:col-span-5">
+            <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">
+              Motivos de consulta (selección múltiple)
+            </label>
+            <TagSelectorPopover
+              catKey="motivos"
+              configItems={hceConfig?.motivos?.items}
+              values={motivosSeleccionados}
+              onChange={handleMotivosChange}
+              placeholder="elegir motivos de consulta..."
+              label="Motivos de consulta"
+              disabled={isReadOnly}
+            />
           </div>
           <div className="md:col-span-3">
             <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">Evaluada por</label>
@@ -399,7 +781,7 @@ export default function FormConsulta({
               className="w-full border border-[#dde6ec] rounded px-2 py-1 focus:border-[#0e7c86] outline-none text-xs"
             />
           </div>
-          <div className="md:col-span-3">
+          <div className="md:col-span-2">
             <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">Ocupación / hobbies</label>
             <input
               type="text"
@@ -427,9 +809,73 @@ export default function FormConsulta({
       </div>
 
 
+      {/* 1.b Datos de Cirugía (Postop) */}
+      {isCuadroVisible('datos_cirugia_postop') && (
+        <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-xs space-y-2 text-xs">
+          <h2 className="text-xs font-black uppercase text-[#1a7f4b] tracking-wider border-b border-[#eef3f6] pb-1">
+            Datos de Cirugía (Postoperatorio)
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
+            <div className="md:col-span-2">
+              <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Fecha Cirugía</label>
+              <input
+                type="date"
+                value={consulta.datos_postop?.fecha_cx || ''}
+                onChange={e => updateNested('datos_postop', 'fecha_cx', e.target.value)}
+                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs"
+              />
+            </div>
+            <div className="md:col-span-2">
+              <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Postoperatorio</label>
+              <input
+                type="text"
+                readOnly
+                value={diasPostopCalc}
+                className="w-full border border-[#c3e2e4] bg-[#e4f3f4] text-[#0e7c86] font-bold rounded px-2 py-1 text-xs"
+              />
+            </div>
+            <div className="md:col-span-4">
+              <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Cirugía realizada</label>
+              <ComboBuscable
+                value={consulta.datos_postop?.cx_realizada || ''}
+                onChange={val => updateNested('datos_postop', 'cx_realizada', val)}
+                items={hceConfig?.cirugias?.items}
+                fallbackOptions={CIRUGIAS}
+                disabled={isReadOnly}
+                placeholder="elegir cirugía..."
+              />
+            </div>
+            <div className="md:col-span-1">
+              <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Ojo</label>
+              <select
+                value={consulta.datos_postop?.ojo || ''}
+                onChange={e => updateNested('datos_postop', 'ojo', e.target.value)}
+                className="w-full border border-[#dde6ec] rounded px-1.5 py-1 text-xs bg-white"
+              >
+                <option value=""></option>
+                <option value="OD">OD</option>
+                <option value="OI">OI</option>
+                <option value="AO">AO</option>
+              </select>
+            </div>
+            <div className="md:col-span-3">
+              <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Cirujano/a</label>
+              <input
+                type="text"
+                value={consulta.datos_postop?.cirujano || ''}
+                onChange={e => updateNested('datos_postop', 'cirujano', e.target.value)}
+                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* 2. MEDICIONES OBJETIVAS Y AGUDEZA VISUAL */}
+      {(isCuadroVisible('agudeza_visual') || isCuadroVisible('arm_cicloplejia') || isCuadroVisible('queratometria') || isCuadroVisible('presion_intraocular')) && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
                 {/* Agudeza Visual */}
+        {isCuadroVisible('agudeza_visual') && (
         <div className="lg:col-span-5 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs">
           <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider pb-1.5 mb-2 border-b border-[#eef3f6]">
             Agudeza Visual
@@ -553,10 +999,13 @@ export default function FormConsulta({
             </div>
           </div>
         </div>
+        )}
 
+        {(isCuadroVisible('arm_cicloplejia') || isCuadroVisible('queratometria') || isCuadroVisible('presion_intraocular')) && (
         <div className="lg:col-span-7 space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
                     {/* ARM y Cicloplejia */}
+        {isCuadroVisible('arm_cicloplejia') && (
         <div className="md:col-span-5 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm">
           <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider pb-1 mb-2 border-b border-[#eef3f6]">
             ARM y Cicloplejia
@@ -603,8 +1052,10 @@ export default function FormConsulta({
             </tbody>
           </table>
         </div>
+        )}
 
         {/* Queratometría */}
+        {isCuadroVisible('queratometria') && (
         <div className="md:col-span-4 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm">
           <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider pb-1 mb-2 border-b border-[#eef3f6]">
             Queratometría
@@ -672,8 +1123,10 @@ export default function FormConsulta({
             </tbody>
           </table>
         </div>
+        )}
 
         {/* PIO y Paquimetría */}
+        {isCuadroVisible('presion_intraocular') && (
         <div className="md:col-span-3 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm">
           <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider pb-1 mb-2 border-b border-[#eef3f6]">
             PIO y Paquimetría
@@ -750,13 +1203,17 @@ export default function FormConsulta({
             />
           </div>
         </div>
+        )}
 
           </div>
         </div>
+        )}
       </div>
+      )}
       </fieldset>
 
       {/* 3. REFRACCION SUBJETIVA */}
+      {(isCuadroVisible('refraccion') || isCuadroVisible('lentes_anteriores')) && (
       <div className="grid grid-cols-1 gap-3">
         <div className="w-full bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs">
           <fieldset disabled={isReadOnly} className="contents">
@@ -894,6 +1351,7 @@ export default function FormConsulta({
 
           <fieldset disabled={isReadOnly} className="contents">
           {/* Lentes anteriores y Estabilidad */}
+          {isCuadroVisible('lentes_anteriores') && (
           <div className="pt-2 border-t border-[#eef3f6]">
             <div className="text-[9.5px] uppercase font-extrabold text-[#728a99] mb-1">
               Lentes Anteriores y Estabilidad
@@ -915,16 +1373,14 @@ export default function FormConsulta({
               </div>
               <div>
                 <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Cuánto los usa</label>
-                <select
+                <ComboBuscable
                   value={consulta.lentes_anteriores?.uso || ''}
-                  onChange={e => updateNested('lentes_anteriores', 'uso', e.target.value)}
-                  className="w-full border border-[#dde6ec] rounded px-2 py-1 bg-white text-xs"
-                >
-                  <option value=""></option>
-                  {USO_LENTES.map(u => (
-                    <option key={u}>{u}</option>
-                  ))}
-                </select>
+                  onChange={val => updateNested('lentes_anteriores', 'uso', val)}
+                  items={hceConfig?.uso_lentes?.items}
+                  fallbackOptions={USO_LENTES}
+                  disabled={isReadOnly}
+                  placeholder="elegir uso..."
+                />
               </div>
               <div>
                 <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Estabilidad refractiva</label>
@@ -948,13 +1404,16 @@ export default function FormConsulta({
               </div>
             </div>
           </div>
+          )}
           </fieldset>
         </div>
 
       </div>
+      )}
 
       <fieldset disabled={isReadOnly} className="contents">
       {/* Barra de Cabecera Examen Físico Ocular + Macro Normal AO */}
+      {(isCuadroVisible('superficie_ocular') || isCuadroVisible('biomicroscopia') || isCuadroVisible('fondo_ojo')) && (
       <div className="bg-white border border-[#dde6ec] rounded-lg px-3 py-2 shadow-sm flex items-center justify-between">
         <div className="flex items-center gap-2">
           <span className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
@@ -974,10 +1433,13 @@ export default function FormConsulta({
           Cargar Examen Normal AO
         </button>
       </div>
+      )}
 
       {/* Examen ocular: Superficie Ocular, Biomicroscopía, Fondo de Ojo */}
+      {(isCuadroVisible('superficie_ocular') || isCuadroVisible('biomicroscopia') || isCuadroVisible('fondo_ojo')) && (
       <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
         {/* Superficie Ocular */}
+        {isCuadroVisible('superficie_ocular') && (
         <div className="md:col-span-4 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm">
           <div className="flex items-center justify-between pb-1 mb-2 border-b border-[#eef3f6]">
             <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
@@ -1095,8 +1557,10 @@ export default function FormConsulta({
             </div>
           </div>
         </div>
+        )}
 
         {/* Biomicroscopía (BMC) */}
+        {isCuadroVisible('biomicroscopia') && (
         <div className="md:col-span-4 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm">
           <div className="flex items-center justify-between pb-1 mb-2 border-b border-[#eef3f6]">
             <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
@@ -1188,8 +1652,10 @@ export default function FormConsulta({
             </div>
           </div>
         </div>
+        )}
 
         {/* Fondo de Ojo (FO) */}
+        {isCuadroVisible('fondo_ojo') && (
         <div className="md:col-span-4 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm">
           <div className="flex items-center justify-between pb-1 mb-2 border-b border-[#eef3f6]">
             <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
@@ -1240,10 +1706,217 @@ export default function FormConsulta({
             </div>
           )}
         </div>
+        )}
       </div>
+      )}
       </fieldset>
 
+      {/* 3.b Lentes de Contacto y Alineación / Sensoriomotor */}
+      {(isCuadroVisible('lentes_contacto') || isCuadroVisible('examen_sensoriomotor')) && (
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+          {isCuadroVisible('lentes_contacto') && (
+            <div className="md:col-span-6 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm space-y-2">
+              <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider border-b border-[#eef3f6] pb-1">
+                Lentes de Contacto
+              </h2>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Usa LC</label>
+                  <select
+                    value={consulta.lentes_contacto?.usa || ''}
+                    disabled={isReadOnly}
+                    onChange={e => updateNested('lentes_contacto', 'usa', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white"
+                  >
+                    <option value=""></option>
+                    <option>No</option>
+                    <option>Sí, todo el tiempo</option>
+                    <option>Sí, esporádicamente</option>
+                    <option>Usó y abandonó</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Tipo</label>
+                  <select
+                    value={consulta.lentes_contacto?.tipo || ''}
+                    disabled={isReadOnly}
+                    onChange={e => updateNested('lentes_contacto', 'tipo', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white"
+                  >
+                    <option value=""></option>
+                    <option>Blando esférico</option>
+                    <option>Blando tórico</option>
+                    <option>Blando multifocal</option>
+                    <option>RGP</option>
+                    <option>Esclerales</option>
+                    <option>Híbridas</option>
+                    <option>Ortoqueratología</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Tolerancia</label>
+                  <select
+                    value={consulta.lentes_contacto?.tolerancia || ''}
+                    disabled={isReadOnly}
+                    onChange={e => updateNested('lentes_contacto', 'tolerancia', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white"
+                  >
+                    <option value=""></option>
+                    <option>Buena</option>
+                    <option>Regular</option>
+                    <option>Intolerancia</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isCuadroVisible('examen_sensoriomotor') && (
+            <div className="md:col-span-6 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm space-y-2">
+              <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider border-b border-[#eef3f6] pb-1">
+                Alineación y Sensoriomotor
+              </h2>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Ojo dominante</label>
+                  <select
+                    value={consulta.examen_sensoriomotor?.dominante || ''}
+                    disabled={isReadOnly}
+                    onChange={e => updateNested('examen_sensoriomotor', 'dominante', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white"
+                  >
+                    <option value=""></option>
+                    <option>OD</option>
+                    <option>OI</option>
+                    <option>No definido</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Alineación</label>
+                  <input
+                    type="text"
+                    disabled={isReadOnly}
+                    placeholder="Ortoforia / Cover test..."
+                    value={consulta.examen_sensoriomotor?.alineacion || ''}
+                    onChange={e => updateNested('examen_sensoriomotor', 'alineacion', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Estereopsis / PPC</label>
+                  <input
+                    type="text"
+                    disabled={isReadOnly}
+                    placeholder="Titmus / Lang / PPC..."
+                    value={consulta.examen_sensoriomotor?.estereopsis || ''}
+                    onChange={e => updateNested('examen_sensoriomotor', 'estereopsis', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 3.c Complicaciones y Satisfacción (Postop) */}
+      {(isCuadroVisible('complicaciones_postop') || isCuadroVisible('satisfaccion_postop')) && (
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs">
+          {isCuadroVisible('complicaciones_postop') && (
+            <div className="md:col-span-6 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm space-y-2">
+              <h2 className="text-xs font-black uppercase text-[#1a7f4b] tracking-wider border-b border-[#eef3f6] pb-1">
+                Complicaciones Postoperatorias
+              </h2>
+              <TagSelectorPopover
+                catKey="complic"
+                configItems={hceConfig?.complic?.items}
+                values={consulta.datos_postop?.complicaciones || []}
+                onChange={tags => updateNested('datos_postop', 'complicaciones', tags)}
+                placeholder="agregar complicaciones..."
+                label="Complicaciones"
+                disabled={isReadOnly}
+              />
+              <input
+                type="text"
+                disabled={isReadOnly}
+                placeholder="Detalle / conducta tomada..."
+                value={consulta.datos_postop?.complic_detalle || ''}
+                onChange={e => updateNested('datos_postop', 'complic_detalle', e.target.value)}
+                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs"
+              />
+            </div>
+          )}
+
+          {isCuadroVisible('satisfaccion_postop') && (
+            <div className="md:col-span-6 bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm space-y-2">
+              <h2 className="text-xs font-black uppercase text-[#1a7f4b] tracking-wider border-b border-[#eef3f6] pb-1">
+                Satisfacción y Evolución Postop
+              </h2>
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Satisfacción</label>
+                  <select
+                    value={consulta.datos_postop?.satisfaccion || ''}
+                    disabled={isReadOnly}
+                    onChange={e => updateNested('datos_postop', 'satisfaccion', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white"
+                  >
+                    <option value=""></option>
+                    <option>Muy satisfecho</option>
+                    <option>Satisfecho</option>
+                    <option>Neutral</option>
+                    <option>Insatisfecho</option>
+                    <option>Muy insatisfecho</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Síntomas</label>
+                  <select
+                    value={consulta.datos_postop?.sintomas || ''}
+                    disabled={isReadOnly}
+                    onChange={e => updateNested('datos_postop', 'sintomas', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white"
+                  >
+                    <option value=""></option>
+                    <option>Sin síntomas</option>
+                    <option>Halos / glare</option>
+                    <option>Ojo seco</option>
+                    <option>Fluctuación visual</option>
+                    <option>Dolor / molestia</option>
+                    <option>Visión borrosa</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Evolución</label>
+                  <select
+                    value={consulta.datos_postop?.evolucion || ''}
+                    disabled={isReadOnly}
+                    onChange={e => updateNested('datos_postop', 'evolucion', e.target.value)}
+                    className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs bg-white"
+                  >
+                    <option value=""></option>
+                    <option>Favorable</option>
+                    <option>Lenta pero favorable</option>
+                    <option>Estacionaria</option>
+                    <option>Desfavorable</option>
+                  </select>
+                </div>
+              </div>
+              <input
+                type="text"
+                disabled={isReadOnly}
+                placeholder="Comentario del paciente..."
+                value={consulta.datos_postop?.comentario_paciente || ''}
+                onChange={e => updateNested('datos_postop', 'comentario_paciente', e.target.value)}
+                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs"
+              />
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 4. Conducta, Plan, Comunicación al Paciente y Asesoramiento */}
+      {isCuadroVisible('conducta') && (
       <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs">
         <fieldset disabled={isReadOnly} className="contents">
         <div className="flex items-center justify-between pb-1.5 mb-2 border-b border-[#eef3f6]">
@@ -1266,12 +1939,13 @@ export default function FormConsulta({
             <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">
               Diagnóstico Presuntivo
             </label>
-            <input
-              type="text"
-              placeholder="si lo dejás vacío usa los antecedentes oculares"
+            <ComboBuscable
               value={consulta.conducta?.dx_presuntivo || ''}
-              onChange={e => updateNested('conducta', 'dx_presuntivo', e.target.value)}
-              className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none font-semibold text-[#16323f]"
+              onChange={val => updateNested('conducta', 'dx_presuntivo', val)}
+              items={hceConfig?.diagnosticos_presuntivos?.items}
+              fallbackOptions={DX_COMUNES}
+              disabled={isReadOnly}
+              placeholder="elegí de la lista o escribí (si queda vacío usa antecedentes oculares)..."
             />
           </div>
 
@@ -1281,16 +1955,14 @@ export default function FormConsulta({
                 AO
               </span>
               <div className="flex-1">
-                <select
+                <ComboBuscable
                   value={consulta.conducta?.plan_cx || ''}
-                  onChange={e => updateNested('conducta', 'plan_cx', e.target.value)}
-                  className="w-full border border-[#dde6ec] rounded px-2 py-1.5 bg-white text-xs font-bold text-[#0e7c86]"
-                >
-                  <option value="">Seleccione conducta...</option>
-                  {CONDUCTAS.map(c => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
+                  onChange={val => updateNested('conducta', 'plan_cx', val)}
+                  items={hceConfig?.conductas?.items}
+                  fallbackOptions={CONDUCTAS}
+                  disabled={isReadOnly}
+                  placeholder="Seleccione conducta..."
+                />
               </div>
             </div>
           ) : (
@@ -1299,31 +1971,31 @@ export default function FormConsulta({
                 <span className="text-[10px] font-extrabold px-2 py-1 rounded bg-[#e4f3f4] text-[#0e7c86] border border-[#c3e2e4]">
                   OD
                 </span>
-                <select
-                  value={consulta.conducta?.plan_cx || ''}
-                  onChange={e => updateNested('conducta', 'plan_cx', e.target.value)}
-                  className="flex-1 border border-[#dde6ec] rounded px-2 py-1.5 bg-white text-xs font-bold text-[#0e7c86]"
-                >
-                  <option value="">Conducta Ojo Derecho...</option>
-                  {CONDUCTAS.map(c => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
+                <div className="flex-1">
+                  <ComboBuscable
+                    value={consulta.conducta?.plan_cx || ''}
+                    onChange={val => updateNested('conducta', 'plan_cx', val)}
+                    items={hceConfig?.conductas?.items}
+                    fallbackOptions={CONDUCTAS}
+                    disabled={isReadOnly}
+                    placeholder="Conducta Ojo Derecho..."
+                  />
+                </div>
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-[10px] font-extrabold px-2 py-1 rounded bg-[#e4f3f4] text-[#0e7c86] border border-[#c3e2e4]">
                   OI
                 </span>
-                <select
-                  value={consulta.conducta?.plan_cx2 || ''}
-                  onChange={e => updateNested('conducta', 'plan_cx2', e.target.value)}
-                  className="flex-1 border border-[#dde6ec] rounded px-2 py-1.5 bg-white text-xs font-bold text-[#0e7c86]"
-                >
-                  <option value="">Conducta Ojo Izquierdo...</option>
-                  {CONDUCTAS.map(c => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
+                <div className="flex-1">
+                  <ComboBuscable
+                    value={consulta.conducta?.plan_cx2 || ''}
+                    onChange={val => updateNested('conducta', 'plan_cx2', val)}
+                    items={hceConfig?.conductas?.items}
+                    fallbackOptions={CONDUCTAS}
+                    disabled={isReadOnly}
+                    placeholder="Conducta Ojo Izquierdo..."
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -1334,10 +2006,12 @@ export default function FormConsulta({
             </label>
             <TagSelectorPopover
               catKey="explico"
+              configItems={hceConfig?.explico?.items}
               values={consulta.conducta?.explico || []}
               onChange={tags => updateNested('conducta', 'explico', tags)}
               placeholder="agregar temas conversados con el paciente..."
               label="Temas conversados"
+              disabled={isReadOnly}
             />
           </div>
 
@@ -1375,10 +2049,12 @@ export default function FormConsulta({
             </div>
             <TagSelectorPopover
               catKey="valores"
+              configItems={hceConfig?.valores?.items}
               values={consulta.conducta?.valores_pasar || []}
               onChange={tags => updateNested('conducta', 'valores_pasar', tags)}
               placeholder="seleccionar opciones para cotización en asesoría..."
               label="Valores a pasar"
+              disabled={isReadOnly}
             />
           </div>
           </fieldset>
@@ -1444,6 +2120,7 @@ export default function FormConsulta({
           </div>
         </div>
       </div>
+      )}
     </div>
   )
 }

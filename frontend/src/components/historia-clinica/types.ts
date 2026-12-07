@@ -131,6 +131,65 @@ export interface DatosPostopData {
   comentario_paciente?: string
 }
 
+export type CuadroKey =
+  | 'motivo_observaciones'
+  | 'datos_cirugia_postop'
+  | 'complicaciones_postop'
+  | 'satisfaccion_postop'
+  | 'agudeza_visual'
+  | 'refraccion'
+  | 'lentes_anteriores'
+  | 'arm_cicloplejia'
+  | 'queratometria'
+  | 'presion_intraocular'
+  | 'lentes_contacto'
+  | 'examen_sensoriomotor'
+  | 'superficie_ocular'
+  | 'biomicroscopia'
+  | 'fondo_ojo'
+  | 'conducta'
+
+export type HceClaveCatalogo =
+  | 'motivos'
+  | 'diagnosticos_presuntivos'
+  | 'conductas'
+  | 'antOc'
+  | 'antGr'
+  | 'medic'
+  | 'complic'
+  | 'explico'
+  | 'valores'
+  | 'cirugias'
+  | 'uso_lentes'
+  | 'catarata'
+
+export interface HceCatalogoItem {
+  id: string
+  label: string
+  grupo?: string
+  alerta?: boolean
+  activo: boolean
+  orden: number
+  cuadros_default?: CuadroKey[]
+}
+
+export type HceConfigMap = Partial<Record<HceClaveCatalogo, {
+  items: HceCatalogoItem[]
+  updated_at?: string | null
+}>>
+
+export interface NotaInternaHce {
+  id: string
+  paciente_id: string
+  consulta_id?: string | null
+  profesional_user_id?: string | null
+  profesional_nombre: string
+  texto: string
+  anula_nota_id?: string | null
+  created_at: string
+  legacy?: boolean
+}
+
 export interface ConsultaOftalmo {
   id: string
   historia_id?: string
@@ -139,6 +198,8 @@ export interface ConsultaOftalmo {
   fecha: string
   profesional_nombre?: string
   motivo_consulta?: string
+  motivos_consulta?: string[]
+  cuadros_activos?: CuadroKey[]
   derivado_por?: string
   ocupacion?: string
   observaciones_consulta?: string
@@ -171,9 +232,11 @@ export interface ConsultaOftalmo {
   profesional_matricula?: string | null
   signed_at?: string | null
   signature_sha256?: string | null
+  signature_version?: number
   geclisa_sync_status?: string | null
   enmiendas?: EnmiendaConsulta[]
   created_at?: string
+  updated_at?: string
 }
 
 export interface EnmiendaConsulta {

@@ -222,17 +222,160 @@ export function txtConducta(c?: string): string {
 }
 
 export const MOTIVOS = [
-  'Quiere liberarse de los lentes',
+  'Control de rutina',
   'Control',
-  'Quiere operarse de cataratas',
-  'Presbicia',
+  'Control anual',
+  'Control de presión ocular / glaucoma',
+  'Control de diabetes (fondo de ojo)',
   'Control de queratocono',
-  'Disminución de agudeza visual',
+  'Control de cataratas',
+  'Control postoperatorio',
+  'Control pediátrico',
+  'Desviación ocular / estrabismo',
+  'Quiere liberarse de los lentes',
+  'Quiere operarse de cataratas',
   'Quiere operarse de queratocono',
+  'Presbicia',
+  'Disminución de agudeza visual',
+  'Ojo seco / ardor / lagrimeo',
   'Segunda opinión',
   'Le dijeron que tiene queratocono',
   'Quiere mejorar su visión'
 ]
+
+export const DX_COMUNES = [
+  'Ametropía', 'Miopía', 'Hipermetropía', 'Astigmatismo', 'Astigmatismo miópico',
+  'Presbicia', 'Ojo seco', 'Blefaritis', 'Disfunción de glándulas de Meibomio',
+  'Conjuntivitis alérgica', 'Queratocono', 'Sospecha de queratocono',
+  'Distrofia de Fuchs', 'Catarata', 'Pseudofaquia', 'Opacidad de cápsula posterior',
+  'Glaucoma', 'Hipertensión ocular', 'Retinopatía diabética', 'DMAE', 'Examen normal'
+]
+
+import type { CuadroKey, HceClaveCatalogo, HceConfigMap, HceCatalogoItem, ConsultaOftalmo } from './types'
+
+export interface CuadroMeta {
+  key: CuadroKey
+  label: string
+  siempreVisible?: boolean
+  esPostop?: boolean
+}
+
+export const CUADROS_CLINICOS_META: CuadroMeta[] = [
+  { key: 'motivo_observaciones', label: 'Motivo de consulta y observaciones', siempreVisible: true },
+  { key: 'datos_cirugia_postop', label: 'Datos de cirugía (Postop)', esPostop: true },
+  { key: 'agudeza_visual', label: 'Agudeza visual (Lejos y Cerca)' },
+  { key: 'refraccion', label: 'Refracción subjetiva' },
+  { key: 'lentes_anteriores', label: 'Lentes anteriores' },
+  { key: 'arm_cicloplejia', label: 'ARM y cicloplejía' },
+  { key: 'queratometria', label: 'Queratometría' },
+  { key: 'presion_intraocular', label: 'PIO y paquimetría' },
+  { key: 'superficie_ocular', label: 'Superficie ocular' },
+  { key: 'biomicroscopia', label: 'Biomicroscopía' },
+  { key: 'fondo_ojo', label: 'Fondo de ojo' },
+  { key: 'lentes_contacto', label: 'Lentes de contacto' },
+  { key: 'examen_sensoriomotor', label: 'Alineación y sensoriomotor' },
+  { key: 'complicaciones_postop', label: 'Complicaciones postoperatorias', esPostop: true },
+  { key: 'satisfaccion_postop', label: 'Satisfacción y evolución (Postop)', esPostop: true },
+  { key: 'conducta', label: 'Diagnóstico, conducta e indicaciones' }
+]
+
+const hasVal = (v: unknown): boolean => {
+  if (v == null) return false
+  if (typeof v === 'string') return v.trim().length > 0
+  if (typeof v === 'number') return true
+  if (typeof v === 'boolean') return v
+  if (Array.isArray(v)) return v.some(hasVal)
+  if (typeof v === 'object') return Object.values(v as Record<string, unknown>).some(hasVal)
+  return false
+}
+
+export function cuadrosConDatosNoVacios(c: Partial<ConsultaOftalmo> | null | undefined): CuadroKey[] {
+  if (!c) return ['motivo_observaciones']
+  const out: CuadroKey[] = ['motivo_observaciones']
+  const pop = c.datos_postop
+  if (pop && (hasVal(pop.fecha_cx) || hasVal(pop.cx_realizada) || hasVal(pop.cirujano) || hasVal(pop.ojo))) {
+    out.push('datos_cirugia_postop')
+  }
+  if (pop && (hasVal(pop.complicaciones) || hasVal(pop.complic_detalle))) {
+    out.push('complicaciones_postop')
+  }
+  if (pop && (hasVal(pop.satisfaccion) || hasVal(pop.sintomas) || hasVal(pop.evolucion) || hasVal(pop.comentario_paciente))) {
+    out.push('satisfaccion_postop')
+  }
+  if (hasVal(c.agudeza_visual)) out.push('agudeza_visual')
+  if (hasVal(c.refraccion) || hasVal(c.estabilidad_refractiva)) out.push('refraccion')
+  if (hasVal(c.lentes_anteriores)) out.push('lentes_anteriores')
+  if (hasVal(c.arm_cicloplejia)) out.push('arm_cicloplejia')
+  if (hasVal(c.queratometria)) out.push('queratometria')
+  if (hasVal(c.presion_intraocular)) out.push('presion_intraocular')
+  if (hasVal(c.lentes_contacto)) out.push('lentes_contacto')
+  if (hasVal(c.examen_sensoriomotor)) out.push('examen_sensoriomotor')
+  if (hasVal(c.superficie_ocular)) out.push('superficie_ocular')
+  if (hasVal(c.biomicroscopia)) out.push('biomicroscopia')
+  if (hasVal(c.fondo_ojo)) out.push('fondo_ojo')
+  if (hasVal(c.conducta) || hasVal(c.indicaciones_texto) || hasVal(c.proximo_control)) out.push('conducta')
+  return out
+}
+
+const toItems = (arr: string[], prefix: string): HceCatalogoItem[] =>
+  arr.map((label, idx) => ({ id: `${prefix}_${idx + 1}`, label, activo: true, orden: idx + 1 }))
+
+const catGroupToItems = (catKey: string): HceCatalogoItem[] => {
+  const g = CAT[catKey]?.grupos || {}
+  const list: HceCatalogoItem[] = []
+  let orden = 1
+  for (const [grupo, entries] of Object.entries(g)) {
+    for (const entry of entries) {
+      const label = Array.isArray(entry) ? entry[0] : entry
+      const alerta = Array.isArray(entry) && entry[1] === 1
+      list.push({ id: `${catKey}_${orden}`, label, grupo, alerta, activo: true, orden })
+      orden++
+    }
+  }
+  return list
+}
+
+export const DEFAULT_CUADROS_GENERAL: CuadroKey[] = [
+  'agudeza_visual', 'refraccion', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo', 'conducta'
+]
+
+export const DEFAULT_CUADROS_POSTOP: CuadroKey[] = [
+  'datos_cirugia_postop', 'agudeza_visual', 'refraccion', 'queratometria', 'presion_intraocular',
+  'biomicroscopia', 'fondo_ojo', 'complicaciones_postop', 'satisfaccion_postop', 'conducta'
+]
+
+export function buildFallbackHceConfig(): HceConfigMap {
+  const motivosItems: HceCatalogoItem[] = MOTIVOS.map((label, idx) => ({
+    id: `mot_fb_${idx + 1}`,
+    label,
+    activo: true,
+    orden: idx + 1,
+    cuadros_default: label === 'Control postoperatorio'
+      ? DEFAULT_CUADROS_POSTOP
+      : label === 'Control pediátrico'
+      ? ['agudeza_visual', 'refraccion', 'arm_cicloplejia', 'examen_sensoriomotor', 'biomicroscopia', 'fondo_ojo', 'conducta']
+      : DEFAULT_CUADROS_GENERAL
+  }))
+  const map: Record<HceClaveCatalogo, HceCatalogoItem[]> = {
+    motivos: motivosItems,
+    diagnosticos_presuntivos: toItems(DX_COMUNES, 'dx_fb'),
+    conductas: toItems(CONDUCTAS, 'cond_fb'),
+    antOc: catGroupToItems('antOc'),
+    antGr: catGroupToItems('antGr'),
+    medic: catGroupToItems('medic'),
+    complic: catGroupToItems('complic'),
+    explico: catGroupToItems('explico'),
+    valores: catGroupToItems('valores'),
+    cirugias: toItems(CIRUGIAS, 'cx_fb'),
+    uso_lentes: toItems(USO_LENTES, 'ul_fb'),
+    catarata: toItems(CATARATA, 'cat_fb')
+  }
+  const out: HceConfigMap = {}
+  for (const [k, items] of Object.entries(map)) {
+    out[k as HceClaveCatalogo] = { items, updated_at: null }
+  }
+  return out
+}
 
 export const USO_LENTES = [
   'Todo el día',

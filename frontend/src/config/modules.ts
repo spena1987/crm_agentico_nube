@@ -219,6 +219,8 @@ export const SYSTEM_MODULES: ModuleDefinition[] = [
       { code: 'ver_clinica', label: 'Ver Perfil del Centro Médico', description: 'Consultar datos y membrete de la institución' },
       { code: 'ver_estudios_oftalmologicos', label: 'Ver Estudios Oftalmológicos', description: 'Consultar etiquetas de estudios, carátula y parámetros operativos' },
       { code: 'editar_estudios_oftalmologicos', label: 'Editar Estudios Oftalmológicos', description: 'Crear, ordenar, habilitar/deshabilitar etiquetas y modificar parámetros de estudios' },
+      { code: 'ver_config_hce', label: 'Ver Configuración de Historia Clínica', description: 'Consultar listas desplegables y cuadros predeterminados por motivo de consulta' },
+      { code: 'editar_config_hce', label: 'Editar Configuración de Historia Clínica', description: 'Administrar listas desplegables y cuadros de evolución de toda la clínica' },
       { code: 'ver_plantilla_presupuesto', label: 'Ver Diseñador de Presupuestos', description: 'Consultar y diseñar plantillas PDF de presupuestos' },
       { code: 'ver_whatsapp', label: 'Ver WhatsApp & Gateway', description: 'Consultar estado de sincronización y sesión Meta' },
       { code: 'ver_plantillas_whatsapp', label: 'Ver Plantillas WhatsApp (Meta)', description: 'Consultar y diseñar plantillas oficiales de WhatsApp' },
