@@ -350,12 +350,14 @@ export default function ModalHistoriaClinica({
             })
           })
 
+          let consOk = true
           if (currentConsulta && !isConsultaInmutable) {
             const resCons = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/consultas`, {
               method: 'POST',
               headers: authHeaders,
               body: JSON.stringify(currentConsulta)
             })
+            consOk = resCons.ok
             if (resCons.ok) {
               const raw = await resCons.json()
               const saved = raw?.consulta || raw
@@ -365,7 +367,7 @@ export default function ModalHistoriaClinica({
               }
             }
           }
-          if (resAntecedentes.ok) {
+          if (resAntecedentes.ok && consOk) {
             guardadoBackend = true
           }
         } catch (backendSaveErr) {
@@ -513,7 +515,43 @@ export default function ModalHistoriaClinica({
     }
   }
 
+  const ensureConsultaSaved = async (
+    activeCons: ConsultaOftalmo,
+    authHeaders: HeadersInit
+  ): Promise<{ ok: boolean; id: string; error?: string }> => {
+    if (!paciente?.id) {
+      return { ok: false, id: activeCons.id, error: 'Paciente no identificado.' }
+    }
+    try {
+      const saveRes = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/consultas`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify(activeCons)
+      })
+      const raw = await saveRes.json().catch(() => ({}))
+      if (!saveRes.ok) {
+        const errDetail = raw?.detail || raw?.error || `HTTP ${saveRes.status}`
+        return { ok: false, id: activeCons.id, error: errDetail }
+      }
+      const saved = raw?.consulta || raw
+      const resolvedId = saved?.id || activeCons.id
+      if (saved?.id) {
+        setConsultas(prev => prev.map(c => c.id === activeCons.id ? { ...c, ...saved, id: resolvedId } : c))
+        if (resolvedId !== activeCons.id) {
+          setConsultaActivaId(resolvedId)
+        }
+      }
+      return { ok: true, id: resolvedId }
+    } catch (e: any) {
+      return { ok: false, id: activeCons.id, error: e?.message || 'Error de red al guardar la evolución.' }
+    }
+  }
+
   const handleSincronizarGeclisa = async (consultaId: string) => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current)
+      saveTimeoutRef.current = null
+    }
     setSincronizandoGeclisa(true)
     try {
       const authHeaders = await getAuthHeaders()
@@ -522,24 +560,12 @@ export default function ModalHistoriaClinica({
       let targetId = consultaId
       const isSignedOrAmended = activeCons?.estado_legal === 'SIGNED' || activeCons?.estado_legal === 'AMENDED'
       if (activeCons && paciente?.id && !isSignedOrAmended) {
-        try {
-          const saveRes = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/consultas`, {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify(activeCons)
-          })
-          if (saveRes.ok) {
-            const raw = await saveRes.json()
-            const saved = raw?.consulta || raw
-            if (saved?.id && saved.id !== consultaId) {
-              targetId = saved.id
-              setConsultas(prev => prev.map(c => c.id === activeCons.id ? { ...c, id: saved.id } : c))
-              setConsultaActivaId(saved.id)
-            }
-          }
-        } catch (e) {
-          console.warn('Error asegurando guardado previo a sincronización:', e)
+        const saveCheck = await ensureConsultaSaved(activeCons, authHeaders)
+        if (!saveCheck.ok) {
+          alert(`No se pudo guardar la evolución antes de sincronizar: ${saveCheck.error}`)
+          return
         }
+        targetId = saveCheck.id
       }
 
       // 2. Ejecutar la sincronización con Geclisa
@@ -581,31 +607,23 @@ export default function ModalHistoriaClinica({
       alert('Seleccioná al menos un motivo de consulta antes de firmar la evolución.')
       return
     }
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current)
+      saveTimeoutRef.current = null
+    }
     setFirmandoConsulta(true)
     try {
       const authHeaders = await getAuthHeaders()
-      // 1. Guardar primero si es borrador y hubo cambios
+      // 1. Guardar primero si es borrador y validar que se haya persistido en la BD
       const activeCons = consultas.find(c => c.id === consultaId)
       let targetId = consultaId
       if (activeCons && paciente?.id && activeCons.estado_legal !== 'SIGNED' && activeCons.estado_legal !== 'AMENDED') {
-        try {
-          const saveRes = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/consultas`, {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify(activeCons)
-          })
-          if (saveRes.ok) {
-            const saved = await saveRes.json()
-            const sData = saved?.consulta || saved
-            if (sData?.id && sData.id !== consultaId) {
-              targetId = sData.id
-              setConsultas(prev => prev.map(c => c.id === activeCons.id ? { ...c, id: sData.id } : c))
-              setConsultaActivaId(sData.id)
-            }
-          }
-        } catch (e) {
-          console.warn('Aviso guardado previo al firmado:', e)
+        const saveCheck = await ensureConsultaSaved(activeCons, authHeaders)
+        if (!saveCheck.ok) {
+          alert(`No se pudo guardar el borrador antes de firmar: ${saveCheck.error}`)
+          return
         }
+        targetId = saveCheck.id
       }
 
       // 2. Ejecutar firmado electrónico e inyección unificada en Geclisa
