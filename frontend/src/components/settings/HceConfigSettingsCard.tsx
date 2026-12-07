@@ -189,11 +189,27 @@ export default function HceConfigSettingsCard() {
 
   const toggleCuadroEnMotivo = (cuadroKey: CuadroKey) => {
     if (!canEdit || !motivoActivoObj) return
-    const curr = new Set<CuadroKey>(motivoActivoObj.cuadros_default || [])
-    if (curr.has(cuadroKey)) curr.delete(cuadroKey)
-    else curr.add(cuadroKey)
+    const currList = [...(motivoActivoObj.cuadros_default || [])]
+    const nextList = currList.includes(cuadroKey)
+      ? currList.filter(k => k !== cuadroKey)
+      : [...currList, cuadroKey]
     const updatedMotivos = motivosItems.map(m =>
-      m.id === motivoActivoObj.id ? { ...m, cuadros_default: Array.from(curr) } : m
+      m.id === motivoActivoObj.id ? { ...m, cuadros_default: nextList } : m
+    )
+    updateLocalItems('motivos', updatedMotivos)
+  }
+
+  const moveCuadroEnMotivo = (cuadroKey: CuadroKey, dir: -1 | 1) => {
+    if (!canEdit || !motivoActivoObj) return
+    const currList = [...(motivoActivoObj.cuadros_default || [])]
+    const idx = currList.indexOf(cuadroKey)
+    if (idx < 0) return
+    const targetIdx = idx + dir
+    if (targetIdx < 0 || targetIdx >= currList.length) return
+    const [moved] = currList.splice(idx, 1)
+    currList.splice(targetIdx, 0, moved)
+    const updatedMotivos = motivosItems.map(m =>
+      m.id === motivoActivoObj.id ? { ...m, cuadros_default: currList } : m
     )
     updateLocalItems('motivos', updatedMotivos)
   }
@@ -461,39 +477,96 @@ export default function HceConfigSettingsCard() {
             })}
           </div>
 
-          {/* Matriz de cuadros predeterminados para el motivo */}
-          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          {/* Matriz ordenada de cuadros predeterminados para el motivo */}
+          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 space-y-4">
             {motivoActivoObj ? (
               <>
                 <div>
                   <h3 className="text-sm font-extrabold text-slate-800">{motivoActivoObj.label}</h3>
                   <p className="text-xs text-slate-500">
-                    Marcá los cuadros clínicos que deben desplegarse automáticamente al elegir este motivo.
+                    Habilitá y ordená los cuadros clínicos que se muestran al elegir este motivo (Consulta Médica siempre va primero).
                   </p>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {CUADROS_CLINICOS_META.filter(c => !c.siempreVisible).map(c => {
-                    const checked = (motivoActivoObj.cuadros_default || []).includes(c.key)
-                    return (
-                      <label
+
+                {/* Cuadros activos en orden */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-extrabold uppercase text-[#0e7c86] tracking-wider">
+                    Cuadros activos (en orden de aparición)
+                  </div>
+                  {(motivoActivoObj.cuadros_default || []).length > 0 ? (
+                    <div className="divide-y divide-slate-100 border border-[#bfe0e3] rounded-lg bg-[#f7fbfb]">
+                      {(motivoActivoObj.cuadros_default || []).map((key, idx, arr) => {
+                        const meta = CUADROS_CLINICOS_META.find(c => c.key === key)
+                        if (!meta) return null
+                        return (
+                          <div key={key} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="w-5 h-5 rounded-full bg-[#0e7c86] text-white text-[10px] font-black flex items-center justify-center flex-shrink-0">
+                                {idx + 1}
+                              </span>
+                              <span className="font-bold text-[#0a636b] truncate">{meta.label}</span>
+                            </div>
+                            {canEdit && (
+                              <div className="flex items-center gap-1 flex-shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => moveCuadroEnMotivo(key, -1)}
+                                  className="p-1 text-slate-500 hover:text-[#0e7c86] disabled:opacity-30 rounded"
+                                  title="Subir orden"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === arr.length - 1}
+                                  onClick={() => moveCuadroEnMotivo(key, 1)}
+                                  className="p-1 text-slate-500 hover:text-[#0e7c86] disabled:opacity-30 rounded"
+                                  title="Bajar orden"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleCuadroEnMotivo(key)}
+                                  className="ml-1 px-2 py-0.5 text-[10px] font-bold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded"
+                                >
+                                  Quitar
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <div className="p-3 text-xs text-slate-400 border border-dashed border-slate-200 rounded-lg text-center">
+                      Ningún cuadro habilitado todavía para este motivo.
+                    </div>
+                  )}
+                </div>
+
+                {/* Cuadros disponibles para agregar */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-extrabold uppercase text-slate-500 tracking-wider">
+                    Cuadros disponibles para habilitar
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {CUADROS_CLINICOS_META.filter(
+                      c => !c.siempreVisible && !(motivoActivoObj.cuadros_default || []).includes(c.key)
+                    ).map(c => (
+                      <button
                         key={c.key}
-                        className={`flex items-center gap-2.5 p-2.5 rounded-lg border text-xs font-semibold cursor-pointer transition-colors ${
-                          checked
-                            ? 'bg-[#e7f4f5] border-[#0e7c86] text-[#0a636b]'
-                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                        }`}
+                        type="button"
+                        disabled={!canEdit}
+                        onClick={() => toggleCuadroEnMotivo(c.key)}
+                        className="flex items-center gap-2 p-2 rounded-lg border border-slate-200 bg-white hover:border-[#0e7c86] hover:bg-[#f0f7f8] text-left text-xs font-semibold text-slate-700 disabled:opacity-50 transition-colors"
                       >
-                        <input
-                          type="checkbox"
-                          disabled={!canEdit}
-                          checked={checked}
-                          onChange={() => toggleCuadroEnMotivo(c.key)}
-                          className="accent-[#0e7c86]"
-                        />
-                        <span>{c.label}</span>
-                      </label>
-                    )
-                  })}
+                        <Plus className="w-3.5 h-3.5 text-[#0e7c86] flex-shrink-0" />
+                        <span className="truncate">{c.label}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </>
             ) : (
