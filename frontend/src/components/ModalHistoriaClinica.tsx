@@ -264,7 +264,9 @@ export default function ModalHistoriaClinica({
           paciente_id: pacienteId,
           tipo: 'consulta',
           fecha: new Date().toISOString().slice(0, 10),
-          motivo_consulta: 'Control oftalmologico de rutina',
+          motivo_consulta: '',
+          motivos_consulta: [],
+          cuadros_activos: ['motivo_observaciones'],
           agudeza_visual: { od: {}, oi: {}, ao: {} },
           refraccion: { od: {}, oi: {} },
           queratometria: { od: {}, oi: {} },
@@ -438,24 +440,27 @@ export default function ModalHistoriaClinica({
   const handleNuevaConsulta = async (tipo: 'consulta' | 'postop') => {
     if (!paciente?.id) return
     const hoy = new Date().toISOString().slice(0, 10)
-    const motivoDefault = tipo === 'postop' ? 'Control postoperatorio' : 'Control de rutina'
-    const motivoCfg = (hceConfig.motivos?.items || []).find(
-      m => m.label.toLowerCase() === motivoDefault.toLowerCase()
-    )
-    const cuadrosInit: CuadroKey[] = motivoCfg?.cuadros_default?.length
-      ? ['motivo_observaciones', ...motivoCfg.cuadros_default]
-      : tipo === 'postop'
-      ? [
-          'motivo_observaciones', 'datos_cirugia_postop', 'agudeza_visual', 'refraccion',
-          'queratometria', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo',
-          'complicaciones_postop', 'satisfaccion_postop', 'conducta'
-        ]
-      : ['motivo_observaciones', 'agudeza_visual', 'refraccion', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo', 'conducta']
+    const isPostop = tipo === 'postop'
+    const motivoDefault = isPostop ? 'Control postoperatorio' : ''
+    const motivoCfg = isPostop
+      ? (hceConfig.motivos?.items || []).find(
+          m => m.label.toLowerCase() === motivoDefault.toLowerCase()
+        )
+      : undefined
+    const cuadrosInit: CuadroKey[] = isPostop
+      ? (motivoCfg?.cuadros_default?.length
+          ? ['motivo_observaciones', ...motivoCfg.cuadros_default]
+          : [
+              'motivo_observaciones', 'datos_cirugia_postop', 'agudeza_visual', 'refraccion',
+              'queratometria', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo',
+              'complicaciones_postop', 'satisfaccion_postop'
+            ])
+      : ['motivo_observaciones']
     const baseConsulta: Partial<ConsultaOftalmo> = {
       tipo,
       fecha: hoy,
       motivo_consulta: motivoDefault,
-      motivos_consulta: [motivoDefault],
+      motivos_consulta: isPostop ? [motivoDefault] : [],
       cuadros_activos: cuadrosInit,
       agudeza_visual: { od: {}, oi: {}, ao: {} },
       refraccion: { od: {}, oi: {} },
@@ -570,6 +575,12 @@ export default function ModalHistoriaClinica({
   }
 
   const handleFirmarConsulta = async (consultaId: string) => {
+    const preCheck = consultas.find(c => c.id === consultaId)
+    const tieneMotivo = (preCheck?.motivos_consulta?.length || 0) > 0 || !!(preCheck?.motivo_consulta || '').trim()
+    if (!tieneMotivo) {
+      alert('Seleccioná al menos un motivo de consulta antes de firmar la evolución.')
+      return
+    }
     setFirmandoConsulta(true)
     try {
       const authHeaders = await getAuthHeaders()

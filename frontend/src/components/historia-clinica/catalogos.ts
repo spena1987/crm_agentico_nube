@@ -276,8 +276,10 @@ export const CUADROS_CLINICOS_META: CuadroMeta[] = [
   { key: 'examen_sensoriomotor', label: 'Alineación y sensoriomotor' },
   { key: 'complicaciones_postop', label: 'Complicaciones postoperatorias', esPostop: true },
   { key: 'satisfaccion_postop', label: 'Satisfacción y evolución (Postop)', esPostop: true },
-  { key: 'conducta', label: 'Diagnóstico, conducta e indicaciones' }
+  { key: 'conducta', label: 'Conducta Médica y Quirúrgica' }
 ]
+
+const IGNORED_STATE_KEYS = new Set(['modo', 'modo_plan'])
 
 const hasVal = (v: unknown): boolean => {
   if (v == null) return false
@@ -285,7 +287,11 @@ const hasVal = (v: unknown): boolean => {
   if (typeof v === 'number') return true
   if (typeof v === 'boolean') return v
   if (Array.isArray(v)) return v.some(hasVal)
-  if (typeof v === 'object') return Object.values(v as Record<string, unknown>).some(hasVal)
+  if (typeof v === 'object') {
+    return Object.entries(v as Record<string, unknown>).some(
+      ([k, val]) => !IGNORED_STATE_KEYS.has(k) && hasVal(val)
+    )
+  }
   return false
 }
 
@@ -336,12 +342,12 @@ const catGroupToItems = (catKey: string): HceCatalogoItem[] => {
 }
 
 export const DEFAULT_CUADROS_GENERAL: CuadroKey[] = [
-  'agudeza_visual', 'refraccion', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo', 'conducta'
+  'agudeza_visual', 'refraccion', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo'
 ]
 
 export const DEFAULT_CUADROS_POSTOP: CuadroKey[] = [
   'datos_cirugia_postop', 'agudeza_visual', 'refraccion', 'queratometria', 'presion_intraocular',
-  'biomicroscopia', 'fondo_ojo', 'complicaciones_postop', 'satisfaccion_postop', 'conducta'
+  'biomicroscopia', 'fondo_ojo', 'complicaciones_postop', 'satisfaccion_postop'
 ]
 
 export function buildFallbackHceConfig(): HceConfigMap {
@@ -353,7 +359,7 @@ export function buildFallbackHceConfig(): HceConfigMap {
     cuadros_default: label === 'Control postoperatorio'
       ? DEFAULT_CUADROS_POSTOP
       : label === 'Control pediátrico'
-      ? ['agudeza_visual', 'refraccion', 'arm_cicloplejia', 'examen_sensoriomotor', 'biomicroscopia', 'fondo_ojo', 'conducta']
+      ? ['agudeza_visual', 'refraccion', 'arm_cicloplejia', 'examen_sensoriomotor', 'biomicroscopia', 'fondo_ojo']
       : DEFAULT_CUADROS_GENERAL
   }))
   const map: Record<HceClaveCatalogo, HceCatalogoItem[]> = {

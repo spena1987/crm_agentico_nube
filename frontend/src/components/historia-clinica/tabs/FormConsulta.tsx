@@ -86,20 +86,40 @@ export default function FormConsulta({
     if (Array.isArray(consulta.motivos_consulta) && consulta.motivos_consulta.length > 0) {
       return consulta.motivos_consulta
     }
-    return consulta.motivo_consulta ? [consulta.motivo_consulta] : []
-  }, [consulta.motivos_consulta, consulta.motivo_consulta])
+    if (consulta.motivo_consulta && consulta.motivo_consulta.trim()) {
+      // Si es una consulta previa sin motivos_consulta o con datos ya cargados, respetar motivo_consulta
+      const conDatos = cuadrosConDatosNoVacios(consulta)
+      if (isReadOnly || conDatos.length > 1 || (consulta.cuadros_activos && consulta.cuadros_activos.length > 1)) {
+        return [consulta.motivo_consulta]
+      }
+    }
+    return []
+  }, [consulta, isReadOnly])
+
+  const faltaMotivoObligatorio = useMemo(() => {
+    if (isReadOnly) return false
+    const conDatos = cuadrosConDatosNoVacios(consulta)
+    return motivosSeleccionados.length === 0 && conDatos.length <= 1
+  }, [isReadOnly, motivosSeleccionados, consulta])
 
   // Regla de inmutabilidad: SIGNED/AMENDED o consultas sin cuadros_activos ignoran filtros vigentes de /ajustes
   const cuadrosVisibles = useMemo<Set<CuadroKey>>(() => {
+    if (faltaMotivoObligatorio) {
+      return new Set<CuadroKey>(['motivo_observaciones'])
+    }
     const conDatos = cuadrosConDatosNoVacios(consulta)
     const activos = consulta.cuadros_activos || []
     if (isReadOnly || !consulta.cuadros_activos) {
       return new Set<CuadroKey>(['motivo_observaciones', ...activos, ...conDatos])
     }
     return new Set<CuadroKey>(['motivo_observaciones', ...activos, ...conDatos])
-  }, [consulta, isReadOnly])
+  }, [consulta, isReadOnly, faltaMotivoObligatorio])
 
-  const isCuadroVisible = (key: CuadroKey) => cuadrosVisibles.has(key)
+  const isCuadroVisible = (key: CuadroKey) => {
+    if (key === 'motivo_observaciones') return true
+    if (faltaMotivoObligatorio) return false
+    return cuadrosVisibles.has(key)
+  }
 
   const handleMotivosChange = (nuevosMotivos: string[]) => {
     if (isReadOnly) return
@@ -549,9 +569,9 @@ export default function FormConsulta({
         </div>
       )}
 
-      {/* Barra de Carga Rápida + Dictado por Voz (solo en DRAFT) */}
+      {/* Barra de Carga Rápida + Dictado por Voz (solo en DRAFT con motivo elegido) */}
       {!isReadOnly && (
-        <div className="bg-white border border-[#bfe0e3] rounded-lg p-2.5 shadow-xs space-y-2">
+        <div className={`bg-white border border-[#bfe0e3] rounded-lg p-2.5 shadow-xs space-y-2 ${faltaMotivoObligatorio ? 'opacity-60' : ''}`}>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-black uppercase text-[#0e7c86]">
               <Zap className="w-3.5 h-3.5" />
@@ -563,8 +583,9 @@ export default function FormConsulta({
             <div className="flex items-center gap-1.5 relative">
               <button
                 type="button"
+                disabled={faltaMotivoObligatorio}
                 onClick={() => setAddCuadroOpen(o => !o)}
-                className="px-2.5 py-1 text-[11px] font-bold bg-[#f0f7f8] hover:bg-[#e4f3f4] text-[#0e7c86] border border-[#bfe0e3] rounded flex items-center gap-1"
+                className="px-2.5 py-1 text-[11px] font-bold bg-[#f0f7f8] hover:bg-[#e4f3f4] text-[#0e7c86] border border-[#bfe0e3] rounded flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <PlusCircle className="w-3.5 h-3.5" />
                 Agregar cuadro clínico
@@ -592,6 +613,7 @@ export default function FormConsulta({
           <div className="flex flex-col sm:flex-row gap-2">
             <textarea
               rows={2}
+              disabled={faltaMotivoObligatorio}
               value={qeText + (dictInterim ? ` ${dictInterim}` : '')}
               onChange={e => setQeText(e.target.value)}
               onKeyDown={e => {
@@ -600,22 +622,24 @@ export default function FormConsulta({
                   aplicarQuickEntry(qeText, true)
                 }
               }}
-              placeholder="Escribí o dictá valores de AV, Rx, ARM, K, PIO, Paq, BMC, FO, Dx o indicaciones..."
-              className="flex-1 border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none resize-y"
+              placeholder={faltaMotivoObligatorio ? 'Elegí primero un motivo de consulta para habilitar la carga rápida...' : 'Escribí o dictá valores de AV, Rx, ARM, K, PIO, Paq, BMC, FO, Dx o indicaciones...'}
+              className="flex-1 border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none resize-y disabled:bg-slate-50"
             />
             <div className="flex sm:flex-col gap-1.5 sm:w-40 flex-shrink-0">
               <button
                 type="button"
+                disabled={faltaMotivoObligatorio}
                 onClick={() => aplicarQuickEntry(qeText, true)}
-                className="flex-1 px-2.5 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold"
+                className="flex-1 px-2.5 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold disabled:opacity-50"
               >
                 Cargar (Ctrl+Enter)
               </button>
               <div className="flex gap-1">
                 <button
                   type="button"
+                  disabled={faltaMotivoObligatorio}
                   onClick={toggleDictado}
-                  className={`flex-1 px-2 py-1 rounded text-[11px] font-bold border flex items-center justify-center gap-1 ${
+                  className={`flex-1 px-2 py-1 rounded text-[11px] font-bold border flex items-center justify-center gap-1 disabled:opacity-50 ${
                     dictOn
                       ? 'bg-red-600 text-white border-red-600 animate-pulse'
                       : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
@@ -748,9 +772,9 @@ export default function FormConsulta({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-1.5 text-xs items-end">
-          <div className="md:col-span-5">
+          <div className={`md:col-span-5 ${faltaMotivoObligatorio ? 'ring-2 ring-amber-400 rounded-md p-1 bg-amber-50/40' : ''}`}>
             <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">
-              Motivos de consulta (selección múltiple)
+              Motivos de consulta <span className="text-red-600 font-black">* Obligatorio</span>
             </label>
             <TagSelectorPopover
               catKey="motivos"
@@ -807,6 +831,18 @@ export default function FormConsulta({
           </div>
         </div>
       </div>
+
+      {faltaMotivoObligatorio && (
+        <div className="bg-amber-50 border border-amber-300 rounded-lg p-5 text-center space-y-1.5">
+          <div className="text-xs font-extrabold text-amber-900 flex items-center justify-center gap-1.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600" />
+            <span>Seleccioná al menos un motivo de consulta para iniciar la evolución</span>
+          </div>
+          <p className="text-[11px] text-amber-800">
+            Los cuadros clínicos (Agudeza Visual, Refracción, PIO, Biomicroscopía, Conducta, etc.) se habilitarán automáticamente según el motivo elegido.
+          </p>
+        </div>
+      )}
 
 
       {/* 1.b Datos de Cirugía (Postop) */}
@@ -2058,68 +2094,70 @@ export default function FormConsulta({
             />
           </div>
           </fieldset>
+        </div>
+      </div>
+      )}
 
-          {/* ACCIONES FINALES DE LA CONSULTA */}
-          <div className="pt-2 border-t border-[#eef3f6] flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[10px] uppercase font-bold text-[#728a99] mr-1">
-                Enviar al paciente:
+      {/* ACCIONES FINALES DE LA CONSULTA (siempre visibles al haber motivo, independientes de Conducta) */}
+      {!faltaMotivoObligatorio && (
+        <div className="bg-white border border-[#dde6ec] rounded-lg px-3 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[10px] uppercase font-bold text-[#728a99] mr-1">
+              Enviar al paciente:
+            </span>
+            <button
+              type="button"
+              onClick={onOpenResumenWA}
+              className="px-3 py-1.5 bg-[#0e7c86] text-white rounded text-xs font-bold hover:bg-[#0a636b] flex items-center gap-1.5 shadow-sm"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Resumen WA
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenVideosWA(false)}
+              className="px-2.5 py-1.5 bg-white border border-[#dde6ec] rounded text-xs font-bold hover:bg-[#e4f3f4] text-[#16323f] flex items-center gap-1.5"
+            >
+              <Video className="w-3.5 h-3.5 text-[#0e7c86]" />
+              Video explicativo
+            </button>
+          </div>
+
+          {onOpenDrawer && (
+            <div className="flex items-center gap-1.5">
+              <span className="text-[10px] uppercase font-bold text-[#728a99] mr-1 hidden sm:inline">
+                Acciones Rápidas:
               </span>
               <button
                 type="button"
-                onClick={onOpenResumenWA}
-                className="px-3 py-1.5 bg-[#0e7c86] text-white rounded text-xs font-bold hover:bg-[#0a636b] flex items-center gap-1.5 shadow-sm"
+                onClick={() => onOpenDrawer('farmacos')}
+                className="px-2.5 py-1.5 bg-[#e4f3f4] hover:bg-[#c3e2e4] text-[#0e7c86] font-extrabold rounded text-xs flex items-center gap-1 transition-colors"
+                title="Prescribir colirios y fármacos sin salir de la consulta"
               >
-                <MessageSquare className="w-3.5 h-3.5" />
-                Resumen WA
+                <Pill className="w-3.5 h-3.5" />
+                <span>+ Receta Rp</span>
               </button>
               <button
                 type="button"
-                onClick={() => onOpenVideosWA(false)}
-                className="px-2.5 py-1.5 bg-white border border-[#dde6ec] rounded text-xs font-bold hover:bg-[#e4f3f4] text-[#16323f] flex items-center gap-1.5"
+                onClick={() => onOpenDrawer('pedidos')}
+                className="px-2.5 py-1.5 bg-[#e4f3f4] hover:bg-[#c3e2e4] text-[#0e7c86] font-extrabold rounded text-xs flex items-center gap-1 transition-colors"
+                title="Solicitar estudios diagnósticos sin salir de la consulta"
               >
-                <Video className="w-3.5 h-3.5 text-[#0e7c86]" />
-                Video explicativo
+                <ClipboardList className="w-3.5 h-3.5" />
+                <span>+ Pedido Estudios</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenDrawer('estudios')}
+                className="px-2.5 py-1.5 bg-white border border-[#dde6ec] hover:border-[#0e7c86] text-[#526b7a] font-bold rounded text-xs flex items-center gap-1 transition-colors"
+                title="Ver estudios realizados lado a lado"
+              >
+                <FileText className="w-3.5 h-3.5 text-[#0e7c86]" />
+                <span>Ver Estudios</span>
               </button>
             </div>
-
-            {onOpenDrawer && (
-              <div className="flex items-center gap-1.5">
-                <span className="text-[10px] uppercase font-bold text-[#728a99] mr-1 hidden sm:inline">
-                  Acciones Rapidas:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onOpenDrawer('farmacos')}
-                  className="px-2.5 py-1.5 bg-[#e4f3f4] hover:bg-[#c3e2e4] text-[#0e7c86] font-extrabold rounded text-xs flex items-center gap-1 transition-colors"
-                  title="Prescribir colirios y farmacos sin salir de la consulta"
-                >
-                  <Pill className="w-3.5 h-3.5" />
-                  <span>+ Receta Rp</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenDrawer('pedidos')}
-                  className="px-2.5 py-1.5 bg-[#e4f3f4] hover:bg-[#c3e2e4] text-[#0e7c86] font-extrabold rounded text-xs flex items-center gap-1 transition-colors"
-                  title="Solicitar estudios diagnosticos sin salir de la consulta"
-                >
-                  <ClipboardList className="w-3.5 h-3.5" />
-                  <span>+ Pedido Estudios</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenDrawer('estudios')}
-                  className="px-2.5 py-1.5 bg-white border border-[#dde6ec] hover:border-[#0e7c86] text-[#526b7a] font-bold rounded text-xs flex items-center gap-1 transition-colors"
-                  title="Ver estudios realizados lado a lado"
-                >
-                  <FileText className="w-3.5 h-3.5 text-[#0e7c86]" />
-                  <span>Ver Estudios</span>
-                </button>
-              </div>
-            )}
-          </div>
+          )}
         </div>
-      </div>
       )}
     </div>
   )
