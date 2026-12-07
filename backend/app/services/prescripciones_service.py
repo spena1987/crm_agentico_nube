@@ -124,10 +124,10 @@ def estampar_banner_fallback_pdf(pdf_bytes: bytes) -> bytes:
         return pdf_bytes
     try:
         reader = PdfReader(io.BytesIO(pdf_bytes))
-        writer = PdfWriter()
+        writer = PdfWriter(clone_from=reader)
         banner_text = "SIN VALIDEZ ELECTRÓNICA — REGISTRO INTERNO (LEY 27.553)"
 
-        for page in reader.pages:
+        for page in writer.pages:
             width = float(page.mediabox.width)
             height = float(page.mediabox.height)
             overlay_buf = io.BytesIO()
@@ -144,7 +144,6 @@ def estampar_banner_fallback_pdf(pdf_bytes: bytes) -> bytes:
             overlay_buf.seek(0)
             overlay_page = PdfReader(overlay_buf).pages[0]
             page.merge_page(overlay_page)
-            writer.add_page(page)
 
         out = io.BytesIO()
         writer.write(out)
