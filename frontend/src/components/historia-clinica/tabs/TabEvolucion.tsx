@@ -41,8 +41,9 @@ interface TabEvolucionProps {
   onImprimirEvolucion: (tipo: TipoEvolucion) => void
   onGenerarRecetaAnteojos?: (receta: Omit<RecetaAnteojos, 'id' | 'paciente_id'>) => Promise<void>
   onOpenDrawer?: (tab: 'farmacos' | 'pedidos' | 'estudios') => void
-  onFirmarConsulta?: (consultaId: string) => Promise<void>
+  onFirmarConsulta?: (consultaId: string) => Promise<void | boolean>
   firmandoConsulta?: boolean
+  creandoConsulta?: boolean
   onAgregarEnmienda?: (consultaId: string, motivo: string, texto: string) => Promise<boolean>
 }
 
@@ -66,12 +67,16 @@ export default function TabEvolucion({
   onOpenDrawer,
   onFirmarConsulta,
   firmandoConsulta,
+  creandoConsulta,
   onAgregarEnmienda
 }: TabEvolucionProps) {
   const [modoEvolucion, setModoEvolucion] = useState<TipoEvolucion | null>(null)
   const [modalEnmiendaOpen, setModalEnmiendaOpen] = useState(false)
 
   const sortedConsultas = [...consultas].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
+  const borradorActivo = sortedConsultas.find(
+    c => c.estado_legal !== 'SIGNED' && c.estado_legal !== 'AMENDED'
+  )
   const consultaActivaIndex = sortedConsultas.findIndex(c => c.id === consultaActivaId)
   const consultaActiva = sortedConsultas[consultaActivaIndex >= 0 ? consultaActivaIndex : 0]
   const isFirmada = consultaActiva?.estado_legal === 'SIGNED' || consultaActiva?.estado_legal === 'AMENDED'
@@ -165,19 +170,46 @@ export default function TabEvolucion({
       <div className="flex flex-col lg:flex-row gap-2.5">
       {/* Sidebar Izquierda: Nueva Evolución e Historial */}
       <div className="w-full lg:w-52 flex-shrink-0 space-y-2">
-        {/* Acción principal de nueva evolución */}
+        {/* Acción principal de nueva evolución (bloqueada si hay un borrador sin firmar) */}
         <div className="bg-white border border-[#dde6ec] rounded-lg p-2 shadow-xs">
-          <button
-            type="button"
-            onClick={() => {
-              setModoEvolucion(null)
-              onNuevaConsulta('consulta')
-            }}
-            className="w-full px-3 py-2 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-            Nueva Evolución
-          </button>
+          {borradorActivo ? (
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setModoEvolucion(null)
+                  onSelectConsulta(borradorActivo.id)
+                }}
+                className={`w-full px-2.5 py-2 rounded-md text-xs font-bold flex items-center justify-center gap-1.5 transition-colors border ${
+                  !modoEvolucion && consultaActiva?.id === borradorActivo.id
+                    ? 'bg-amber-50 text-amber-800 border-amber-300 cursor-default'
+                    : 'bg-amber-500 hover:bg-amber-600 text-white border-amber-500 shadow-sm'
+                }`}
+                title="Tenés una evolución en borrador pendiente de firma"
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                {!modoEvolucion && consultaActiva?.id === borradorActivo.id
+                  ? 'Borrador abierto'
+                  : 'Ir al borrador abierto'}
+              </button>
+              <p className="text-[10px] text-amber-700 text-center leading-tight">
+                Firmá y cerrá el borrador antes de iniciar otra evolución.
+              </p>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={creandoConsulta}
+              onClick={() => {
+                setModoEvolucion(null)
+                onNuevaConsulta('consulta')
+              }}
+              className="w-full px-3 py-2 bg-[#0e7c86] hover:bg-[#0a636b] disabled:opacity-50 text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              {creandoConsulta ? 'Creando...' : 'Nueva Evolución'}
+            </button>
+          )}
         </div>
 
         {/* Lista de visitas registradas */}

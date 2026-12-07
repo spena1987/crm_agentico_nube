@@ -555,12 +555,18 @@ class HistoriaOftalmoService:
                         raise ConflictError("La consulta fue modificada por otro usuario. Recargá antes de guardar.")
                     res = supabase.table("consultas_oftalmo").update(registro).eq("id", consulta_id).execute()
                 else:
+                    draft_chk = supabase.table("consultas_oftalmo").select("id").eq("paciente_id", paciente_id).eq("estado_legal", "DRAFT").limit(1).execute()
+                    if draft_chk.data:
+                        raise ConflictError("Ya existe una evolución en borrador pendiente de firma para este paciente. Firmala o descartala antes de crear otra.")
                     registro["id"] = consulta_id
                     registro["estado_legal"] = "DRAFT"
                     registro["created_at"] = "now()"
                     res = supabase.table("consultas_oftalmo").insert(registro).execute()
                 saved_consulta = res.data[0] if res.data else {**registro, "id": consulta_id}
             else:
+                draft_chk = supabase.table("consultas_oftalmo").select("id").eq("paciente_id", paciente_id).eq("estado_legal", "DRAFT").limit(1).execute()
+                if draft_chk.data:
+                    raise ConflictError("Ya existe una evolución en borrador pendiente de firma para este paciente. Firmala o descartala antes de crear otra.")
                 registro["estado_legal"] = "DRAFT"
                 registro["created_at"] = "now()"
                 res = supabase.table("consultas_oftalmo").insert(registro).execute()

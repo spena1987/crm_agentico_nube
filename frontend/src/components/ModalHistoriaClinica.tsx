@@ -12,7 +12,9 @@ import {
   FolderDown, 
   Loader2,
   MessageSquare,
-  Lock
+  Lock,
+  AlertTriangle,
+  PenTool
 } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
@@ -118,6 +120,8 @@ export default function ModalHistoriaClinica({
   const [ultimoGuardado, setUltimoGuardado] = useState<string | null>(null)
   const [sincronizandoGeclisa, setSincronizandoGeclisa] = useState<boolean>(false)
   const [firmandoConsulta, setFirmandoConsulta] = useState<boolean>(false)
+  const [creandoConsulta, setCreandoConsulta] = useState<boolean>(false)
+  const [closeGuardOpen, setCloseGuardOpen] = useState<boolean>(false)
 
   const [modalOcrOpen, setModalOcrOpen] = useState(false)
   const [modalWaResumenOpen, setModalWaResumenOpen] = useState(false)
@@ -258,26 +262,7 @@ export default function ModalHistoriaClinica({
       if (consList.length > 0) {
         setConsultaActivaId(consList[0].id)
       } else {
-        const nuevaDraftId = generateUUID()
-        const draft: ConsultaOftalmo = {
-          id: nuevaDraftId,
-          paciente_id: pacienteId,
-          tipo: 'consulta',
-          fecha: new Date().toISOString().slice(0, 10),
-          motivo_consulta: '',
-          motivos_consulta: [],
-          cuadros_activos: ['motivo_observaciones'],
-          agudeza_visual: { od: {}, oi: {}, ao: {} },
-          refraccion: { od: {}, oi: {} },
-          queratometria: { od: {}, oi: {} },
-          presion_intraocular: { od: {}, oi: {} },
-          superficie_ocular: { modo: 'ao', od: {}, oi: {} },
-          biomicroscopia: { modo: 'ao', od: '', oi: '' },
-          fondo_ojo: { modo: 'ao', od: '', oi: '' },
-          conducta: { modo_plan: 'ao', explico: [], valores_pasar: [] }
-        }
-        setConsultas([draft])
-        setConsultaActivaId(nuevaDraftId)
+        setConsultaActivaId(null)
       }
 
       setEstudios(data.estudios || [])
@@ -439,8 +424,45 @@ export default function ModalHistoriaClinica({
     }))
   }
 
+  const borradorActivo = consultas.find(
+    c => c.estado_legal !== 'SIGNED' && c.estado_legal !== 'AMENDED'
+  ) || null
+
+  const isBorradorVacio = (c: ConsultaOftalmo) => {
+    const tieneMotivo = (c.motivos_consulta?.length || 0) > 0 || !!(c.motivo_consulta || '').trim()
+    const tieneObs = !!(c.observaciones_consulta || '').trim()
+    const conDatos = cuadrosConDatosNoVacios(c).filter(k => k !== 'motivo_observaciones')
+    return !tieneMotivo && !tieneObs && conDatos.length === 0
+  }
+
+  const handleAttemptClose = async () => {
+    if (!borradorActivo) {
+      onClose()
+      return
+    }
+    if (isBorradorVacio(borradorActivo)) {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current)
+        saveTimeoutRef.current = null
+      }
+      await handleEliminarConsulta(borradorActivo.id)
+      onClose()
+      return
+    }
+    setCloseGuardOpen(true)
+  }
+
   const handleNuevaConsulta = async (tipo: 'consulta' | 'postop') => {
-    if (!paciente?.id) return
+    if (!paciente?.id || creandoConsulta) return
+    const existingDraft = consultas.find(
+      c => c.estado_legal !== 'SIGNED' && c.estado_legal !== 'AMENDED'
+    )
+    if (existingDraft) {
+      setConsultaActivaId(existingDraft.id)
+      alert('Ya existe una evolución en borrador pendiente de firma. Completala y firmala antes de crear otra.')
+      return
+    }
+    setCreandoConsulta(true)
     const hoy = new Date().toISOString().slice(0, 10)
     const isPostop = tipo === 'postop'
     const motivoDefault = isPostop ? 'Control postoperatorio' : ''
@@ -486,16 +508,20 @@ export default function ModalHistoriaClinica({
         headers: await getAuthHeaders(),
         body: JSON.stringify(baseConsulta)
       })
+      const raw = await res.json().catch(() => ({}))
       if (res.ok) {
-        const raw = await res.json()
         const saved = raw?.consulta || raw
         if (saved?.id) {
           setConsultas(prev => [saved, ...prev])
           setConsultaActivaId(saved.id)
         }
+      } else {
+        alert(raw?.detail || raw?.error || 'No se pudo iniciar la nueva evolución.')
       }
     } catch (err) {
       console.error('Error creando consulta:', err)
+    } finally {
+      setCreandoConsulta(false)
     }
   }
 
@@ -600,12 +626,12 @@ export default function ModalHistoriaClinica({
     }
   }
 
-  const handleFirmarConsulta = async (consultaId: string) => {
+  const handleFirmarConsulta = async (consultaId: string): Promise<boolean> => {
     const preCheck = consultas.find(c => c.id === consultaId)
     const tieneMotivo = (preCheck?.motivos_consulta?.length || 0) > 0 || !!(preCheck?.motivo_consulta || '').trim()
     if (!tieneMotivo) {
       alert('Seleccioná al menos un motivo de consulta antes de firmar la evolución.')
-      return
+      return false
     }
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current)
@@ -621,7 +647,7 @@ export default function ModalHistoriaClinica({
         const saveCheck = await ensureConsultaSaved(activeCons, authHeaders)
         if (!saveCheck.ok) {
           alert(`No se pudo guardar el borrador antes de firmar: ${saveCheck.error}`)
-          return
+          return false
         }
         targetId = saveCheck.id
       }
@@ -642,13 +668,16 @@ export default function ModalHistoriaClinica({
         const signedCons = signData.consulta
         setConsultas(prev => prev.map(c => (c.id === targetId || c.id === consultaId) ? { ...c, ...signedCons, estado_legal: 'SIGNED' } : c))
         alert('Consulta médica firmada y cerrada exitosamente con firma electrónica (Leyes 26.529 y 27.553). El registro es ahora inmutable.')
+        return true
       } else {
         const errDetail = signData.detail || signData.error || 'No se pudo firmar la consulta.'
         alert(`Error al firmar consulta: ${errDetail}`)
+        return false
       }
     } catch (err: any) {
       console.error('Error al firmar consulta:', err)
       alert(`Error al conectar con el servidor: ${err.message}`)
+      return false
     } finally {
       setFirmandoConsulta(false)
     }
@@ -1124,7 +1153,7 @@ export default function ModalHistoriaClinica({
           <div className="flex items-center gap-2 pb-1">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleAttemptClose}
               className="p-1 text-[#597182] hover:text-red-700 hover:bg-red-50 rounded-lg transition-colors border border-transparent hover:border-red-200"
               title="Cerrar modal"
             >
@@ -1132,6 +1161,26 @@ export default function ModalHistoriaClinica({
             </button>
           </div>
         </div>
+
+        {/* Recordatorio fijo cuando hay una evolución en borrador abierta y el médico está en otra vista */}
+        {borradorActivo && (activeTab !== 'evolucion' || consultaActivaId !== borradorActivo.id) && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 py-1.5 flex items-center justify-between gap-2 text-xs text-amber-900">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
+              <span>Tenés una evolución en borrador pendiente de firma y cierre.</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('evolucion')
+                setConsultaActivaId(borradorActivo.id)
+              }}
+              className="px-2.5 py-0.5 bg-amber-600 hover:bg-amber-700 text-white rounded font-bold text-[11px] transition-colors"
+            >
+              Volver al borrador
+            </button>
+          </div>
+        )}
 
         <div className="flex-1 overflow-y-auto p-3.5 bg-[#f0f4f7]">
           {cargando ? (
@@ -1169,6 +1218,7 @@ export default function ModalHistoriaClinica({
                   onOpenDrawer={handleOpenDrawer}
                   onFirmarConsulta={handleFirmarConsulta}
                   firmandoConsulta={firmandoConsulta}
+                  creandoConsulta={creandoConsulta}
                   onAgregarEnmienda={handleAgregarEnmienda}
                 />
               )}
@@ -1353,6 +1403,67 @@ export default function ModalHistoriaClinica({
           sesionEstado={sesionGeclisa}
           onSesionActualizada={(est) => setSesionGeclisa(est)}
         />
+
+        {closeGuardOpen && borradorActivo && (
+          <div className="fixed inset-0 z-[100] bg-black/60 flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl border border-[#dde6ec] shadow-2xl max-w-md w-full p-5 space-y-4 text-xs">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-amber-100 text-amber-700 flex-shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-[#16323f]">
+                    Evolución en borrador sin firmar
+                  </h3>
+                  <p className="text-[#526b7a] mt-1 leading-relaxed">
+                    Tenés una evolución cargada que todavía no fue firmada ni cerrada. Para mantener la integridad de la Historia Clínica, elegí cómo querés continuar:
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={firmandoConsulta}
+                  onClick={async () => {
+                    const ok = await handleFirmarConsulta(borradorActivo.id)
+                    if (ok) {
+                      setCloseGuardOpen(false)
+                      onClose()
+                    }
+                  }}
+                  className="w-full py-2 px-3 bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 text-white font-bold rounded-lg flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50"
+                >
+                  <PenTool className="w-3.5 h-3.5" />
+                  {firmandoConsulta ? 'Firmando y cerrando...' : 'Firmar y Cerrar ahora'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCloseGuardOpen(false)
+                    setActiveTab('evolucion')
+                    setConsultaActivaId(borradorActivo.id)
+                  }}
+                  className="w-full py-2 px-3 bg-[#f0f7f8] hover:bg-[#e4f3f4] text-[#0e7c86] border border-[#bfe0e3] font-bold rounded-lg"
+                >
+                  Seguir editando
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!confirm('¿Confirmás descartar este borrador y perder los datos cargados?')) return
+                    await handleEliminarConsulta(borradorActivo.id)
+                    setCloseGuardOpen(false)
+                    onClose()
+                  }}
+                  className="w-full py-1.5 px-3 bg-white hover:bg-red-50 text-red-700 border border-red-200 font-semibold rounded-lg"
+                >
+                  Descartar borrador y salir
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   )
