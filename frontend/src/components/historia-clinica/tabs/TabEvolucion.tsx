@@ -83,38 +83,101 @@ export default function TabEvolucion({
     : null
 
   return (
-    <div className="flex flex-col lg:flex-row gap-2.5">
-      {/* Sidebar Izquierda: Lista de Consultas y Vistas de Evolución */}
-      <div className="w-full lg:w-56 flex-shrink-0 space-y-2">
-        {/* Acciones principales de nueva visita */}
-        <div className="bg-white border border-[#dde6ec] rounded-lg p-2 shadow-xs space-y-1.5">
-          <div className="text-[9px] uppercase font-black text-[#9db0bc] tracking-wider">
-            Consultas y Controles
+    <div className="space-y-2.5">
+      {/* Sub-barra superior fija debajo de pestañas: Ver en el tiempo + Geclisa */}
+      <div className="bg-white border border-[#dde6ec] rounded-lg px-3 py-1.5 shadow-xs flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[9.5px] uppercase font-black text-[#728a99] tracking-wider flex items-center gap-1 mr-1">
+            <TrendingUp className="w-3.5 h-3.5 text-[#0e7c86]" />
+            Ver en el tiempo:
+          </span>
+          {(
+            [
+              ['rx', 'Refracción'],
+              ['k', 'Queratometría'],
+              ['pio', 'PIO / Paquim.'],
+              ['bmc', 'Biomicroscopía'],
+              ['fo', 'Fondo de ojo'],
+              ['conducta', 'Conductas']
+            ] as [TipoEvolucion, string][]
+          ).map(([tipo, label]) => {
+            const isActive = modoEvolucion === tipo
+            return (
+              <button
+                key={tipo}
+                type="button"
+                onClick={() => setModoEvolucion(isActive ? null : tipo)}
+                className={`px-2 py-1 rounded border text-[11px] font-bold transition-all ${
+                  isActive
+                    ? 'border-[#0e7c86] bg-[#0e7c86] text-white shadow-xs'
+                    : 'border-[#dde6ec] bg-[#f7fafb] text-[#16323f] hover:border-[#0e7c86] hover:bg-[#e4f3f4]'
+                }`}
+              >
+                {label}
+              </button>
+            )
+          })}
+        </div>
+
+        {paciente.geclisa_ficha_id && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[10px] uppercase font-black text-[#728a99] tracking-wider hidden sm:inline">
+              Geclisa <span className="text-[#0e7c86]">#{paciente.geclisa_ficha_id}</span>
+            </span>
+            {consultaActiva && (
+              <button
+                type="button"
+                disabled={sincronizandoGeclisa}
+                onClick={() => onSincronizarGeclisa(consultaActiva.id)}
+                title="Inyecta o actualiza la evolución estructurada en la Historia Clínica nativa de Geclisa"
+                className={`px-2.5 py-1 font-bold rounded text-[11px] flex items-center gap-1.5 transition-colors disabled:opacity-50 border ${
+                  consultaActiva.geclisa_hc_id
+                    ? 'bg-[#e4f3f4] text-[#0e7c86] border-[#c3e2e4] hover:bg-[#d0ecee]'
+                    : 'bg-white text-[#0e7c86] border-[#dde6ec] hover:bg-[#e4f3f4]'
+                }`}
+              >
+                <RefreshCw className={`w-3 h-3 ${sincronizandoGeclisa ? 'animate-spin' : ''}`} />
+                {sincronizandoGeclisa
+                  ? 'Sincronizando...'
+                  : consultaActiva.geclisa_hc_id
+                  ? `Actualizar en Geclisa (hcId #${consultaActiva.geclisa_hc_id})`
+                  : 'Inyectar en HC Geclisa'}
+              </button>
+            )}
+            {consultaActiva?.geclisa_hc_id ? (
+              <span
+                className="text-[10px] text-[#1a7f4b] font-bold flex items-center gap-1 bg-[#e6f5ec] px-2 py-0.5 rounded border border-[#b8e5cb]"
+                title={`Registrado en Geclisa nativo (hcId: #${consultaActiva.geclisa_hc_id})`}
+              >
+                <Check className="w-3 h-3" />
+                hcId #{consultaActiva.geclisa_hc_id}
+              </span>
+            ) : consultaActiva?.geclisa_sincronizado_en ? (
+              <span className="text-[10px] text-[#1a7f4b] font-medium flex items-center gap-1">
+                <Check className="w-3 h-3" />
+                {consultaActiva.geclisa_sincronizado_en.slice(0, 16).replace('T', ' ')}
+              </span>
+            ) : null}
           </div>
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setModoEvolucion(null)
-                onNuevaConsulta('consulta')
-              }}
-              className="px-2 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold flex items-center justify-center gap-1 shadow-sm"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Consulta
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setModoEvolucion(null)
-                onNuevaConsulta('postop')
-              }}
-              className="px-2 py-1.5 bg-[#1a7f4b] hover:bg-[#136139] text-white rounded text-xs font-bold flex items-center justify-center gap-1 shadow-sm"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Postop
-            </button>
-          </div>
+        )}
+      </div>
+
+      <div className="flex flex-col lg:flex-row gap-2.5">
+      {/* Sidebar Izquierda: Nueva Evolución e Historial */}
+      <div className="w-full lg:w-52 flex-shrink-0 space-y-2">
+        {/* Acción principal de nueva evolución */}
+        <div className="bg-white border border-[#dde6ec] rounded-lg p-2 shadow-xs">
+          <button
+            type="button"
+            onClick={() => {
+              setModoEvolucion(null)
+              onNuevaConsulta('consulta')
+            }}
+            className="w-full px-3 py-2 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+          >
+            <Plus className="w-4 h-4" />
+            Nueva Evolución
+          </button>
         </div>
 
         {/* Lista de visitas registradas */}
@@ -124,7 +187,7 @@ export default function TabEvolucion({
             {sortedConsultas.length > 0 && <Calendar className="w-3 h-3 text-[#728a99]" />}
           </div>
 
-          <div className="space-y-1 max-h-[380px] overflow-y-auto pr-0.5">
+          <div className="space-y-1 max-h-[calc(100vh-230px)] overflow-y-auto pr-0.5">
             {sortedConsultas.length === 0 ? (
               <div className="text-center py-6 text-xs text-[#728a99] italic">
                 No hay consultas registradas aún
@@ -223,82 +286,6 @@ export default function TabEvolucion({
             )}
           </div>
         </div>
-
-        {/* Ver en el tiempo (Tablas comparativas) */}
-        <div className="bg-white border border-[#dde6ec] rounded-lg p-2.5 shadow-sm space-y-1">
-          <div className="text-[9px] uppercase font-black text-[#9db0bc] tracking-wider mb-1.5 flex items-center gap-1">
-            <TrendingUp className="w-3 h-3 text-[#0e7c86]" />
-            Ver en el tiempo
-          </div>
-          <div className="grid grid-cols-2 gap-1 text-[11px]">
-            {(
-              [
-                ['rx', 'Refracción'],
-                ['k', 'Queratometría'],
-                ['pio', 'PIO / Paquim.'],
-                ['bmc', 'Biomicroscopía'],
-                ['fo', 'Fondo de ojo'],
-                ['conducta', 'Conductas']
-              ] as [TipoEvolucion, string][]
-            ).map(([tipo, label]) => (
-              <button
-                key={tipo}
-                type="button"
-                onClick={() => setModoEvolucion(tipo)}
-                className={`p-1.5 rounded border text-left font-bold transition-all ${
-                  modoEvolucion === tipo
-                    ? 'border-[#0e7c86] bg-[#0e7c86] text-white'
-                    : 'border-[#dde6ec] bg-[#f7fafb] text-[#16323f] hover:border-[#0e7c86]'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Sincronización con Geclisa */}
-        {paciente.geclisa_ficha_id && (
-          <div className="bg-[#f7fafb] border border-[#dde6ec] rounded-lg p-2.5 text-xs space-y-2">
-            <div className="text-[9px] uppercase font-black text-[#9db0bc] tracking-wider flex items-center justify-between">
-              <span>Geclisa</span>
-              <span className="text-[#0e7c86] font-bold">#{paciente.geclisa_ficha_id}</span>
-            </div>
-            <p className="text-[11px] text-[#728a99]">
-              Inyecta la evolución estructurada de texto directamente en la Historia Clínica nativa de Geclisa.
-            </p>
-            {consultaActiva && (
-              <button
-                type="button"
-                disabled={sincronizandoGeclisa}
-                onClick={() => onSincronizarGeclisa(consultaActiva.id)}
-                className={`w-full py-1.5 px-2 font-bold rounded text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 border ${
-                  consultaActiva.geclisa_hc_id
-                    ? 'bg-[#e4f3f4] text-[#0e7c86] border-[#c3e2e4] hover:bg-[#d0ecee]'
-                    : 'bg-white text-[#0e7c86] border-[#dde6ec] hover:bg-[#e4f3f4]'
-                }`}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${sincronizandoGeclisa ? 'animate-spin' : ''}`} />
-                {sincronizandoGeclisa
-                  ? 'Sincronizando...'
-                  : consultaActiva.geclisa_hc_id
-                  ? `Actualizar en Geclisa (hcId #${consultaActiva.geclisa_hc_id})`
-                  : 'Inyectar en HC Geclisa'}
-              </button>
-            )}
-            {consultaActiva?.geclisa_hc_id ? (
-              <div className="text-[10px] text-[#1a7f4b] font-bold flex items-center gap-1 bg-[#e6f5ec] px-2 py-1 rounded border border-[#b8e5cb]">
-                <Check className="w-3.5 h-3.5" />
-                Registrado en Geclisa nativo (hcId: #{consultaActiva.geclisa_hc_id})
-              </div>
-            ) : consultaActiva?.geclisa_sincronizado_en ? (
-              <div className="text-[10px] text-[#1a7f4b] font-medium flex items-center gap-1">
-                <Check className="w-3 h-3" />
-                Sincronizado {consultaActiva.geclisa_sincronizado_en.slice(0, 16).replace('T', ' ')}
-              </div>
-            ) : null}
-          </div>
-        )}
       </div>
 
       {/* Contenido Principal: Formulario de Visita o Tabla Comparativa */}
@@ -458,9 +445,10 @@ export default function TabEvolucion({
           </div>
         ) : (
           <div className="bg-white border border-[#dde6ec] rounded-xl p-8 text-center text-xs text-[#728a99] italic">
-            Seleccione una consulta o presione "+ Consulta" para comenzar.
+            Seleccione una consulta o presione &quot;+ Nueva Evolución&quot; para comenzar.
           </div>
         )}
+      </div>
       </div>
 
       {/* Modal para Registrar Adenda / Enmienda Formal */}
