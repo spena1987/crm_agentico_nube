@@ -774,6 +774,38 @@ def _calcular_diff_indicaciones(
     return len(campos) > 0, campos
 
 
+def _desdoblar_ordenes_medicas_si_corresponde(
+    items: List[Dict[str, Any]],
+    tipo_documento: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Si algún módulo contiene múltiples pedidos médicos (p.ej. `Solicito:` separados por `---`),
+    lo desdobla en módulos independientes para emitirlos por separado en Geclisa e imprimirlos en hojas distintas.
+    """
+    from app.services.indicaciones_pdf_service import _split_cuerpo_ordenes_si_multiples
+
+    resultado: List[Dict[str, Any]] = []
+    for item in items or []:
+        cuerpo = item.get("cuerpo_indicaciones") or item.get("texto_indicaciones") or ""
+        bloques = _split_cuerpo_ordenes_si_multiples(cuerpo, tipo_documento)
+        if len(bloques) <= 1:
+            resultado.append(item)
+            continue
+
+        for idx, bloque in enumerate(bloques):
+            nuevo = dict(item)
+            nuevo["id"] = f"{item.get('id') or 'mod'}-{idx + 1}"
+            nuevo["cuerpo_indicaciones"] = bloque
+            nuevo["orden"] = len(resultado) + 1
+            if idx > 0:
+                nuevo["medicamentos"] = []
+                nuevo["cuidados_generales"] = ""
+                nuevo["pautas_alarma"] = ""
+                nuevo.pop("geclisa_im_id", None)
+            resultado.append(_normalizar_modulo_clinico(nuevo))
+    return resultado
+
+
 def _agregar_resumen_modulos(modulos: List[Dict[str, Any]]) -> Tuple[str, List[Dict[str, Any]], str, str]:
     """Agrega campos planos de resumen desde modulos activos para cabecera y compatibilidad."""
     activos = _normalizar_lista_modulos(modulos)
@@ -944,6 +976,14 @@ def _append_version_emision(
             "cuidados_generales": cuidados_generales or "",
             "pautas_alarma": pautas_alarma or "",
         })]
+    modulos_norm = _desdoblar_ordenes_medicas_si_corresponde(modulos_norm, emision.get("tipo_documento"))
+    prev_mods = emision.get("modulos_emitidos_json") or []
+    geclisa_im_ids_prev = [
+        m.get("geclisa_im_id") for m in prev_mods if isinstance(m, dict) and m.get("geclisa_im_id")
+    ]
+    for idx, mod in enumerate(modulos_norm):
+        if not mod.get("geclisa_im_id") and idx < len(geclisa_im_ids_prev):
+            mod["geclisa_im_id"] = geclisa_im_ids_prev[idx]
 
     txt_resumen, meds_resumen, cuid_resumen, alar_resumen = _agregar_resumen_modulos(modulos_norm)
 
@@ -1043,6 +1083,7 @@ def _append_version_emision(
         "tipo_documento": emision.get("tipo_documento") or "postquirurgico",
         "titulo_documento": emision.get("titulo_documento") or "INDICACIONES MÉDICAS QUIRÚRGICAS (ACTUALIZADAS)",
         "geclisa_im_id": emision.get("geclisa_im_id"),
+        "geclisa_im_ids": geclisa_im_ids_prev,
         "fecha": fecha_pdf
     }
     config_diseno = {
@@ -1314,6 +1355,7 @@ def emitir_indicaciones_expediente(
         ]
 
     if items_a_emitir:
+        items_a_emitir = _desdoblar_ordenes_medicas_si_corresponde(items_a_emitir, tipo_documento)
         texto_final, meds_final, cuidados_final, alarmas_final = _agregar_resumen_modulos(items_a_emitir)
 
     fue_modificada, campos_modificados = _calcular_diff_indicaciones(baseline_modulos, items_a_emitir)
@@ -1370,6 +1412,7 @@ def emitir_indicaciones_expediente(
                     pre_id=int(medico_id),
                     texto_indicacion=texto_plano_geclisa,
                     es_internado=False,
+                    fecha_str=fecha_db,
                     usu_alta=usu_alta,
                     os_plan=paciente_os,
                     nro_afiliado=paciente_afiliado,

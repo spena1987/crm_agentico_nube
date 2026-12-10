@@ -218,3 +218,145 @@ def test_generar_pdf_indicacion_medica_fallback_local_banner():
     txt = "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf_res["pdf_bytes"])).pages)
     assert "SIN VALIDACIÓN ELECTRÓNICA" in txt.upper()
     assert "Validado clínicamente" not in txt
+
+
+def test_generar_pdf_ordenes_medicas_multiples_se_separan_en_hojas():
+    """Dos pedidos médicos separados por '---' deben imprimirse en formularios/hojas independientes."""
+    import io
+    from pypdf import PdfReader
+
+    datos = {
+        "paciente_nombre": "CAPRERA, SERGIO ALBERTO",
+        "paciente_dni": "17513723",
+        "practica_nombre": "COLOCACION INYECCION INTRAVITREA CON AVASTIN",
+        "ojo": "OI",
+        "medico_nombre": "GRAS, HERNAN",
+        "medico_matricula": "7307",
+        "tipo_documento": "orden_medica",
+        "titulo_documento": "ORDEN MÉDICA DE PROCEDIMIENTO",
+        "fecha": "01/12/2026",
+        "geclisa_im_id": 605931,
+        "geclisa_im_ids": [605931, 605932],
+        "cuerpo_indicaciones": (
+            "Solicito:\n\nColocación de Inyección intravítrea con Avastin ojo izquierdo\n\n"
+            "Diagnóstico:\nDMAE AO\n\n---\n\n"
+            "Solicito:\n\nOCT Digital Bilateral\n\nDiagnóstico:\nDegeneración Macular"
+        ),
+    }
+    pdf_res = generar_pdf_indicacion_medica(datos, guardar_en_disco=False)
+    pages = PdfReader(io.BytesIO(pdf_res["pdf_bytes"])).pages
+    assert len(pages) == 2
+
+    p1 = pages[0].extract_text() or ""
+    p2 = pages[1].extract_text() or ""
+    assert "Avastin" in p1
+    assert "OCT Digital Bilateral" not in p1
+    assert "#605931" in p1
+
+    assert "OCT Digital Bilateral" in p2
+    assert "Avastin" not in p2
+    assert "#605932" in p2
+
+
+def test_emitir_indicaciones_desdobla_ordenes_y_envia_fecha_emision_a_geclisa(monkeypatch):
+    """
+    Al emitir una orden con dos pedidos separados por '---', debe:
+    1) Desdoblarlos en 2 emisiones independientes a Geclisa con fecha_str=fecha_db.
+    2) Persistir modulos_emitidos_json con ambos geclisa_im_id y generar un PDF de 2 hojas.
+    """
+    from types import SimpleNamespace
+    import uuid
+    import app.services.indicaciones_service as ind_svc
+
+    asesoria_id = str(uuid.uuid4())
+    paciente_id = str(uuid.uuid4())
+    inserted_emisiones = []
+    geclisa_calls = []
+
+    class _MockQuery:
+        def __init__(self, table):
+            self.table = table
+            self._op = "select"
+            self._payload = None
+
+        def select(self, *args, **kwargs):
+            self._op = "select"
+            return self
+
+        def eq(self, *args, **kwargs):
+            return self
+
+        def limit(self, *args, **kwargs):
+            return self
+
+        def insert(self, payload):
+            self._op = "insert"
+            self._payload = payload
+            return self
+
+        def update(self, payload):
+            self._op = "update"
+            self._payload = payload
+            return self
+
+        def execute(self):
+            if self.table == "asesorias_quirurgicas" and self._op == "select":
+                return SimpleNamespace(data=[{
+                    "id": asesoria_id,
+                    "paciente_id": paciente_id,
+                    "practica_codigo": "34081",
+                    "practica_nombre": "COLOCACION INYECCION INTRAVITREA CON AVASTIN",
+                    "ojo": "OI",
+                    "medico_cirujano_id": 945,
+                    "medico_cirujano_nombre": "GRAS, HERNAN",
+                    "medico_cirujano_matricula": "7307",
+                    "cobertura_obra_social": "SANCOR",
+                    "pacientes": {
+                        "id": paciente_id,
+                        "nombre": "CAPRERA, SERGIO ALBERTO",
+                        "dni": "017513723",
+                        "geclisa_ficha_id": 318623,
+                        "telefono": "",
+                    },
+                }])
+            if self.table == "emisiones_indicaciones_geclisa" and self._op == "insert":
+                inserted_emisiones.append(self._payload)
+                return SimpleNamespace(data=[self._payload])
+            return SimpleNamespace(data=[{}])
+
+    class _MockSb:
+        def table(self, name):
+            return _MockQuery(name)
+
+    monkeypatch.setattr(ind_svc, "supabase", _MockSb())
+    monkeypatch.setattr(ind_svc, "_resolver_baseline_servidor", lambda **kwargs: ([], None, "mock"))
+
+    ids_seq = iter([605931, 605932])
+
+    def _mock_emitir_geclisa(**kwargs):
+        geclisa_calls.append(kwargs)
+        return {"success": True, "im_id": next(ids_seq)}
+
+    monkeypatch.setattr(ind_svc.geclisa_client, "emitir_indicacion_medica_geclisa", _mock_emitir_geclisa)
+
+    res = ind_svc.emitir_indicaciones_expediente(
+        asesoria_id=asesoria_id,
+        enviar_whatsapp=False,
+        tipo_documento="orden_medica",
+        fecha_emision="2026-12-01",
+        texto_override=(
+            "Solicito:\nColocación de Inyección intravítrea con Avastin ojo izquierdo\n\n"
+            "---\n\n"
+            "Solicito:\nOCT Digital Bilateral"
+        ),
+    )
+
+    assert res["success"] is True
+    assert res["geclisa_im_ids"] == [605931, 605932]
+    assert len(geclisa_calls) == 2
+    assert all(c["fecha_str"] == "2026-12-01" for c in geclisa_calls)
+    assert len(inserted_emisiones) == 1
+    mods = inserted_emisiones[0]["modulos_emitidos_json"]
+    assert len(mods) == 2
+    assert mods[0]["geclisa_im_id"] == 605931
+    assert mods[1]["geclisa_im_id"] == 605932

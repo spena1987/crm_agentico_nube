@@ -806,6 +806,11 @@ def servir_archivo_estatico(filename: str, regenerar: Optional[bool] = False):
                                 "pautas_alarma": fuente.get("pautas_alarma") or "",
                                 "modulos": fuente.get("modulos_emitidos_json") or [],
                                 "geclisa_im_id": fuente.get("geclisa_im_id") or emision_item.get("geclisa_im_id"),
+                                "geclisa_im_ids": fuente.get("geclisa_im_ids") or [
+                                    m.get("geclisa_im_id")
+                                    for m in (fuente.get("modulos_emitidos_json") or [])
+                                    if isinstance(m, dict) and m.get("geclisa_im_id")
+                                ],
                                 "fecha": fecha_pdf_fmt
                             }
                             generar_pdf_indicacion_medica(datos_rec, guardar_en_disco=True, filename_override=safe_filename)

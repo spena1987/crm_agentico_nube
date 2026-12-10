@@ -58,6 +58,31 @@ from app.services.markdown_utils import (
 )
 
 
+def _split_cuerpo_ordenes_si_multiples(raw_cuerpo: str, tipo_documento: Optional[str] = None) -> List[str]:
+    """
+    Si un texto contiene múltiples pedidos médicos (p.ej. separados por `---` en una orden_medica
+    o múltiples bloques `Solicito:`), los divide en formularios independientes.
+    """
+    txt = str(raw_cuerpo or "").strip()
+    if not txt:
+        return []
+
+    solicito_matches = re.findall(r"(?im)^\s*solicito\s*:", txt)
+    es_orden = str(tipo_documento or "").strip().lower() == "orden_medica"
+
+    if re.search(r"\n\s*---+\s*\n", txt) and (es_orden or len(solicito_matches) >= 2):
+        partes = [p.strip() for p in re.split(r"\n\s*---+\s*\n", txt) if p and p.strip()]
+        if len(partes) > 1:
+            return partes
+
+    if len(solicito_matches) >= 2:
+        partes = [p.strip() for p in re.split(r"(?im)(?=^\s*solicito\s*:)", txt) if p and p.strip()]
+        if len(partes) > 1:
+            return partes
+
+    return [txt]
+
+
 def generar_pdf_indicacion_medica(
     datos_emision: Dict[str, Any],
     config_diseno: Optional[Dict[str, Any]] = None,
@@ -259,8 +284,11 @@ def generar_pdf_indicacion_medica(
     modulos_raw = datos_emision.get("modulos")
     lista_indicaciones = []
 
+    geclisa_im_ids_raw = datos_emision.get("geclisa_im_ids") or []
+    geclisa_im_ids_list = [x for x in geclisa_im_ids_raw if x is not None]
+
     if isinstance(modulos_raw, list) and len(modulos_raw) > 0:
-        for m in modulos_raw:
+        for idx, m in enumerate(modulos_raw):
             if m.get("activo", True) is False:
                 continue
             txt = m.get("cuerpo_indicaciones") or m.get("texto_indicaciones") or ""
@@ -268,26 +296,38 @@ def generar_pdf_indicacion_medica(
             cuid = m.get("cuidados_generales") or ""
             alar = m.get("pautas_alarma") or ""
             if txt.strip() or meds or cuid.strip() or alar.strip():
+                mod_geclisa_id = m.get("geclisa_im_id")
+                if not mod_geclisa_id and idx < len(geclisa_im_ids_list):
+                    mod_geclisa_id = geclisa_im_ids_list[idx]
                 lista_indicaciones.append({
                     "titulo": m.get("titulo") or "INDICACIÓN MÉDICA",
                     "cuerpo": txt,
                     "medicamentos": meds,
                     "cuidados": cuid,
                     "alarmas": alar,
-                    "geclisa_im_id": m.get("geclisa_im_id")
+                    "geclisa_im_id": mod_geclisa_id
                 })
     
-    # Si no se pasó lista de módulos estructurados, armar un unico documento (sin split("---"))
+    # Si no se pasó lista de módulos estructurados, detectar si hay múltiples órdenes médicas (--- o múltiples Solicito:)
     if not lista_indicaciones:
         raw_cuerpo = datos_emision.get("cuerpo_indicaciones") or datos_emision.get("texto_indicaciones") or ""
-        lista_indicaciones.append({
-            "titulo": "INDICACIÓN MÉDICA",
-            "cuerpo": raw_cuerpo,
-            "medicamentos": datos_emision.get("medicamentos") or [],
-            "cuidados": datos_emision.get("cuidados_generales") or "",
-            "alarmas": datos_emision.get("pautas_alarma") or "",
-            "geclisa_im_id": geclisa_im_id
-        })
+        bloques_cuerpo = _split_cuerpo_ordenes_si_multiples(raw_cuerpo, datos_emision.get("tipo_documento"))
+        if not bloques_cuerpo:
+            bloques_cuerpo = [raw_cuerpo]
+        for idx, bloque in enumerate(bloques_cuerpo):
+            item_im_id = (
+                geclisa_im_ids_list[idx]
+                if idx < len(geclisa_im_ids_list)
+                else (geclisa_im_id if idx == 0 else None)
+            )
+            lista_indicaciones.append({
+                "titulo": "INDICACIÓN MÉDICA",
+                "cuerpo": bloque,
+                "medicamentos": (datos_emision.get("medicamentos") or []) if idx == 0 else [],
+                "cuidados": (datos_emision.get("cuidados_generales") or "") if idx == 0 else "",
+                "alarmas": (datos_emision.get("pautas_alarma") or "") if idx == 0 else "",
+                "geclisa_im_id": item_im_id
+            })
 
     # Diccionario canonico de reemplazo de variables
     vars_dict = build_indicaciones_vars_dict({
