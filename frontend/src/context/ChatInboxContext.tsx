@@ -272,6 +272,39 @@ export function ChatInboxProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
+      // Fallback acotado a Supabase si el backend no devolvió filas (p. ej. durante reinicio de Railway)
+      if (merged.length === 0 && (!resActivas.ok || !resArchivadas.ok)) {
+        const [{ data: fbActivas }, { data: fbArchivadas }] = await Promise.all([
+          supabase
+            .from('conversaciones')
+            .select(
+              'id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(id, nombre, telefono, telefono_fijo, dni, nro_hc, geclisa_ficha_id, obra_social, plan_cobertura, etapa_clinica)'
+            )
+            .eq('archivada', false)
+            .not('ultimo_mensaje', 'is', null)
+            .order('ultimo_mensaje_at', { ascending: false, nullsFirst: false })
+            .range(0, INITIAL_ACTIVAS_LIMIT - 1),
+          supabase
+            .from('conversaciones')
+            .select(
+              'id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(id, nombre, telefono, telefono_fijo, dni, nro_hc, geclisa_ficha_id, obra_social, plan_cobertura, etapa_clinica)'
+            )
+            .eq('archivada', true)
+            .not('ultimo_mensaje', 'is', null)
+            .order('ultimo_mensaje_at', { ascending: false, nullsFirst: false })
+            .range(0, INITIAL_ARCHIVADAS_LIMIT - 1),
+        ])
+        for (const c of [...((fbActivas as unknown as Conversacion[]) || []), ...((fbArchivadas as unknown as Conversacion[]) || [])]) {
+          if (c?.id && !seen.has(c.id)) {
+            seen.add(c.id)
+            merged.push({
+              ...c,
+              asignado_a: resolveOperadorAsignado(c.asignado_a_usuario_id, c.asignado_a),
+            })
+          }
+        }
+      }
+
       if (merged.length > 0) {
         const activeId = selectedConvIdRef.current
         setConversaciones(merged.map((c) => (c.id === activeId ? { ...c, unread_count: 0 } : c)))

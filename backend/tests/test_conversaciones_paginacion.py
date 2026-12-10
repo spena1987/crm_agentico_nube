@@ -39,10 +39,17 @@ class _FakeTableQuery:
         self._filters.append((col, val))
         return self
 
-    def not_(self, col, op, val):
-        if op == "is" and val == "null":
-            self._filters.append((f"__not_null__{col}", True))
-        return self
+    @property
+    def not_(self):
+        parent = self
+
+        class _NotHelper:
+            def is_(self, col, val):
+                if val == "null":
+                    parent._filters.append((f"__not_null__{col}", True))
+                return parent
+
+        return _NotHelper()
 
     def in_(self, col, vals):
         self._in_filters.append((col, set(vals)))

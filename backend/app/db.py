@@ -742,7 +742,7 @@ def obtener_conversaciones(
         try:
             query = supabase.table("conversaciones").select(
                 f"id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, {pac_projection}"
-            ).not_("ultimo_mensaje", "is", "null")
+            ).not_.is_("ultimo_mensaje", "null")
             if solo_archivadas:
                 query = query.or_("archivada.eq.true,estado_gestion.eq.RESUELTO")
             elif not incluir_archivadas:
@@ -757,7 +757,7 @@ def obtener_conversaciones(
             logger.warning(f"Fallback a campos base en conversaciones: {sel_err}")
             query = supabase.table("conversaciones").select(
                 f"id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, {pac_projection}"
-            ).not_("ultimo_mensaje", "is", "null")
+            ).not_.is_("ultimo_mensaje", "null")
             if solo_archivadas:
                 query = query.eq("archivada", True)
             elif not incluir_archivadas:
@@ -901,7 +901,7 @@ def obtener_metricas_conversaciones(usuario_id: Optional[str] = None):
                     res = (
                         supabase.table("conversaciones")
                         .select("id, bot_disabled, archivada, unread_count, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, metadata_json")
-                        .not_("ultimo_mensaje", "is", "null")
+                        .not_.is_("ultimo_mensaje", "null")
                         .order("id")
                         .range(offset, offset + page_size - 1)
                         .execute()
@@ -910,7 +910,7 @@ def obtener_metricas_conversaciones(usuario_id: Optional[str] = None):
                     res = (
                         supabase.table("conversaciones")
                         .select("id, bot_disabled, archivada, unread_count, ultimo_mensaje, metadata_json")
-                        .not_("ultimo_mensaje", "is", "null")
+                        .not_.is_("ultimo_mensaje", "null")
                         .order("id")
                         .range(offset, offset + page_size - 1)
                         .execute()
