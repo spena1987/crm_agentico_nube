@@ -2850,10 +2850,12 @@ export default function ChatInbox() {
                     const isFailed = msg.metadata_json?.delivery_status === 'fallido' || 
                                      msg.metadata_json?.delivery_status === 'failed' || 
                                      Boolean(msg.metadata_json?.error_message)
-                    const isWindowClosedError = Boolean(
+                    const isUndeliverableError =
+                      Number(msg.metadata_json?.error_code) === 131026 ||
+                      String(msg.metadata_json?.error_message || '').toLowerCase().includes('undeliverable')
+                    const isWindowClosedError = !isUndeliverableError && Boolean(
                       msg.metadata_json?.is_window_closed_error ||
                       msg.metadata_json?.error_code === 131047 ||
-                      msg.metadata_json?.error_code === 131026 ||
                       String(msg.metadata_json?.error_message || '').toLowerCase().includes('re-engagement') ||
                       String(msg.metadata_json?.error_message || '').toLowerCase().includes('24 hour')
                     )
@@ -3098,7 +3100,11 @@ export default function ChatInbox() {
                                 <div className="mt-2 pt-2 border-t border-rose-800/70 flex flex-col gap-1.5 text-xs select-none">
                                   <div className="flex items-center gap-1.5 text-rose-300 font-bold text-[11px]">
                                     <AlertCircle size={13} className="text-rose-400 shrink-0" />
-                                    <span>No entregado: {msg.metadata_json?.error_message || 'Error de entrega en Meta'}</span>
+                                    <span>
+                                      {isUndeliverableError
+                                        ? 'No entregado (131026): número sin WhatsApp activo o bloqueado — verificar teléfono alternativo.'
+                                        : `No entregado: ${msg.metadata_json?.error_message || 'Error de entrega en Meta'}`}
+                                    </span>
                                   </div>
                                   <div className="flex items-center gap-2 mt-0.5">
                                     {isWindowClosedError ? (
