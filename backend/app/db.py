@@ -232,6 +232,15 @@ def crear_paciente(telefono: str, nombre: str = None, email: str = None):
         logger.error(f"Error al crear paciente {telefono}: {e}")
         return None
 
+def _es_paciente_provisional(pac: Optional[dict]) -> bool:
+    """Retorna True si el registro es un contacto rápido/provisional sin DNI ni Ficha Geclisa."""
+    if not pac or not isinstance(pac, dict):
+        return True
+    tiene_ficha = bool(pac.get("geclisa_ficha_id"))
+    tiene_dni = bool(str(pac.get("dni") or "").strip())
+    return not tiene_ficha and not tiene_dni
+
+
 def crear_o_actualizar_paciente_geclisa(payload: dict):
     """
     Inserta o actualiza un paciente proveniente de Geclisa,
@@ -255,8 +264,14 @@ def crear_o_actualizar_paciente_geclisa(payload: dict):
             paciente_existente = get_paciente_by_geclisa_id(ficha_id)
         if not paciente_existente and dni:
             paciente_existente = get_paciente_by_dni(dni)
+            if not paciente_existente and str(dni).lstrip("0") != str(dni):
+                paciente_existente = get_paciente_by_dni(str(dni).lstrip("0"))
         if not paciente_existente and telefono and not telefono.startswith("temp_"):
-            paciente_existente = get_paciente_by_telefono(telefono)
+            cand_tel = get_paciente_by_telefono(telefono)
+            # Solo reutilizar por teléfono si el registro existente es provisional (sin DNI ni Ficha Geclisa).
+            # Si ya pertenece a otro paciente formal (p.ej. hermano/familiar con mismo teléfono), crear ficha separada.
+            if cand_tel and (_es_paciente_provisional(cand_tel) or (not ficha_id and not dni)):
+                paciente_existente = cand_tel
 
         datos = {
             "nombre": payload.get("nombre_completo") or payload.get("nombre") or "Paciente Sin Nombre",
@@ -367,41 +382,54 @@ def vincular_o_fusionar_paciente_con_geclisa(
             target_id = paciente_existente["id"]
             logger.info(f"Paciente Geclisa encontrado en CRM (ID: {target_id}). Fusionando y actualizando...")
 
-            # Si el chat estaba asociado a un paciente temporal diferente, transferir registros primero
+            # Si el chat estaba asociado a un paciente temporal diferente, transferir registros SOLO si es provisional
             if paciente_temporal_id and paciente_temporal_id != target_id:
-                logger.info(f"Transferir registros de paciente temporal {paciente_temporal_id} -> {target_id}...")
-                
-                # 1. Reasignar presupuestos
-                supabase.table("presupuestos").update({"paciente_id": target_id}).eq("paciente_id", paciente_temporal_id).execute()
-                
-                # 2. Reasignar asesorías quirúrgicas
-                supabase.table("asesorias_quirurgicas").update({"paciente_id": target_id}).eq("paciente_id", paciente_temporal_id).execute()
-
-                # 3. Reasignar conversaciones y mensajes
-                conv_temp = supabase.table("conversaciones").select("*").eq("paciente_id", paciente_temporal_id).execute()
-                if conv_temp.data:
-                    conv_temp_id = conv_temp.data[0]["id"]
-                    
-                    # Verificar si el paciente real ya tenía una conversación
-                    conv_real = supabase.table("conversaciones").select("*").eq("paciente_id", target_id).execute()
-                    if conv_real.data:
-                        conv_real_id = conv_real.data[0]["id"]
-                        # Mover mensajes del chat temporal al chat real
-                        supabase.table("mensajes").update({"conversacion_id": conv_real_id}).eq("conversacion_id", conv_temp_id).execute()
-                        # Eliminar conversación temporal vacía
-                        supabase.table("conversaciones").delete().eq("id", conv_temp_id).execute()
-                    else:
-                        # Reasignar la conversación directamente al paciente real
-                        supabase.table("conversaciones").update({"paciente_id": target_id}).eq("id", conv_temp_id).execute()
-
-                # 4. Eliminar el registro temporal huérfano para liberar el constraint único de teléfono
+                es_provisional = True
                 try:
-                    # Liberar teléfono temporal primero por seguridad
-                    supabase.table("pacientes").update({"telefono": f"temp_fused_{paciente_temporal_id[:8]}"}).eq("id", paciente_temporal_id).execute()
-                    supabase.table("pacientes").delete().eq("id", paciente_temporal_id).execute()
-                    logger.info(f"Registro temporal {paciente_temporal_id} eliminado exitosamente tras fusión.")
-                except Exception as del_err:
-                    logger.warning(f"No se pudo eliminar paciente temporal {paciente_temporal_id}: {del_err}")
+                    t_res = supabase.table("pacientes").select("id, dni, geclisa_ficha_id, nombre").eq("id", paciente_temporal_id).limit(1).execute()
+                    if t_res and t_res.data:
+                        es_provisional = _es_paciente_provisional(t_res.data[0])
+                except Exception:
+                    es_provisional = True
+
+                if not es_provisional:
+                    logger.info(
+                        f"Paciente {paciente_temporal_id} ya es una ficha formal de Geclisa; "
+                        f"se conserva separado de {target_id} (teléfono familiar compartido)."
+                    )
+                else:
+                    logger.info(f"Transferir registros de paciente temporal {paciente_temporal_id} -> {target_id}...")
+                    
+                    # 1. Reasignar presupuestos
+                    supabase.table("presupuestos").update({"paciente_id": target_id}).eq("paciente_id", paciente_temporal_id).execute()
+                    
+                    # 2. Reasignar asesorías quirúrgicas
+                    supabase.table("asesorias_quirurgicas").update({"paciente_id": target_id}).eq("paciente_id", paciente_temporal_id).execute()
+
+                    # 3. Reasignar conversaciones y mensajes
+                    conv_temp = supabase.table("conversaciones").select("*").eq("paciente_id", paciente_temporal_id).execute()
+                    if conv_temp.data:
+                        conv_temp_id = conv_temp.data[0]["id"]
+                        
+                        # Verificar si el paciente real ya tenía una conversación
+                        conv_real = supabase.table("conversaciones").select("*").eq("paciente_id", target_id).execute()
+                        if conv_real.data:
+                            conv_real_id = conv_real.data[0]["id"]
+                            # Mover mensajes del chat temporal al chat real
+                            supabase.table("mensajes").update({"conversacion_id": conv_real_id}).eq("conversacion_id", conv_temp_id).execute()
+                            # Eliminar conversación temporal vacía
+                            supabase.table("conversaciones").delete().eq("id", conv_temp_id).execute()
+                        else:
+                            # Reasignar la conversación directamente al paciente real
+                            supabase.table("conversaciones").update({"paciente_id": target_id}).eq("id", conv_temp_id).execute()
+
+                    # 4. Eliminar el registro temporal huérfano
+                    try:
+                        supabase.table("pacientes").update({"telefono": f"temp_fused_{paciente_temporal_id[:8]}"}).eq("id", paciente_temporal_id).execute()
+                        supabase.table("pacientes").delete().eq("id", paciente_temporal_id).execute()
+                        logger.info(f"Registro temporal {paciente_temporal_id} eliminado exitosamente tras fusión.")
+                    except Exception as del_err:
+                        logger.warning(f"No se pudo eliminar paciente temporal {paciente_temporal_id}: {del_err}")
 
             # Ahora actualizar datos del paciente existente (incluyendo su nuevo teléfono de WhatsApp libre de conflicto)
             resp = supabase.table("pacientes").update(datos_limpios).eq("id", target_id).execute()

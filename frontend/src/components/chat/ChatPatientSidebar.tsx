@@ -24,7 +24,8 @@ import {
   Database,
   FolderOpen,
   CheckCheck,
-  BellRing
+  BellRing,
+  Users
 } from 'lucide-react'
 import Link from 'next/link'
 import { supabase } from '@/lib/supabase'
@@ -60,6 +61,37 @@ export default function ChatPatientSidebar({
 }: PatientSidebarProps) {
   // Estado local enriquecido del paciente (con fallback a BD)
   const [pacienteInfo, setPacienteInfo] = useState<any>(paciente || {})
+  const [familiaresCompartidos, setFamiliaresCompartidos] = useState<Array<{
+    id: string
+    nombre: string
+    dni?: string | null
+    nro_hc?: string | null
+    geclisa_ficha_id?: number | null
+  }>>([])
+
+  useEffect(() => {
+    const tel = pacienteInfo?.telefono || paciente?.telefono
+    const currentId = pacienteInfo?.id || paciente?.id
+    if (!tel || typeof tel !== 'string' || tel.startsWith('temp_')) {
+      setFamiliaresCompartidos([])
+      return
+    }
+    let cancelled = false
+    const cargarFamiliares = async () => {
+      const { data, error } = await supabase
+        .from('pacientes')
+        .select('id, nombre, dni, nro_hc, geclisa_ficha_id')
+        .eq('telefono', tel)
+        .order('nombre', { ascending: true })
+      if (!cancelled && !error && data) {
+        setFamiliaresCompartidos(data.filter((p: any) => p.id !== currentId))
+      }
+    }
+    cargarFamiliares()
+    return () => {
+      cancelled = true
+    }
+  }, [pacienteInfo?.telefono, paciente?.telefono, pacienteInfo?.id, paciente?.id])
 
   // Estados para Casos Quirúrgicos y Recordatorios
   const [casosQuirurgicos, setCasosQuirurgicos] = useState<any[]>([])
@@ -384,6 +416,34 @@ export default function ChatPatientSidebar({
                 )}
               </div>
             )}
+
+          {familiaresCompartidos.length > 0 && (
+            <div className="mt-2 p-2.5 rounded-lg bg-indigo-950/50 border border-indigo-500/40 space-y-1.5">
+              <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-indigo-300">
+                <Users size={12} className="text-indigo-400 shrink-0" />
+                <span>Grupo familiar · {familiaresCompartidos.length + 1} pacientes con este teléfono</span>
+              </div>
+              <div className="space-y-1">
+                {familiaresCompartidos.map((fam) => (
+                  <Link
+                    key={fam.id}
+                    href={`/pacientes?id=${fam.id}`}
+                    target="_blank"
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-900/60 hover:bg-slate-800/80 border border-slate-700/50 text-[10.5px] text-slate-200 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate">{fam.nombre}</div>
+                      <div className="text-[9.5px] text-slate-400 truncate">
+                        {fam.nro_hc ? `HC ${fam.nro_hc}` : 'Sin HC'}
+                        {fam.dni ? ` · DNI ${fam.dni}` : ''}
+                      </div>
+                    </div>
+                    <ExternalLink size={11} className="text-indigo-400 shrink-0" />
+                  </Link>
+                ))}
+              </div>
+            </div>
+          )}
 
             <div className="flex items-center gap-2">
               <Stethoscope size={13} className="text-blue-400 shrink-0" />

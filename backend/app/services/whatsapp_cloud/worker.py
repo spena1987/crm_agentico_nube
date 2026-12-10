@@ -817,8 +817,25 @@ async def handle_inbound_message(msg_dict: Dict[str, Any], phone_number_id: Opti
     try:
         paciente_res = supabase.table("pacientes").select("id, nombre").eq("telefono", normalized_phone).execute()
         paciente_id = None
-        if paciente_res.data and len(paciente_res.data) > 0:
+        if paciente_res.data and len(paciente_res.data) == 1:
             paciente_id = paciente_res.data[0]["id"]
+        elif paciente_res.data and len(paciente_res.data) > 1:
+            # Teléfono compartido por grupo familiar: priorizar al familiar con conversación más reciente
+            cand_ids = [p["id"] for p in paciente_res.data if p.get("id")]
+            paciente_id = cand_ids[0]
+            try:
+                conv_rec = (
+                    supabase.table("conversaciones")
+                    .select("paciente_id")
+                    .in_("paciente_id", cand_ids)
+                    .order("updated_at", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                if conv_rec and conv_rec.data and conv_rec.data[0].get("paciente_id"):
+                    paciente_id = conv_rec.data[0]["paciente_id"]
+            except Exception:
+                pass
         else:
             clean_digits = "".join(filter(str.isdigit, normalized_phone))
             if len(clean_digits) >= 8:
