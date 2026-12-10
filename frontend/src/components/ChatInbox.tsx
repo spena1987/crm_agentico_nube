@@ -92,6 +92,7 @@ import {
 export type { OperadorAsignado }
 export { getPatient }
 import { BACKEND_URL, apiFetch } from '@/lib/api'
+import { useChatInbox } from '@/context/ChatInboxContext'
 import { 
   getCalendarDayKey,
   formatDateBadge, 
@@ -108,37 +109,74 @@ export default function ChatInbox() {
   const currentUserId = user?.id
   const currentUserIdRef = useRef<string | undefined>(currentUserId)
   currentUserIdRef.current = currentUserId
-  const [conversaciones, setConversaciones] = useState<Conversacion[]>([])
-  const [selectedConvId, setSelectedConvId] = useState<string | null>(null)
+
+  const {
+    conversaciones,
+    setConversaciones,
+    metricasGlobales,
+    setMetricasGlobales,
+    operadores,
+    cargandoOperadores,
+    cargandoConversaciones,
+    setCargandoConversaciones,
+    selectedConvId,
+    setSelectedConvId,
+    activeTab,
+    setActiveTab,
+    filtroOperadorId,
+    setFiltroOperadorId,
+    searchQuery,
+    setSearchQuery,
+    searchResults,
+    setSearchResults,
+    searchingServer,
+    draftsByConv,
+    setDraftForConv,
+    waStatus,
+    hasMoreActivas,
+    hasMoreArchivadas,
+    setHasMoreArchivadas,
+    realtimeConnected,
+    messagesVersion,
+    messagesCacheRef,
+    hasMoreMessagesByConv,
+    cursorByConvRef,
+    staleThreadsRef,
+    getCachedMessages,
+    setThreadMessages,
+    ensureInitialized,
+    fetchConversacionesBootstrap,
+    refreshMetricas,
+    fetchWAStatus,
+    loadMoreActivas,
+    searchArchivedServerSide,
+  } = useChatInbox()
+
   const [mensajes, setMensajes] = useState<Mensaje[]>([])
-  const [nuevoMensaje, setNuevoMensaje] = useState('')
+  const [nuevoMensaje, setNuevoMensajeState] = useState('')
   const [cargandoMensajes, setCargandoMensajes] = useState(false)
-  const [cargandoConversaciones, setCargandoConversaciones] = useState(true)
-  const [hasMoreArchivadas, setHasMoreArchivadas] = useState(true)
+  const [cargandoMensajesAnteriores, setCargandoMensajesAnteriores] = useState(false)
   const [cargandoMasArchivadas, setCargandoMasArchivadas] = useState(false)
-  const archivedLimitRef = useRef(100)
-  const [metricasGlobales, setMetricasGlobales] = useState<{
-    mis_chats: number
-    mis_no_leidos: number
-    sin_asignar: number
-    total_activas: number
-    bot_activos: number
-    archivados: number
-  } | null>(null)
-  const [waStatus, setWaStatus] = useState<WAStatus | null>(null)
-  
-  // Triaging y Filtros Multi-Operador
-  const [activeTab, setActiveTab] = useState<'mis_chats' | 'sin_asignar' | 'todos' | 'bot' | 'archivados'>('mis_chats')
-  const [filtroOperadorId, setFiltroOperadorId] = useState<string>('todos')
-  const [searchQuery, setSearchQuery] = useState('')
+  const [cargandoMasActivas, setCargandoMasActivas] = useState(false)
+  const archivedLimitRef = useRef(20)
   const [showSimulator, setShowSimulator] = useState(false)
   const [stagedAiDraft, setStagedAiDraft] = useState<string | null>(null)
 
-  // Operadores disponibles y gestión de traspasos
-  const [operadores, setOperadores] = useState<OperadorAsignado[]>([])
+  const setNuevoMensaje = useCallback(
+    (valOrUpdater: React.SetStateAction<string>) => {
+      setNuevoMensajeState((prev) => {
+        const nextVal = typeof valOrUpdater === 'function' ? valOrUpdater(prev) : valOrUpdater
+        if (selectedConvId) {
+          setDraftForConv(selectedConvId, nextVal)
+        }
+        return nextVal
+      })
+    },
+    [selectedConvId, setDraftForConv]
+  )
+
   const operadoresRef = useRef<OperadorAsignado[]>([])
   operadoresRef.current = operadores
-  const [cargandoOperadores, setCargandoOperadores] = useState(false)
   const [showDerivarModal, setShowDerivarModal] = useState(false)
   const [derivarUsuarioId, setDerivarUsuarioId] = useState('')
   const [derivarNota, setDerivarNota] = useState('')
@@ -409,7 +447,6 @@ export default function ChatInbox() {
   const [showTemplateModal, setShowTemplateModal] = useState<boolean>(false)
   const [forwardingMessage, setForwardingMessage] = useState<Mensaje | null>(null)
 
-  const messagesCacheRef = useRef<Record<string, Mensaje[]>>({})
   const conversacionesRef = useRef<Conversacion[]>([])
   const selectedConvIdRef = useRef<string | null>(null)
 
@@ -420,6 +457,7 @@ export default function ChatInbox() {
   useEffect(() => {
     selectedConvIdRef.current = selectedConvId
     setStagedAiDraft(null)
+    setNuevoMensajeState(selectedConvId ? (draftsByConv[selectedConvId] || '') : '')
   }, [selectedConvId])
 
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -549,116 +587,22 @@ export default function ChatInbox() {
     }
   }, [selectedConvId])
 
-  const fetchWAStatus = async () => {
-    try {
-      const res = await apiFetch('/api/whatsapp/status')
-      if (res.ok) {
-        const data = await res.json()
-        setWaStatus(data)
-      }
-    } catch (err) {}
-  }
-
   const searchParams = useSearchParams()
   const paramConvId = searchParams ? (searchParams.get('conv') || searchParams.get('id')) : null
   const paramPacienteId = searchParams ? searchParams.get('pacienteId') : null
   const paramTelefono = searchParams ? searchParams.get('telefono') : null
   const paramMensaje = searchParams ? (searchParams.get('mensaje') || searchParams.get('texto')) : null
 
-  const refreshMetricas = useCallback(async () => {
-    try {
-      const activeUserId = currentUserIdRef.current
-      const metricsUrl = activeUserId
-        ? `/api/conversaciones/metricas?usuario_id=${encodeURIComponent(activeUserId)}`
-        : '/api/conversaciones/metricas'
-      const resMetricas = await apiFetch(metricsUrl, { cache: 'no-store' })
-      if (resMetricas.ok) {
-        const mData = await resMetricas.json()
-        if (mData && typeof mData.total_activas === 'number') {
-          setMetricasGlobales(mData)
-        }
-      }
-    } catch (e) {}
-  }, [])
-
   const fetchConversaciones = async (isBackground = false) => {
-    try {
-      if (!isBackground && conversacionesRef.current.length === 0) {
-        setCargandoConversaciones(true)
-      }
-      let convs: Conversacion[] = []
-      
+    await fetchConversacionesBootstrap(isBackground)
+  }
+
+  // Deep-link de navegación (?conv=, ?pacienteId=, ?telefono=) una vez cargadas las conversaciones
+  useEffect(() => {
+    const convs = conversaciones
+    if (convs.length === 0 && !paramConvId && !paramPacienteId && !paramTelefono) return
+    const resolveDeepLinks = async () => {
       try {
-        const activeUserId = currentUserIdRef.current
-        const metricsUrl = activeUserId
-          ? `/api/conversaciones/metricas?usuario_id=${encodeURIComponent(activeUserId)}`
-          : '/api/conversaciones/metricas'
-        const [resActivas, resArchivadas, resMetricas] = await Promise.all([
-          apiFetch('/api/conversaciones?incluir_archivadas=false&limit=1000&offset=0', { cache: 'no-store' }),
-          apiFetch(`/api/conversaciones?solo_archivadas=true&limit=${archivedLimitRef.current}&offset=0`, { cache: 'no-store' }),
-          apiFetch(metricsUrl, { cache: 'no-store' }).catch(() => null),
-        ])
-
-        const activas: Conversacion[] = resActivas.ok ? ((await resActivas.json()) || []) : []
-        const archivadas: Conversacion[] = resArchivadas.ok ? ((await resArchivadas.json()) || []) : []
-
-        if (Array.isArray(activas) || Array.isArray(archivadas)) {
-          const seen = new Set<string>()
-          const merged: Conversacion[] = []
-          for (const c of [...(Array.isArray(activas) ? activas : []), ...(Array.isArray(archivadas) ? archivadas : [])]) {
-            if (c?.id && !seen.has(c.id)) {
-              seen.add(c.id)
-              merged.push(c)
-            }
-          }
-          convs = merged
-          if (resArchivadas.ok && Array.isArray(archivadas)) {
-            setHasMoreArchivadas(archivadas.length >= archivedLimitRef.current)
-          }
-        }
-
-        if (resMetricas && resMetricas.ok) {
-          const mData = await resMetricas.json()
-          if (mData && typeof mData.total_activas === 'number') {
-            setMetricasGlobales(mData)
-          }
-        }
-      } catch (e) {}
-
-      if (convs.length === 0 && conversacionesRef.current.length === 0) {
-        const { data, error } = await supabase
-          .from('conversaciones')
-          .select(`
-            id,
-            paciente_id,
-            bot_disabled,
-            archivada,
-            agente_asignado_codigo,
-            asignado_a_usuario_id,
-            estado_gestion,
-            ultimo_mensaje,
-            ultimo_mensaje_at,
-            updated_at,
-            unread_count,
-            metadata_json,
-            pacientes (*)
-          `)
-          .not('ultimo_mensaje', 'is', null)
-          .order('ultimo_mensaje_at', { ascending: false, nullsFirst: false })
-          .range(0, 999)
-        
-        if (!error && data) {
-          convs = ((data as unknown as Conversacion[]) || []).map((c) => ({
-            ...c,
-            asignado_a: resolveOperadorAsignado(c.asignado_a_usuario_id, c.asignado_a)
-          }))
-        }
-      }
-
-      if (convs.length > 0) {
-        const activeId = selectedConvIdRef.current
-        setConversaciones(convs.map((c) => (c.id === activeId ? { ...c, unread_count: 0 } : c)))
-      }
       
       if (paramConvId && !selectedConvIdRef.current) {
         const target = convs.find((c) => c.id === paramConvId)
@@ -732,10 +676,20 @@ export default function ChatInbox() {
           console.error('Error iniciando conversación on-demand para deep link de paciente:', errInit)
         }
       }
-    } catch (err) {
-      console.error('Error cargando conversaciones:', err)
+      } catch (err) {
+        console.error('Error en deep link de conversaciones:', err)
+      }
+    }
+    resolveDeepLinks()
+  }, [conversaciones.length, paramConvId, paramPacienteId, paramTelefono])
+
+  const cargarMasActivas = async () => {
+    if (cargandoMasActivas || !hasMoreActivas) return
+    try {
+      setCargandoMasActivas(true)
+      await loadMoreActivas()
     } finally {
-      setCargandoConversaciones(false)
+      setCargandoMasActivas(false)
     }
   }
 
@@ -744,7 +698,7 @@ export default function ChatInbox() {
     try {
       setCargandoMasArchivadas(true)
       const nextOffset = archivedLimitRef.current
-      const pageSize = 100
+      const pageSize = 20
       const res = await apiFetch(`/api/conversaciones?solo_archivadas=true&limit=${pageSize}&offset=${nextOffset}`, { cache: 'no-store' })
       if (!res.ok) return
       const apiData = await res.json()
@@ -774,8 +728,12 @@ export default function ChatInbox() {
 
   const fetchMensajes = async (convId: string) => {
     try {
-      const cached = messagesCacheRef.current[convId]
-      if (cached && cached.length > 0) {
+      const cached = getCachedMessages(convId)
+      const isStale = Boolean(staleThreadsRef.current[convId])
+      if (cached && cached.length > 0 && !isStale) {
+        setMensajes(cached)
+        setCargandoMensajes(false)
+      } else if (cached && cached.length > 0) {
         setMensajes(cached)
         setCargandoMensajes(false)
       } else {
@@ -784,13 +742,19 @@ export default function ChatInbox() {
       }
 
       let msgs: Mensaje[] = []
+      let hasMore = false
+      let nextCursor: { created_at: string; id: string } | null = null
 
       try {
-        const res = await apiFetch(`/api/conversaciones/${convId}/mensajes`, { cache: 'no-store' })
+        const res = await apiFetch(`/api/conversaciones/${convId}/mensajes?paginated=true&limit=50`, { cache: 'no-store' })
         if (res.ok) {
-          const apiMsgs = await res.json()
-          if (Array.isArray(apiMsgs)) {
-            msgs = apiMsgs
+          const payload = await res.json()
+          if (Array.isArray(payload)) {
+            msgs = payload
+          } else if (payload && Array.isArray(payload.items)) {
+            msgs = payload.items
+            hasMore = Boolean(payload.has_more)
+            nextCursor = payload.next_cursor || null
           }
         }
       } catch (e) {}
@@ -800,10 +764,16 @@ export default function ChatInbox() {
           .from('mensajes')
           .select('*')
           .eq('conversacion_id', convId)
-          .order('created_at', { ascending: true })
-        
+          .order('created_at', { ascending: false })
+          .limit(51)
+
         if (!error && data) {
-          msgs = (data as unknown as Mensaje[]) || []
+          hasMore = data.length > 50
+          const slice = data.slice(0, 50).reverse() as unknown as Mensaje[]
+          msgs = slice
+          if (hasMore && slice.length > 0) {
+            nextCursor = { created_at: slice[0].created_at, id: slice[0].id }
+          }
         }
       }
 
@@ -814,12 +784,12 @@ export default function ChatInbox() {
           uniqueMap.set(dedupKey, m)
         }
         const finalMsgs = Array.from(uniqueMap.values())
-        messagesCacheRef.current[convId] = finalMsgs
+        setThreadMessages(convId, finalMsgs, hasMore, nextCursor)
         if (selectedConvIdRef.current === convId) {
           setMensajes(finalMsgs)
         }
       } else if (!cached || cached.length === 0) {
-        messagesCacheRef.current[convId] = []
+        setThreadMessages(convId, [], false, null)
         if (selectedConvIdRef.current === convId) {
           setMensajes([])
         }
@@ -833,39 +803,64 @@ export default function ChatInbox() {
     }
   }
 
-  useEffect(() => {
-    fetchConversaciones()
-    fetchWAStatus()
-    const intervalStatus = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      fetchWAStatus()
-    }, 30000)
-    
-    const intervalConvs = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      fetchConversaciones(true)
-    }, 30000)
+  const loadOlderMessages = async () => {
+    if (!selectedConvId || cargandoMensajesAnteriores) return
+    const cursor = cursorByConvRef.current[selectedConvId]
+    if (!cursor?.created_at) return
+    try {
+      setCargandoMensajesAnteriores(true)
+      const params = new URLSearchParams({
+        paginated: 'true',
+        limit: '50',
+        before: cursor.created_at,
+      })
+      if (cursor.id) params.set('before_id', cursor.id)
+      const res = await apiFetch(`/api/conversaciones/${selectedConvId}/mensajes?${params.toString()}`, { cache: 'no-store' })
+      if (!res.ok) return
+      const payload = await res.json()
+      const older: Mensaje[] = Array.isArray(payload?.items) ? payload.items : []
+      const hasMore = Boolean(payload?.has_more)
+      const nextCursor = payload?.next_cursor || null
 
-    const onFocus = () => {
-      if (typeof document !== 'undefined' && document.hidden) return
-      fetchConversaciones(true)
-      fetchWAStatus()
+      const currentMsgs = messagesCacheRef.current[selectedConvId] || mensajes
+      const uniqueMap = new Map<string, Mensaje>()
+      for (const m of [...older, ...currentMsgs]) {
+        const dedupKey = m.metadata_json?.wamid || m.metadata_json?.whatsapp_message_id ? `wa_${m.metadata_json?.wamid || m.metadata_json?.whatsapp_message_id}` : m.id
+        uniqueMap.set(dedupKey, m)
+      }
+      const merged = Array.from(uniqueMap.values())
+      setThreadMessages(selectedConvId, merged, hasMore, nextCursor)
+      setMensajes(merged)
+    } catch (e) {
+      console.error('Error cargando mensajes anteriores:', e)
+    } finally {
+      setCargandoMensajesAnteriores(false)
     }
-    window.addEventListener('focus', onFocus)
+  }
 
-    return () => {
-      clearInterval(intervalStatus)
-      clearInterval(intervalConvs)
-      window.removeEventListener('focus', onFocus)
-    }
-  }, [])
-
-  // Re-sincronizar métricas y conversaciones una vez que currentUserId esté resuelto (evita stale closure en 0)
+  // Activación perezosa del proveedor persistente al entrar por primera vez a /chat
   useEffect(() => {
     if (currentUserId) {
-      fetchConversaciones(true)
+      ensureInitialized()
     }
-  }, [currentUserId])
+  }, [currentUserId, ensureInitialized])
+
+  // Búsqueda server-side en conversaciones cerradas (?q=) con debounce de 300ms
+  useEffect(() => {
+    if (activeTab !== 'archivados') {
+      setSearchResults(null)
+      return
+    }
+    const clean = searchQuery.trim()
+    if (clean.length < 2) {
+      setSearchResults(null)
+      return
+    }
+    const timer = setTimeout(() => {
+      searchArchivedServerSide(clean)
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [activeTab, searchQuery, searchArchivedServerSide, setSearchResults])
 
   // Control inteligente de posición de scroll
   const handleScroll = () => {
@@ -919,6 +914,9 @@ export default function ChatInbox() {
     // Sincronizar lectura con backend (el backend verifica si unread_count > 0 antes de persistir)
     apiFetch(`/api/conversaciones/${selectedConvId}/leer`, { method: 'POST' }).catch(() => {})
 
+    // Solo ejecutar polling de respaldo si Supabase Realtime no está suscripto
+    if (realtimeConnected) return
+
     const intervalMsgs = setInterval(async () => {
       if (!selectedConvId) return
       if (typeof document !== 'undefined' && document.hidden) return
@@ -927,11 +925,12 @@ export default function ChatInbox() {
 
         // 1. Priorizar endpoint seguro de backend (Service Role)
         try {
-          const res = await apiFetch(`/api/conversaciones/${selectedConvId}/mensajes`, { cache: 'no-store' })
+          const res = await apiFetch(`/api/conversaciones/${selectedConvId}/mensajes?paginated=true&limit=50`, { cache: 'no-store' })
           if (res.ok) {
-            const apiData = await res.json()
-            if (Array.isArray(apiData) && apiData.length > 0) {
-              fetchedMsgs = apiData
+            const payload = await res.json()
+            const list = Array.isArray(payload) ? payload : payload?.items
+            if (Array.isArray(list) && list.length > 0) {
+              fetchedMsgs = list
             }
           }
         } catch {}
@@ -942,9 +941,10 @@ export default function ChatInbox() {
             .from('mensajes')
             .select('*')
             .eq('conversacion_id', selectedConvId)
-            .order('created_at', { ascending: true })
+            .order('created_at', { ascending: false })
+            .limit(50)
           if (data && data.length > 0) {
-            fetchedMsgs = data as unknown as Mensaje[]
+            fetchedMsgs = (data.reverse() as unknown as Mensaje[]) || []
           }
         }
 
@@ -956,19 +956,8 @@ export default function ChatInbox() {
             uniqueMap.set(dedupKey, m)
           }
           const newArr = Array.from(uniqueMap.values())
-          messagesCacheRef.current[selectedConvId] = newArr
-          setMensajes((prev) => {
-            if (prev.length === newArr.length && prev.length > 0) {
-              const lastPrev = prev[prev.length - 1]
-              const lastNew = newArr[newArr.length - 1]
-              const sameLastId = lastPrev.id === lastNew.id
-              const sameDelivery = lastPrev.metadata_json?.delivery_status === lastNew.metadata_json?.delivery_status
-              if (sameLastId && sameDelivery) {
-                return prev
-              }
-            }
-            return newArr
-          })
+          setThreadMessages(selectedConvId, newArr)
+          setMensajes(newArr)
         }
       } catch (pollErr) {
         console.warn('Error en polling de mensajes:', pollErr)
@@ -976,7 +965,16 @@ export default function ChatInbox() {
     }, 15000)
 
     return () => clearInterval(intervalMsgs)
-  }, [selectedConvId])
+  }, [selectedConvId, realtimeConnected])
+
+  // Reflejar en pantalla actualizaciones de Realtime recibidas en ChatInboxContext
+  useEffect(() => {
+    if (!selectedConvId) return
+    const cached = messagesCacheRef.current[selectedConvId]
+    if (cached && cached.length > 0) {
+      setMensajes(cached)
+    }
+  }, [selectedConvId, messagesVersion])
 
   // Precarga inteligente de mensaje si proviene de deep link (?mensaje=... o ?texto=...)
   useEffect(() => {
@@ -1020,133 +1018,7 @@ export default function ChatInbox() {
     prevMessagesLengthRef.current = mensajes.length
   }, [mensajes])
 
-  useEffect(() => {
-    const channel = supabase
-      .channel('chat-inbox-realtime')
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'mensajes' },
-        (payload) => {
-          const newMsg = payload.new as Mensaje
-          const currentActive = selectedConvIdRef.current
-          if (newMsg.conversacion_id === currentActive) {
-            setMensajes((prev) => {
-              const newKey = newMsg.metadata_json?.wamid || newMsg.metadata_json?.whatsapp_message_id ? `wa_${newMsg.metadata_json?.wamid || newMsg.metadata_json?.whatsapp_message_id}` : newMsg.id
-              if (prev.some((m) => (m.metadata_json?.wamid || m.metadata_json?.whatsapp_message_id ? `wa_${m.metadata_json?.wamid || m.metadata_json?.whatsapp_message_id}` : m.id) === newKey)) {
-                return prev
-              }
-              const updated = [...prev.filter((m) => !m.id.startsWith('temp_')), newMsg]
-              if (currentActive) {
-                messagesCacheRef.current[currentActive] = updated
-              }
-              return updated
-            })
-            // Si llega un mensaje nuevo mientras tenemos el chat abierto, marcarlo leído
-            if (newMsg.emisor === 'paciente' && currentActive) {
-              apiFetch(`/api/conversaciones/${currentActive}/leer`, { method: 'POST' }).catch(() => {})
-            }
-          }
-          setConversaciones((prevConvs) => 
-            prevConvs.map((conv) => {
-              if (conv.id === newMsg.conversacion_id) {
-                const isCurrentActive = conv.id === selectedConvIdRef.current
-                const unreadDelta = (newMsg.emisor === 'paciente' && !isCurrentActive) ? 1 : 0
-                return {
-                  ...conv,
-                  ultimo_mensaje: newMsg.contenido,
-                  ultimo_mensaje_at: newMsg.created_at,
-                  updated_at: newMsg.created_at,
-                  unread_count: isCurrentActive ? 0 : (conv.unread_count || 0) + unreadDelta
-                }
-              }
-              return conv
-            }).sort((a, b) => new Date(b.ultimo_mensaje_at || b.updated_at).getTime() - new Date(a.ultimo_mensaje_at || a.updated_at).getTime())
-          )
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'mensajes' },
-        (payload) => {
-          const updatedMsg = payload.new as Mensaje
-          const currentActive = selectedConvIdRef.current
-          if (updatedMsg.conversacion_id === currentActive) {
-            setMensajes((prev) => {
-              const updated = prev.map((m) => (m.id === updatedMsg.id ? updatedMsg : m))
-              if (currentActive) {
-                messagesCacheRef.current[currentActive] = updated
-              }
-              return updated
-            })
-          }
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'conversaciones' },
-        (payload) => {
-          const updatedConv = payload.new as Conversacion
-          let shouldRefreshMetrics = false
-          setConversaciones((prevConvs) => 
-            prevConvs.map((conv) => {
-              if (conv.id === updatedConv.id) {
-                const isCurrentActive = conv.id === selectedConvIdRef.current
-                if (
-                  conv.asignado_a_usuario_id !== updatedConv.asignado_a_usuario_id ||
-                  conv.archivada !== updatedConv.archivada ||
-                  conv.estado_gestion !== updatedConv.estado_gestion
-                ) {
-                  shouldRefreshMetrics = true
-                }
-                return {
-                  ...conv,
-                  bot_disabled: updatedConv.bot_disabled,
-                  archivada: updatedConv.archivada,
-                  asignado_a_usuario_id: updatedConv.asignado_a_usuario_id,
-                  asignado_a: resolveOperadorAsignado(updatedConv.asignado_a_usuario_id, conv.asignado_a),
-                  estado_gestion: updatedConv.estado_gestion,
-                  metadata_json: updatedConv.metadata_json !== undefined ? updatedConv.metadata_json : conv.metadata_json,
-                  ultimo_mensaje: updatedConv.ultimo_mensaje !== undefined ? updatedConv.ultimo_mensaje : conv.ultimo_mensaje,
-                  ultimo_mensaje_at: updatedConv.ultimo_mensaje_at || conv.ultimo_mensaje_at,
-                  updated_at: updatedConv.updated_at,
-                  unread_count: isCurrentActive ? 0 : (updatedConv.unread_count !== undefined ? updatedConv.unread_count : conv.unread_count)
-                }
-              }
-              return conv
-            })
-          )
-          if (shouldRefreshMetrics) {
-            refreshMetricas()
-          }
-        }
-      )
-      .subscribe()
-
-    return () => {
-      supabase.removeChannel(channel)
-    }
-  }, [])
-
-  // Cargar lista de operadores activos para derivación y filtros
-  useEffect(() => {
-    const fetchOperadores = async () => {
-      try {
-        setCargandoOperadores(true)
-        const res = await apiFetch('/api/conversaciones/operadores-activos')
-        if (res.ok) {
-          const data = await res.json()
-          if (Array.isArray(data)) {
-            setOperadores(data)
-          }
-        }
-      } catch (e) {
-        console.error('Error al cargar operadores:', e)
-      } finally {
-        setCargandoOperadores(false)
-      }
-    }
-    fetchOperadores()
-  }, [])
+  // La suscripción chat-inbox-realtime y la carga de operadores viven de forma persistente en ChatInboxContext.
 
   // Presencia en tiempo real para Detección de Colisiones (Supabase Realtime Presence)
   useEffect(() => {
@@ -2177,7 +2049,19 @@ export default function ChatInbox() {
     }
   }, [misChatsNoLeidos, totalNoLeidosGlobal])
 
-  const filteredConversaciones = conversaciones
+  const sourceConversaciones = useMemo(() => {
+    if (activeTab === 'archivados' && searchQuery.trim().length >= 2 && searchResults !== null) {
+      const map = new Map<string, Conversacion>()
+      for (const c of conversaciones) map.set(c.id, c)
+      for (const c of searchResults) {
+        if (!map.has(c.id)) map.set(c.id, c)
+      }
+      return Array.from(map.values())
+    }
+    return conversaciones
+  }, [activeTab, searchQuery, searchResults, conversaciones])
+
+  const filteredConversaciones = sourceConversaciones
     .filter((conv) => {
       const paciente = getPatient(conv)
       const nombre = (paciente?.nombre || '').toLowerCase()
@@ -2693,7 +2577,26 @@ export default function ChatInbox() {
               )
             })
           )}
-          {!cargandoConversaciones && activeTab === 'archivados' && hasMoreArchivadas && filteredConversaciones.length > 0 && (
+          {!cargandoConversaciones && activeTab !== 'archivados' && hasMoreActivas && (
+            <div className="p-3 flex justify-center border-t border-slate-800/60">
+              <button
+                type="button"
+                onClick={cargarMasActivas}
+                disabled={cargandoMasActivas}
+                className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700/70 transition flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {cargandoMasActivas ? (
+                  <>
+                    <RefreshCw size={13} className="animate-spin" />
+                    <span>Cargando más activas...</span>
+                  </>
+                ) : (
+                  <span>Cargar más conversaciones activas</span>
+                )}
+              </button>
+            </div>
+          )}
+          {!cargandoConversaciones && activeTab === 'archivados' && hasMoreArchivadas && filteredConversaciones.length > 0 && !searchingServer && (
             <div className="p-3 flex justify-center border-t border-slate-800/60">
               <button
                 type="button"
@@ -2840,7 +2743,27 @@ export default function ChatInbox() {
                     <p className="text-[11px] text-slate-400">Escribe un mensaje abajo para iniciar el chat con el paciente</p>
                   </div>
                 ) : (
-                  messageDayGroups.map((group) => (
+                  <>
+                    {selectedConvId && hasMoreMessagesByConv[selectedConvId] && (
+                      <div className="flex justify-center pb-2">
+                        <button
+                          type="button"
+                          onClick={loadOlderMessages}
+                          disabled={cargandoMensajesAnteriores}
+                          className="px-3 py-1.5 rounded-full text-[11px] font-semibold bg-[#131d35] hover:bg-[#1c2a4a] text-slate-300 border border-slate-700/70 transition flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          {cargandoMensajesAnteriores ? (
+                            <>
+                              <Loader2 size={12} className="animate-spin" />
+                              <span>Cargando anteriores...</span>
+                            </>
+                          ) : (
+                            <span>Cargar mensajes anteriores</span>
+                          )}
+                        </button>
+                      </div>
+                    )}
+                    {messageDayGroups.map((group) => (
                     <div key={group.dateKey} className="relative day-group pb-1">
                       {/* Píldora de fecha Sticky: Acotada estrictamente al bloque de este día para el efecto push nativo */}
                       {group.badgeText && (
@@ -3217,7 +3140,8 @@ export default function ChatInbox() {
                     })}
                   </div>
                 </div>
-              ))
+              ))}
+              </>
             )}
             <div ref={messagesEndRef} />
               </div>

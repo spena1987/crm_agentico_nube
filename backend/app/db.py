@@ -705,90 +705,135 @@ def obtener_conversaciones(
     solo_archivadas: Optional[bool] = None,
     limit: int = 100,
     offset: int = 0,
+    q: Optional[str] = None,
+    since: Optional[str] = None,
 ):
     """
-    Retorna la lista paginada de conversaciones con los datos de sus pacientes asociados,
+    Retorna la lista paginada de conversaciones con proyección de sus pacientes asociados,
     el operador asignado (usuarios_perfil), el estado de gestión del ciclo de vida
     y el conteo de mensajes no leídos (unread_count).
-    Excluye conversaciones vacías generadas automáticamente sin interacción de WhatsApp.
+    Soporta filtro server-side (`q`) por nombre/DNI/teléfono de paciente y sync incremental (`since`).
     """
     if not supabase:
         return []
     safe_limit = max(1, min(int(limit or 100), 2000))
     safe_offset = max(0, int(offset or 0))
+    pac_projection = (
+        "pacientes(id, nombre, telefono, telefono_fijo, dni, nro_hc, "
+        "geclisa_ficha_id, obra_social, plan_cobertura, etapa_clinica)"
+    )
     try:
+        matched_paciente_ids: Optional[list] = None
+        if q and str(q).strip():
+            q_clean = str(q).strip().replace(",", " ")
+            pac_res = (
+                supabase.table("pacientes")
+                .select("id")
+                .or_(f"nombre.ilike.%{q_clean}%,dni.ilike.%{q_clean}%,telefono.ilike.%{q_clean}%")
+                .limit(50)
+                .execute()
+            )
+            matched_paciente_ids = [r["id"] for r in (pac_res.data or []) if r.get("id")]
+            if not matched_paciente_ids:
+                return []
+
+        since_clean = str(since).strip() if since and str(since).strip() else None
+
         try:
             query = supabase.table("conversaciones").select(
-                "id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(*)"
+                f"id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, asignado_a_usuario_id, estado_gestion, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, {pac_projection}"
             ).not_("ultimo_mensaje", "is", "null")
             if solo_archivadas:
                 query = query.or_("archivada.eq.true,estado_gestion.eq.RESUELTO")
             elif not incluir_archivadas:
                 query = query.eq("archivada", False).or_("estado_gestion.is.null,estado_gestion.neq.RESUELTO")
+            if matched_paciente_ids is not None:
+                query = query.in_("paciente_id", matched_paciente_ids)
+            if since_clean:
+                query = query.gt("updated_at", since_clean)
             response = query.order("ultimo_mensaje_at", desc=True).range(safe_offset, safe_offset + safe_limit - 1).execute()
             convs = response.data or []
         except Exception as sel_err:
             logger.warning(f"Fallback a campos base en conversaciones: {sel_err}")
             query = supabase.table("conversaciones").select(
-                "id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, pacientes(*)"
+                f"id, paciente_id, bot_disabled, archivada, agente_asignado_codigo, ultimo_mensaje, ultimo_mensaje_at, updated_at, unread_count, metadata_json, {pac_projection}"
             ).not_("ultimo_mensaje", "is", "null")
             if solo_archivadas:
                 query = query.eq("archivada", True)
             elif not incluir_archivadas:
                 query = query.eq("archivada", False)
+            if matched_paciente_ids is not None:
+                query = query.in_("paciente_id", matched_paciente_ids)
+            if since_clean:
+                query = query.gt("updated_at", since_clean)
             response = query.order("ultimo_mensaje_at", desc=True).range(safe_offset, safe_offset + safe_limit - 1).execute()
             convs = response.data or []
 
         # Filtrar conversaciones fantasma sin interacción real
         convs = [c for c in convs if es_conversacion_activa(c)]
+        if not convs:
+            return []
 
-        # Enriquecer con datos del operador asignado desde usuarios_perfil
         user_ids = list({str(c.get("asignado_a_usuario_id")) for c in convs if c.get("asignado_a_usuario_id")})
-        user_map = {}
-        if user_ids:
+        paciente_ids = list({str(c.get("paciente_id")) for c in convs if c.get("paciente_id")})
+
+        def _fetch_users():
+            u_map = {}
+            if not user_ids:
+                return u_map
             try:
                 u_res = supabase.table("usuarios_perfil").select("id, nombre_completo, email, avatar_url, rol_id").in_("id", user_ids).execute()
                 if u_res.data:
                     for u in u_res.data:
-                        user_map[str(u["id"])] = u
+                        u_map[str(u["id"])] = u
             except Exception as u_err:
                 logger.warning(f"Error consultando usuarios_perfil para conversaciones: {u_err}")
+            return u_map
 
-        # Enriquecer con estado oficial de la Ventana de 24h de Meta desde patient_conversations (chunked para evitar URI too long)
-        pc_map = {}
-        try:
-            paciente_ids = list({str(c.get("paciente_id")) for c in convs if c.get("paciente_id")})
-            pc_rows = []
-            for idx in range(0, len(paciente_ids), 80):
-                chunk = paciente_ids[idx:idx + 80]
-                pc_res = supabase.table("patient_conversations").select("paciente_id, window_expires_at, session_status, last_inbound_at, wa_chat_id").in_("paciente_id", chunk).execute()
-                if pc_res and pc_res.data:
-                    pc_rows.extend(pc_res.data)
-            if pc_rows:
-                from datetime import datetime, timezone
-                now_utc = datetime.now(timezone.utc)
-                for pc in pc_rows:
-                    p_id = pc.get("paciente_id")
-                    w_exp = pc.get("window_expires_at")
-                    dt_exp = None
-                    if w_exp:
-                        try:
-                            dt_exp = datetime.fromisoformat(str(w_exp).replace("Z", "+00:00"))
-                        except Exception:
-                            pass
-                    is_open = dt_exp is not None and dt_exp > now_utc
-                    rem_sec = int((dt_exp - now_utc).total_seconds()) if is_open else 0
-                    pc_map[p_id] = {
-                        "is_window_open": is_open,
-                        "window_expires_at": w_exp,
-                        "window_remaining_minutes": rem_sec // 60,
-                        "window_hours_left": rem_sec // 3600,
-                        "window_minutes_left": (rem_sec % 3600) // 60,
-                        "last_inbound_at": pc.get("last_inbound_at"),
-                        "wa_chat_id": pc.get("wa_chat_id")
-                    }
-        except Exception as pc_e:
-            logger.warning(f"Error consultando patient_conversations para ventana 24h: {pc_e}")
+        def _fetch_patient_windows():
+            p_map = {}
+            if not paciente_ids:
+                return p_map
+            try:
+                pc_rows = []
+                for idx in range(0, len(paciente_ids), 80):
+                    chunk = paciente_ids[idx:idx + 80]
+                    pc_res = supabase.table("patient_conversations").select("paciente_id, window_expires_at, session_status, last_inbound_at, wa_chat_id").in_("paciente_id", chunk).execute()
+                    if pc_res and pc_res.data:
+                        pc_rows.extend(pc_res.data)
+                if pc_rows:
+                    from datetime import datetime, timezone
+                    now_utc = datetime.now(timezone.utc)
+                    for pc in pc_rows:
+                        p_id = pc.get("paciente_id")
+                        w_exp = pc.get("window_expires_at")
+                        dt_exp = None
+                        if w_exp:
+                            try:
+                                dt_exp = datetime.fromisoformat(str(w_exp).replace("Z", "+00:00"))
+                            except Exception:
+                                pass
+                        is_open = dt_exp is not None and dt_exp > now_utc
+                        rem_sec = int((dt_exp - now_utc).total_seconds()) if is_open else 0
+                        p_map[p_id] = {
+                            "is_window_open": is_open,
+                            "window_expires_at": w_exp,
+                            "window_remaining_minutes": rem_sec // 60,
+                            "window_hours_left": rem_sec // 3600,
+                            "window_minutes_left": (rem_sec % 3600) // 60,
+                            "last_inbound_at": pc.get("last_inbound_at"),
+                            "wa_chat_id": pc.get("wa_chat_id")
+                        }
+            except Exception as pc_e:
+                logger.warning(f"Error consultando patient_conversations para ventana 24h: {pc_e}")
+            return p_map
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_users = pool.submit(_fetch_users)
+            fut_windows = pool.submit(_fetch_patient_windows)
+            user_map = fut_users.result()
+            pc_map = fut_windows.result()
 
         for c in convs:
             c["unread_count"] = int(c.get("unread_count") or 0)
@@ -1171,18 +1216,64 @@ def guardar_transcripcion_mensaje(mensaje_id: str, transcripcion: str):
         logger.error(f"Error guardando transcripción del mensaje {mensaje_id}: {e}")
         return None
 
-def obtener_mensajes_conversacion(conversacion_id: str):
+def obtener_mensajes_conversacion(
+    conversacion_id: str,
+    limit: Optional[int] = None,
+    before: Optional[str] = None,
+    before_id: Optional[str] = None,
+    paginated: bool = False,
+):
     """
-    Retorna el historial completo de mensajes para una conversación ordenada cronológicamente.
+    Retorna mensajes de una conversación ordenados cronológicamente (ASC).
+    Si `paginated=True` (o se pasan `limit`/`before`), usa paginación Tail-First con cursor compuesto
+    `(created_at, id)` y retorna `{"items", "has_more", "next_cursor"}` cuando `paginated=True`.
     """
     if not supabase:
-        return []
+        return {"items": [], "has_more": False, "next_cursor": None} if paginated else []
     try:
-        response = supabase.table("mensajes").select("*").eq("conversacion_id", conversacion_id).order("created_at", desc=False).execute()
-        return response.data or []
+        if not paginated and limit is None and before is None:
+            response = (
+                supabase.table("mensajes")
+                .select("*")
+                .eq("conversacion_id", conversacion_id)
+                .order("created_at", desc=False)
+                .execute()
+            )
+            return response.data or []
+
+        safe_limit = max(1, min(int(limit or 50), 200))
+        query = supabase.table("mensajes").select("*").eq("conversacion_id", conversacion_id)
+        if before:
+            before_clean = str(before).strip()
+            if before_id:
+                bid_clean = str(before_id).strip()
+                query = query.or_(f"created_at.lt.{before_clean},and(created_at.eq.{before_clean},id.lt.{bid_clean})")
+            else:
+                query = query.lt("created_at", before_clean)
+
+        response = (
+            query.order("created_at", desc=True)
+            .order("id", desc=True)
+            .limit(safe_limit + 1)
+            .execute()
+        )
+        rows = response.data or []
+        has_more = len(rows) > safe_limit
+        page_rows = list(reversed(rows[:safe_limit]))
+
+        if not paginated:
+            return page_rows
+
+        first_item = page_rows[0] if page_rows else None
+        next_cursor = (
+            {"created_at": first_item.get("created_at"), "id": first_item.get("id")}
+            if (has_more and first_item)
+            else None
+        )
+        return {"items": page_rows, "has_more": has_more, "next_cursor": next_cursor}
     except Exception as e:
         logger.error(f"Error al obtener mensajes para conversación {conversacion_id}: {e}")
-        return []
+        return {"items": [], "has_more": False, "next_cursor": None} if paginated else []
 
 def marcar_mensajes_conversacion_leidos(conversacion_id: str):
     """
