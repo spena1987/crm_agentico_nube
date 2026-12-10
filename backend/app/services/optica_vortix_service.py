@@ -2177,7 +2177,10 @@ async def handle_optica_line_inbound_message(
                 except Exception as dl_err:
                     logger.warning(f"[OpticaInbound] Error descargando media {media_id}: {dl_err}")
         else:
-            text_content = f"[{msg_type.upper()}] Mensaje recibido"
+            from app.services.whatsapp_cloud.normalizer import parse_non_media_inbound_message
+            text_content, extra_meta = parse_non_media_inbound_message(msg_dict)
+            if extra_meta:
+                msg_meta.update(extra_meta)
 
         # 2. Obtener o crear Contacto en optica_contactos
         contacto = upsert_optica_contacto(

@@ -811,7 +811,10 @@ async def handle_inbound_message(msg_dict: Dict[str, Any], phone_number_id: Opti
         media_meta["emoji"] = emoji
         media_meta["target_wamid"] = target_wamid
     else:
-        text_content = f"[{msg_type.upper()}] Mensaje recibido"
+        from app.services.whatsapp_cloud.normalizer import parse_non_media_inbound_message
+        text_content, extra_meta = parse_non_media_inbound_message(msg_dict)
+        if extra_meta:
+            media_meta.update(extra_meta)
 
     # 1. Obtener o crear paciente (con búsqueda exacta y fallback por últimos 8 dígitos)
     try:

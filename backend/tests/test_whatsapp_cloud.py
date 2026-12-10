@@ -578,6 +578,47 @@ async def test_template_hydrated_text_too_long_error_handling():
         assert "1.024 caracteres" in str(exc_info.value)
 
 
+def test_parse_non_media_inbound_message_types():
+    from app.services.whatsapp_cloud.normalizer import parse_non_media_inbound_message
+
+    text_sys, meta_sys = parse_non_media_inbound_message({
+        "type": "system",
+        "system": {
+            "body": "User changed their phone number to 5491159360548",
+            "type": "user_changed_number",
+            "new_wa_id": "5491159360548",
+        },
+    })
+    assert text_sys.startswith("⚙️ ")
+    assert "5491159360548" in text_sys
+    assert meta_sys["system_type"] == "user_changed_number"
+
+    text_unsup, meta_unsup = parse_non_media_inbound_message({
+        "type": "unsupported",
+        "errors": [{"code": 131051, "title": "Message type is currently not supported"}],
+    })
+    assert "no compatible" in text_unsup
+    assert "131051" in text_unsup
+    assert len(meta_unsup["unsupported_errors"]) == 1
+
+    text_loc, meta_loc = parse_non_media_inbound_message({
+        "type": "location",
+        "location": {"latitude": -32.8895, "longitude": -68.8458, "name": "Centrovision"},
+    })
+    assert "Centrovision" in text_loc
+    assert "https://maps.google.com/?q=-32.8895,-68.8458" in text_loc
+    assert meta_loc["location"]["latitude"] == -32.8895
+
+    text_contacts, meta_contacts = parse_non_media_inbound_message({
+        "type": "contacts",
+        "contacts": [{"name": {"formatted_name": "Juan Perez"}, "phones": [{"phone": "+5492611234567"}]}],
+    })
+    assert "Juan Perez" in text_contacts
+    assert "+5492611234567" in text_contacts
+    assert len(meta_contacts["contacts"]) == 1
+
+
+
 
 
 

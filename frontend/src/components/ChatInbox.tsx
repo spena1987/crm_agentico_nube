@@ -2954,13 +2954,15 @@ export default function ChatInbox() {
                       msg.contenido && (msg.contenido.includes('📷') || msg.contenido.toLowerCase().includes('[foto]'))
                     )
 
+                    const MEDIA_TIPOS = ['imagen', 'image', 'audio', 'video', 'documento', 'document', 'sticker']
+                    const hasRealMediaMeta = Boolean(
+                      msg.metadata_json?.media_url ||
+                      msg.metadata_json?.media_id ||
+                      msg.metadata_json?.relative_url
+                    )
                     const hasMedia = Boolean(
-                      (tipoMeta &&
-                       tipoMeta !== 'texto' &&
-                       tipoMeta !== 'text' &&
-                       tipoMeta !== 'button' &&
-                       tipoMeta !== 'template' &&
-                       tipoMeta !== 'reaction') ||
+                      MEDIA_TIPOS.includes(tipoMeta) ||
+                      hasRealMediaMeta ||
                       isDocumentFilename ||
                       isPhotoContent
                     )
@@ -2971,10 +2973,8 @@ export default function ChatInbox() {
                         isTemplate ||
                         esTextoExplicit ||
                         contieneUrl ||
-                        (!isDocumentFilename && !isPhotoContent && (
-                          !tipoMeta ||
-                          (!msg.contenido.startsWith('[') && !msg.contenido.endsWith(']'))
-                        ))
+                        !hasMedia ||
+                        (!isDocumentFilename && !isPhotoContent && !msg.contenido.startsWith('['))
                       )
                     )
 

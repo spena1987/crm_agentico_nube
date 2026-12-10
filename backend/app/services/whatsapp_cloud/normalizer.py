@@ -246,3 +246,93 @@ def normalizar_telefono_argentina_movil(
         ultimo_motivo = "Longitud telefónica inválida"
 
     return None, ultimo_motivo
+
+
+def parse_non_media_inbound_message(msg_dict: dict) -> tuple[str, dict]:
+    """
+    Formatea de manera legible mensajes entrantes de Meta Cloud API que no son
+    texto/media estándar (`system`, `unsupported`, `location`, `contacts`, `order`).
+    Retorna `(text_content, extra_metadata)`.
+    """
+    msg_type = str(msg_dict.get("type") or "unknown").lower()
+    extra_meta: dict = {}
+
+    if msg_type == "system":
+        sys_obj = msg_dict.get("system") or {}
+        body = str(sys_obj.get("body") or "").strip()
+        sys_type = str(sys_obj.get("type") or "").strip()
+        new_wa_id = str(sys_obj.get("new_wa_id") or sys_obj.get("wa_id") or sys_obj.get("user") or "").strip()
+        if sys_type:
+            extra_meta["system_type"] = sys_type
+        if body:
+            extra_meta["system_body"] = body
+        if new_wa_id:
+            extra_meta["new_wa_id"] = new_wa_id
+
+        if body:
+            text = f"⚙️ {body}"
+        elif sys_type == "user_changed_number" and new_wa_id:
+            text = f"⚙️ El contacto cambió su número de WhatsApp a +{new_wa_id}"
+        elif sys_type:
+            text = f"⚙️ Evento de sistema de WhatsApp ({sys_type})"
+        else:
+            text = "⚙️ Evento de sistema de WhatsApp (ej. cambio de número o seguridad)"
+        return text, extra_meta
+
+    if msg_type == "unsupported":
+        errors = msg_dict.get("errors") or []
+        extra_meta["unsupported_errors"] = errors
+        detail_parts = []
+        if isinstance(errors, list) and errors:
+            first_err = errors[0] if isinstance(errors[0], dict) else {}
+            err_title = str(first_err.get("title") or "").strip()
+            err_msg = str(first_err.get("message") or "").strip()
+            err_code = first_err.get("code")
+            if err_title:
+                detail_parts.append(err_title)
+            elif err_msg:
+                detail_parts.append(err_msg)
+            if err_code:
+                detail_parts.append(f"código {err_code}")
+        detail = f" ({', '.join(detail_parts)})" if detail_parts else ""
+        return (
+            f"⚠️ Mensaje enviado en formato no compatible con WhatsApp Business API{detail} "
+            f"(ej. encuesta, foto temporal o mensaje editado).",
+            extra_meta,
+        )
+
+    if msg_type == "location":
+        loc = msg_dict.get("location") or {}
+        lat = loc.get("latitude")
+        lng = loc.get("longitude")
+        name = str(loc.get("name") or "").strip()
+        address = str(loc.get("address") or "").strip()
+        extra_meta["location"] = loc
+        label = " - ".join([p for p in (name, address) if p])
+        if lat is not None and lng is not None:
+            maps_url = f"https://maps.google.com/?q={lat},{lng}"
+            return (f"📍 Ubicación{f': {label}' if label else ''}\n{maps_url}", extra_meta)
+        return (f"📍 Ubicación compartida{f': {label}' if label else ''}", extra_meta)
+
+    if msg_type == "contacts":
+        contacts = msg_dict.get("contacts") or []
+        extra_meta["contacts"] = contacts
+        summaries = []
+        if isinstance(contacts, list):
+            for c in contacts[:3]:
+                if not isinstance(c, dict):
+                    continue
+                cname = ((c.get("name") or {}).get("formatted_name") or "").strip() or "Contacto"
+                phones = c.get("phones") or []
+                cphone = (phones[0].get("phone") if phones and isinstance(phones[0], dict) else "") or ""
+                summaries.append(f"{cname}{f' ({cphone})' if cphone else ''}")
+        detail = ", ".join(summaries) if summaries else "Sin detalle"
+        return f"👤 Contacto compartido: {detail}", extra_meta
+
+    if msg_type == "order":
+        order = msg_dict.get("order") or {}
+        items = order.get("product_items") or []
+        extra_meta["order"] = order
+        return f"🛒 Pedido recibido ({len(items)} ítem{'s' if len(items) != 1 else ''})", extra_meta
+
+    return f"[{msg_type.upper()}] Mensaje recibido", extra_meta
