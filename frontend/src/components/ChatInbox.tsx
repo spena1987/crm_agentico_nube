@@ -845,12 +845,8 @@ export default function ChatInbox() {
     }
   }, [currentUserId, ensureInitialized])
 
-  // Búsqueda server-side en conversaciones cerradas (?q=) con debounce de 300ms
+  // Búsqueda server-side global en historial cerrado (?q=) con debounce de 300ms desde cualquier pestaña
   useEffect(() => {
-    if (activeTab !== 'archivados') {
-      setSearchResults(null)
-      return
-    }
     const clean = searchQuery.trim()
     if (clean.length < 2) {
       setSearchResults(null)
@@ -860,7 +856,7 @@ export default function ChatInbox() {
       searchArchivedServerSide(clean)
     }, 300)
     return () => clearTimeout(timer)
-  }, [activeTab, searchQuery, searchArchivedServerSide, setSearchResults])
+  }, [searchQuery, searchArchivedServerSide, setSearchResults])
 
   // Control inteligente de posición de scroll
   const handleScroll = () => {
@@ -1297,7 +1293,9 @@ export default function ChatInbox() {
     }
   }
 
-  const selectedConv = conversaciones.find((c) => c.id === selectedConvId)
+  const selectedConv =
+    conversaciones.find((c) => c.id === selectedConvId) ||
+    searchResults?.find((c) => c.id === selectedConvId)
 
   // Borrador Asistido Activo (Staged Draft de Copiloto)
   const activeAiDraft = stagedAiDraft || (
@@ -2050,7 +2048,7 @@ export default function ChatInbox() {
   }, [misChatsNoLeidos, totalNoLeidosGlobal])
 
   const sourceConversaciones = useMemo(() => {
-    if (activeTab === 'archivados' && searchQuery.trim().length >= 2 && searchResults !== null) {
+    if (searchQuery.trim().length >= 2 && searchResults !== null) {
       const map = new Map<string, Conversacion>()
       for (const c of conversaciones) map.set(c.id, c)
       for (const c of searchResults) {
@@ -2059,7 +2057,7 @@ export default function ChatInbox() {
       return Array.from(map.values())
     }
     return conversaciones
-  }, [activeTab, searchQuery, searchResults, conversaciones])
+  }, [searchQuery, searchResults, conversaciones])
 
   const filteredConversaciones = sourceConversaciones
     .filter((conv) => {
@@ -2070,11 +2068,29 @@ export default function ChatInbox() {
       const ultimoMsg = (conv.ultimo_mensaje || '').toLowerCase()
       const opNombre = (conv.asignado_a?.nombre_completo || '').toLowerCase()
       const q = searchQuery.trim().toLowerCase()
+      const qDigits = q.replace(/\D/g, '')
+      const tokens = q.split(/[\s,]+/).filter(Boolean)
 
-      const matchesSearch = !q || nombre.includes(q) || telefono.includes(q) || dni.includes(q) || ultimoMsg.includes(q) || opNombre.includes(q)
+      const matchesTokensInName = tokens.length > 0 && tokens.every((t) => nombre.includes(t))
+      const matchesDigits = qDigits.length >= 3 && (telefono.replace(/\D/g, '').includes(qDigits) || dni.replace(/\D/g, '').includes(qDigits))
+      const matchesSearch =
+        !q ||
+        matchesTokensInName ||
+        matchesDigits ||
+        nombre.includes(q) ||
+        telefono.includes(q) ||
+        dni.includes(q) ||
+        ultimoMsg.includes(q) ||
+        opNombre.includes(q)
       if (!matchesSearch) return false
 
       const isArchived = Boolean(conv.archivada) || conv.estado_gestion === 'RESUELTO'
+
+      // Al buscar con >= 2 caracteres, mostrar coincidencias globales (activas y cerradas) sin bloquear por pestaña
+      if (q.length >= 2) {
+        if (activeTab === 'archivados') return isArchived
+        return true
+      }
 
       if (activeTab === 'mis_chats') {
         return !isArchived && (conv.asignado_a_usuario_id === currentUserId || (conv.estado_gestion === 'URGENCIA_POSTQUIRURGICA' && !conv.asignado_a_usuario_id))
@@ -2428,9 +2444,13 @@ export default function ChatInbox() {
                   key={conv.id}
                   onContextMenu={(e) => handleOpenContactContextMenu(e, conv)}
                   onClick={() => {
-                    setConversaciones((prev) =>
-                      prev.map((c) => (c.id === conv.id ? { ...c, unread_count: 0 } : c))
-                    )
+                    setConversaciones((prev) => {
+                      const exists = prev.some((c) => c.id === conv.id)
+                      if (!exists) {
+                        return [{ ...conv, unread_count: 0 }, ...prev]
+                      }
+                      return prev.map((c) => (c.id === conv.id ? { ...c, unread_count: 0 } : c))
+                    })
                     const cached = messagesCacheRef.current[conv.id]
                     setMensajes(cached || [])
                     setSelectedConvId(conv.id)

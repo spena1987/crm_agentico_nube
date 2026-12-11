@@ -24,6 +24,7 @@ class _FakeTableQuery:
         self._store = store
         self._table = table_name
         self._filters = []
+        self._ilike_filters = []
         self._in_filters = []
         self._gt_filters = []
         self._lt_filters = []
@@ -50,6 +51,10 @@ class _FakeTableQuery:
                 return parent
 
         return _NotHelper()
+
+    def ilike(self, col, pattern):
+        self._ilike_filters.append((col, pattern))
+        return self
 
     def in_(self, col, vals):
         self._in_filters.append((col, set(vals)))
@@ -84,11 +89,12 @@ class _FakeTableQuery:
             return True
         expr = self._or_expr
         if self._table == "pacientes" and ".ilike.%" in expr:
-            # e.g. nombre.ilike.%ana%,dni.ilike.%ana%,telefono.ilike.%ana%
-            term = expr.split(".ilike.%")[1].split("%")[0].lower()
+            # Soporta tanto nombre/dni/telefono como dni/telefono
+            parts = expr.split(",")
             return any(
-                term in str(row.get(c) or "").lower()
-                for c in ("nombre", "dni", "telefono")
+                part.split(".ilike.%")[1].rstrip("%").lower() in str(row.get(part.split(".ilike.%")[0]) or "").lower()
+                for part in parts
+                if ".ilike.%" in part
             )
         if self._table == "mensajes" and "created_at.lt." in expr:
             # e.g. created_at.lt.2026-12-10T10:00:00,and(created_at.eq.2026-12-10T10:00:00,id.lt.m2)
@@ -111,6 +117,13 @@ class _FakeTableQuery:
                         ok = False
                         break
                 elif r.get(col) != val:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for col, pat in self._ilike_filters:
+                needle = str(pat).strip("%").lower()
+                if needle not in str(r.get(col) or "").lower():
                     ok = False
                     break
             if not ok:
@@ -226,9 +239,15 @@ class TestConversacionesPaginacion(unittest.TestCase):
         }
         fake_sb = _FakeSupabase(store)
         with patch.object(db, "supabase", fake_sb):
-            # Búsqueda por q en cerradas
+            # Búsqueda por q en cerradas (multi-token sin importar orden y teléfono con espacios/guiones)
             res_q = db.obtener_conversaciones(solo_archivadas=True, limit=20, q="teresita")
             self.assertEqual([c["id"] for c in res_q], ["c1"])
+
+            res_multi = db.obtener_conversaciones(solo_archivadas=True, limit=20, q="teresita ana")
+            self.assertEqual([c["id"] for c in res_multi], ["c1"])
+
+            res_tel = db.obtener_conversaciones(solo_archivadas=True, limit=20, q="261 240-3879")
+            self.assertEqual([c["id"] for c in res_tel], ["c1"])
 
             # Búsqueda sin coincidencias retorna lista vacía sin escanear conversaciones
             res_none = db.obtener_conversaciones(solo_archivadas=True, limit=20, q="inexistente_xyz")

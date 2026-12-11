@@ -725,14 +725,28 @@ def obtener_conversaciones(
     try:
         matched_paciente_ids: Optional[list] = None
         if q and str(q).strip():
-            q_clean = str(q).strip().replace(",", " ")
-            pac_res = (
-                supabase.table("pacientes")
-                .select("id")
-                .or_(f"nombre.ilike.%{q_clean}%,dni.ilike.%{q_clean}%,telefono.ilike.%{q_clean}%")
-                .limit(50)
-                .execute()
-            )
+            import re
+            raw_q = str(q).strip()
+            digits_only = "".join(filter(str.isdigit, raw_q))
+            has_letters = any(c.isalpha() for c in raw_q)
+            tokens = [t for t in re.split(r"[\s,]+", raw_q) if t][:5]
+
+            pac_query = supabase.table("pacientes").select("id")
+            if digits_only and len(digits_only) >= 4 and not has_letters:
+                pac_query = pac_query.or_(f"dni.ilike.%{digits_only}%,telefono.ilike.%{digits_only}%")
+            elif len(tokens) > 1:
+                for tok in tokens:
+                    pac_query = pac_query.ilike("nombre", f"%{tok}%")
+            elif tokens:
+                tok = tokens[0]
+                if digits_only and len(digits_only) >= 4 and digits_only != tok:
+                    pac_query = pac_query.or_(
+                        f"nombre.ilike.%{tok}%,dni.ilike.%{digits_only}%,telefono.ilike.%{digits_only}%"
+                    )
+                else:
+                    pac_query = pac_query.or_(f"nombre.ilike.%{tok}%,dni.ilike.%{tok}%,telefono.ilike.%{tok}%")
+
+            pac_res = pac_query.limit(50).execute()
             matched_paciente_ids = [r["id"] for r in (pac_res.data or []) if r.get("id")]
             if not matched_paciente_ids:
                 return []
