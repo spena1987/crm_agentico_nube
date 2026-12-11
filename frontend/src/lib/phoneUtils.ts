@@ -27,6 +27,14 @@ export function normalizePhoneNumber(raw: string, defaultAreaCode: string = '11'
       (digits.startsWith('598') && digits.length === 11) || // Uruguay
       (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) || // Brasil
       (digits.startsWith('34') && digits.length === 11) || // España
+      (digits.startsWith('61') && (digits.length === 11 || digits.length === 12)) || // Australia
+      (digits.startsWith('44') && (digits.length === 11 || digits.length === 12)) || // UK
+      (digits.startsWith('52') && (digits.length === 12 || digits.length === 13)) || // México
+      (digits.startsWith('57') && digits.length === 12) || // Colombia
+      (digits.startsWith('51') && digits.length === 11) || // Perú
+      (digits.startsWith('595') && digits.length === 12) || // Paraguay
+      (digits.startsWith('591') && digits.length === 11) || // Bolivia
+      (digits.startsWith('593') && digits.length === 12) || // Ecuador
       (digits.startsWith('1') && digits.length === 11) // USA
     ) {
       return digits
@@ -70,12 +78,19 @@ export function normalizePhoneNumber(raw: string, defaultAreaCode: string = '11'
 
   if (digits.length === 11 || digits.length === 12) {
     let resto = remove15Argentina(digits)
-    if (resto.length === 8) resto = defaultAreaCode + resto
-    return `549${resto}`
+    if (resto !== digits) {
+      if (resto.length === 8) resto = defaultAreaCode + resto
+      return `549${resto}`
+    }
+    return digits
   }
 
   if (digits.length === 8) {
     return `549${defaultAreaCode}${digits}`
+  }
+
+  if (digits.length >= 13 && !digits.startsWith('54')) {
+    return digits
   }
 
   if (!digits.startsWith('549')) {

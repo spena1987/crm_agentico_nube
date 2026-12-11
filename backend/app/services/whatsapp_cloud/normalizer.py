@@ -64,11 +64,19 @@ def normalize_to_meta_e164(raw_phone: str, default_area_code: str = "11") -> str
 
     # 2. Sin '+' pero con prefijos internacionales conocidos
     if not digits.startswith("54") and not digits.startswith("0"):
-        # Chile (56, 11 dig), Uruguay (598, 11 dig), Brasil (55, 12-13 dig), España (34, 11 dig), USA/Canadá (1, 11 dig)
+        # Chile (56), Uruguay (598), Brasil (55), España (34), Australia (61), UK (44), México (52), Colombia (57), Perú (51), Paraguay (595), Bolivia (591), Ecuador (593), USA/Canadá (1)
         if (digits.startswith("56") and len(digits) == 11) or \
            (digits.startswith("598") and len(digits) == 11) or \
            (digits.startswith("55") and len(digits) in (12, 13)) or \
            (digits.startswith("34") and len(digits) == 11) or \
+           (digits.startswith("61") and len(digits) in (11, 12)) or \
+           (digits.startswith("44") and len(digits) in (11, 12)) or \
+           (digits.startswith("52") and len(digits) in (12, 13)) or \
+           (digits.startswith("57") and len(digits) == 12) or \
+           (digits.startswith("51") and len(digits) == 11) or \
+           (digits.startswith("595") and len(digits) == 12) or \
+           (digits.startswith("591") and len(digits) == 11) or \
+           (digits.startswith("593") and len(digits) == 12) or \
            (digits.startswith("1") and len(digits) == 11):
             return digits
 

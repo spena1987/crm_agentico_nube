@@ -65,12 +65,20 @@ def normalize_phone_number(raw_phone: str, default_area_code: str = "11") -> str
     if has_explicit_plus and not digits.startswith("54"):
         return digits
 
-    # Si no tenía '+' pero empieza con prefijos de países vecinos conocidos (y longitud coherente)
+    # Si no tenía '+' pero empieza con prefijos internacionales conocidos (y longitud coherente)
     if not digits.startswith("54") and not digits.startswith("0"):
         if (digits.startswith("56") and len(digits) == 11) or \
            (digits.startswith("598") and len(digits) == 11) or \
            (digits.startswith("55") and len(digits) in (12, 13)) or \
            (digits.startswith("34") and len(digits) == 11) or \
+           (digits.startswith("61") and len(digits) in (11, 12)) or \
+           (digits.startswith("44") and len(digits) in (11, 12)) or \
+           (digits.startswith("52") and len(digits) in (12, 13)) or \
+           (digits.startswith("57") and len(digits) == 12) or \
+           (digits.startswith("51") and len(digits) == 11) or \
+           (digits.startswith("595") and len(digits) == 12) or \
+           (digits.startswith("591") and len(digits) == 11) or \
+           (digits.startswith("593") and len(digits) == 12) or \
            (digits.startswith("1") and len(digits) == 11):
             return digits
 
@@ -116,18 +124,25 @@ def normalize_phone_number(raw_phone: str, default_area_code: str = "11") -> str
             resto = f"{default_area_code}{resto}"
         return f"549{resto}"
 
-    # Si tiene entre 11 y 12 dígitos y contiene un 15 (ej: 111544445555)
+    # Si tiene entre 11 y 12 dígitos y contiene un 15 argentino removible (ej: 111544445555, 261154445555)
     if len(digits) in (11, 12):
         resto = _remover_15_argentina(digits)
-        if len(resto) == 8:
-            resto = f"{default_area_code}{resto}"
-        return f"549{resto}"
+        if resto != digits:
+            if len(resto) == 8:
+                resto = f"{default_area_code}{resto}"
+            return f"549{resto}"
+        # Si no tenía estructura argentina (no empieza con 54/0 ni tenía 15), preservar como E.164 internacional
+        return digits
 
     # Caso 2.6: Número local de 8 dígitos (ej: 4444-5555)
     if len(digits) == 8:
         return f"549{default_area_code}{digits}"
 
-    # Si no encaja en patrones específicos pero son dígitos válidos, aseguramos el prefijo 549
+    # Números >= 13 dígitos que no empezaron con 54/0 son internacionales
+    if len(digits) >= 13 and not digits.startswith("54"):
+        return digits
+
+    # Si no encaja en patrones específicos pero son dígitos válidos cortos, aseguramos el prefijo 549
     if not digits.startswith("549"):
         return f"549{digits}"
 

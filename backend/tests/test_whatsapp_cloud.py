@@ -618,6 +618,26 @@ def test_parse_non_media_inbound_message_types():
     assert len(meta_contacts["contacts"]) == 1
 
 
+def test_normalize_international_e164_preserves_australia_and_others():
+    from app.services.phone_normalizer import normalize_phone_number, format_phone_display
+
+    # Caso Pretty Gardens (Australia +61 499 455 846, 11 dígitos sin '+')
+    assert normalize_phone_number("61499455846") == "61499455846"
+    assert normalize_to_meta_e164("61499455846") == "61499455846"
+    assert format_phone_display("61499455846") == "+61499455846"
+
+    # Otros países sin '+'
+    assert normalize_phone_number("447911123456") == "447911123456"
+    assert normalize_phone_number("5215512345678") == "5215512345678"
+    assert normalize_phone_number("573001234567") == "573001234567"
+
+    # Regresión Argentina: 11/12 dígitos con '15' sí deben normalizar a 549...
+    assert normalize_phone_number("111544445555") == "5491144445555"
+    assert normalize_phone_number("261154703230") == "5492614703230"
+    assert normalize_phone_number("2612431231") == "5492612431231"
+
+
+
 
 
 
