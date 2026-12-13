@@ -10525,10 +10525,25 @@ def save_antecedentes_oftalmo_endpoint(paciente_id: str, payload: Dict[str, Any]
 
 @app.post("/api/oftalmo/consultas/{paciente_id}")
 @app.post("/api/oftalmo/{paciente_id}/consultas")
-def save_consulta_oftalmo_endpoint(paciente_id: str, payload: Dict[str, Any] = Body(...)):
+def save_consulta_oftalmo_endpoint(
+    paciente_id: str,
+    request: Request,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user)
+):
     """Guarda o actualiza una consulta o control postoperatorio con cálculos automáticos."""
     try:
-        return HistoriaOftalmoService.save_consulta(paciente_id, payload)
+        ip = request.client.host if request.client else None
+        ua = request.headers.get("user-agent")
+        return HistoriaOftalmoService.save_consulta(
+            paciente_id,
+            payload,
+            user_payload=current_user,
+            ip_address=ip,
+            user_agent=ua,
+        )
+    except PermissionError as pe:
+        raise HTTPException(status_code=401, detail=str(pe))
     except ConflictError as ce:
         raise HTTPException(status_code=409, detail=str(ce))
     except ValueError as ve:
@@ -10569,13 +10584,22 @@ async def firmar_consulta_oftalmo_endpoint(
         ip = request.client.host if request.client else None
         ua = request.headers.get("user-agent")
         prof_override = payload.get("profesional")
-        return HistoriaOftalmoService.sign_consulta(
+        res = HistoriaOftalmoService.sign_consulta(
             consulta_id=consulta_id,
             user_payload=current_user,
             profesional_override=prof_override,
             ip_address=ip,
             user_agent=ua
         )
+        geclisa_res = res.get("geclisa_result") or {}
+        cons = res.get("consulta") or {}
+        return {
+            **res,
+            "grace_until": cons.get("grace_until"),
+            "geclisa_sincronizado": bool(geclisa_res.get("success")),
+            "geclisa_hc_id": geclisa_res.get("geclisa_hc_id") or cons.get("geclisa_hc_id"),
+            "geclisa_error": None if geclisa_res.get("success") else (geclisa_res.get("error") or geclisa_res.get("motivo")),
+        }
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
@@ -10881,10 +10905,13 @@ def completar_pedido_worklist_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/oftalmo/consultas/{consulta_id}/sincronizar-geclisa")
-def sincronizar_consulta_geclisa_endpoint(consulta_id: str):
+def sincronizar_consulta_geclisa_endpoint(
+    consulta_id: str,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user)
+):
     """Inyecta la consulta como evolución de texto libre en la Historia Clínica nativa de Geclisa."""
     try:
-        res = HistoriaOftalmoService.sincronizar_con_geclisa(consulta_id)
+        res = HistoriaOftalmoService.sincronizar_con_geclisa(consulta_id, usuario_actual=current_user)
         if not res.get("success"):
             err_msg = res.get("error") or res.get("motivo") or "Error al sincronizar con Geclisa"
             raise HTTPException(status_code=400, detail=err_msg)
@@ -11046,6 +11073,34 @@ def get_hce_config_endpoint(current_user: Dict[str, Any] = Depends(get_current_u
         return HistoriaOftalmoService.get_hce_config()
     except Exception as e:
         logger.error(f"Error obteniendo configuración HCE: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/oftalmo/config/edit-window")
+def get_hce_edit_window_endpoint():
+    """Obtiene la ventana de edición configurable (horas) para consultas cerradas."""
+    try:
+        return {"hours": HistoriaOftalmoService.get_edit_window_hours()}
+    except Exception as e:
+        logger.error(f"Error obteniendo ventana de edición HCE: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/oftalmo/config/edit-window")
+def set_hce_edit_window_endpoint(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar_config_hce"), ("ajustes", "editar")])),
+):
+    """Actualiza la ventana de edición configurable (0..72 horas) para consultas cerradas."""
+    try:
+        if "hours" not in payload:
+            raise ValueError("El campo 'hours' es requerido")
+        user_id = current_user.get("sub") or current_user.get("id")
+        return HistoriaOftalmoService.set_edit_window_hours(payload["hours"], user_id=user_id)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error actualizando ventana de edición HCE: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

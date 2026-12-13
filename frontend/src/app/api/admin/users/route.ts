@@ -34,6 +34,7 @@ export async function GET(request: Request) {
           geclisa_pre_id,
           geclisa_matricula,
           geclisa_prestador_nombre,
+          medico_titular_id,
           created_at,
           updated_at,
           roles (
@@ -92,6 +93,7 @@ export async function POST(request: Request) {
       geclisa_pre_id = null,
       geclisa_matricula = null,
       geclisa_prestador_nombre = null,
+      medico_titular_id = null,
     } = body
 
     if (!password || !nombre_completo) {
@@ -188,6 +190,7 @@ export async function POST(request: Request) {
         geclisa_pre_id: geclisa_pre_id ? parseInt(String(geclisa_pre_id)) : null,
         geclisa_matricula: geclisa_matricula ? String(geclisa_matricula).trim() : null,
         geclisa_prestador_nombre: geclisa_prestador_nombre ? String(geclisa_prestador_nombre).trim() : null,
+        medico_titular_id: medico_titular_id || null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       })
@@ -203,6 +206,7 @@ export async function POST(request: Request) {
         geclisa_pre_id,
         geclisa_matricula,
         geclisa_prestador_nombre,
+        medico_titular_id,
         created_at,
         roles (
           id,

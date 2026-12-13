@@ -30,7 +30,6 @@ import TabIndicaciones from './historia-clinica/tabs/TabIndicaciones'
 import TabPedidosEstudios from './historia-clinica/tabs/TabPedidosEstudios'
 import TabConversacionHCE from './historia-clinica/tabs/TabConversacionHCE'
 import TabGeclisaLegado from './historia-clinica/tabs/TabGeclisaLegado'
-import TabNotasInternas from './historia-clinica/tabs/TabNotasInternas'
 import { buildFallbackHceConfig, cuadrosConDatosNoVacios } from './historia-clinica/catalogos'
 import ModalTicketOCR from './historia-clinica/ocr/ModalTicketOCR'
 import ModalResumenWhatsApp from './historia-clinica/whatsapp/ModalResumenWhatsApp'
@@ -69,7 +68,6 @@ type TabTipo =
   | 'recetas_farmacos' 
   | 'indicaciones' 
   | 'pedidos_estudios' 
-  | 'notas_internas'
   | 'conversacion'
   | 'geclisa'
 
@@ -120,6 +118,7 @@ export default function ModalHistoriaClinica({
   const [ultimoGuardado, setUltimoGuardado] = useState<string | null>(null)
   const [sincronizandoGeclisa, setSincronizandoGeclisa] = useState<boolean>(false)
   const [firmandoConsulta, setFirmandoConsulta] = useState<boolean>(false)
+  const [actualizandoGracia, setActualizandoGracia] = useState<boolean>(false)
   const [creandoConsulta, setCreandoConsulta] = useState<boolean>(false)
   const [closeGuardOpen, setCloseGuardOpen] = useState<boolean>(false)
 
@@ -295,6 +294,16 @@ export default function ModalHistoriaClinica({
     }
   }
 
+  const isConsultaBloqueadaDefinitiva = (c?: ConsultaOftalmo): boolean => {
+    if (!c) return false
+    if (c.estado_legal === 'AMENDED') return true
+    if (c.estado_legal === 'SIGNED') {
+      if (c.grace_until && new Date() < new Date(c.grace_until)) return false
+      return true
+    }
+    return false
+  }
+
   const triggerAutoSave = useCallback((
     newPaciente: PacienteData,
     newHistoria: HistoriaClinicaOftalmo,
@@ -310,7 +319,8 @@ export default function ModalHistoriaClinica({
     saveTimeoutRef.current = setTimeout(async () => {
       try {
         let guardadoBackend = false
-        const isConsultaInmutable = currentConsulta?.estado_legal === 'SIGNED' || currentConsulta?.estado_legal === 'AMENDED'
+        let blockedByGrace = false
+        const isConsultaInmutable = isConsultaBloqueadaDefinitiva(currentConsulta)
         try {
           const authHeaders = await getAuthHeaders()
           const resAntecedentes = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/antecedentes`, {
@@ -343,6 +353,10 @@ export default function ModalHistoriaClinica({
               body: JSON.stringify(currentConsulta)
             })
             consOk = resCons.ok
+            if (resCons.status === 403) {
+              blockedByGrace = true
+              consOk = true
+            }
             if (resCons.ok) {
               const raw = await resCons.json()
               const saved = raw?.consulta || raw
@@ -370,7 +384,7 @@ export default function ModalHistoriaClinica({
             alergias: newHistoria.alergias || ''
           }, { onConflict: 'paciente_id' })
 
-          if (currentConsulta && !isConsultaInmutable) {
+          if (currentConsulta && !isConsultaInmutable && !blockedByGrace) {
             await (supabase as any).from('consultas_oftalmo').upsert(currentConsulta)
           }
         }
@@ -403,18 +417,21 @@ export default function ModalHistoriaClinica({
     triggerAutoSave(pacienteData, updated, activeCons)
   }
 
-  const handleUpdateConsultaActiva = (fields: Partial<ConsultaOftalmo>) => {
+  const handleUpdateConsultaActiva = (
+    fieldsOrUpdater: Partial<ConsultaOftalmo> | ((prev: ConsultaOftalmo) => Partial<ConsultaOftalmo>)
+  ) => {
     if (!consultaActivaId) return
     const currentActive = consultas.find(c => c.id === consultaActivaId)
-    if (currentActive?.estado_legal === 'SIGNED' || currentActive?.estado_legal === 'AMENDED') {
+    if (isConsultaBloqueadaDefinitiva(currentActive)) {
       return
     }
     setConsultas(prev => prev.map(c => {
       if (c.id === consultaActivaId) {
-        if (c.estado_legal === 'SIGNED' || c.estado_legal === 'AMENDED') {
+        if (isConsultaBloqueadaDefinitiva(c)) {
           return c
         }
-        const updated = { ...c, ...fields }
+        const patch = typeof fieldsOrUpdater === 'function' ? fieldsOrUpdater(c) : fieldsOrUpdater
+        const updated = { ...c, ...patch }
         if (pacienteData && historiaData) {
           triggerAutoSave(pacienteData, historiaData, updated)
         }
@@ -666,8 +683,14 @@ export default function ModalHistoriaClinica({
       const signData = await signRes.json()
       if (signRes.ok && signData.success) {
         const signedCons = signData.consulta
+        const geclisaSync = signData.geclisa_sync
         setConsultas(prev => prev.map(c => (c.id === targetId || c.id === consultaId) ? { ...c, ...signedCons, estado_legal: 'SIGNED' } : c))
-        alert('Consulta médica firmada y cerrada exitosamente con firma electrónica (Leyes 26.529 y 27.553). El registro es ahora inmutable.')
+        const syncSuffix = geclisaSync?.success
+          ? `\nInyectada en Geclisa (hcId #${geclisaSync.geclisa_hc_id || 'OK'}).`
+          : (geclisaSync?.error || geclisaSync?.motivo)
+          ? `\nGeclisa pendiente: ${geclisaSync.error || geclisaSync.motivo} (podés reintentar con "Reintentar Geclisa").`
+          : ''
+        alert(`Consulta médica firmada y cerrada exitosamente.${syncSuffix}`)
         return true
       } else {
         const errDetail = signData.detail || signData.error || 'No se pudo firmar la consulta.'
@@ -680,6 +703,55 @@ export default function ModalHistoriaClinica({
       return false
     } finally {
       setFirmandoConsulta(false)
+    }
+  }
+
+  const handleActualizarGracia = async (consultaId: string) => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current)
+      saveTimeoutRef.current = null
+    }
+    const activeCons = consultas.find(c => c.id === consultaId)
+    if (!activeCons || !paciente?.id) return
+    if (isConsultaBloqueadaDefinitiva(activeCons)) {
+      alert('La ventana de edición expiró. Usá "+ Adenda / Salvado" para registrar una modificación legal.')
+      return
+    }
+    setActualizandoGracia(true)
+    try {
+      const authHeaders = await getAuthHeaders()
+      const saveCheck = await ensureConsultaSaved(activeCons, authHeaders)
+      if (!saveCheck.ok) {
+        alert(`No se pudo actualizar la evolución: ${saveCheck.error}`)
+        return
+      }
+      const targetId = saveCheck.id
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/consultas/${targetId}/sincronizar-geclisa`, {
+        method: 'POST',
+        headers: authHeaders
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        const assignedHcId = data.geclisa_hc_id || data.hc_id
+        setConsultas(prev => prev.map(c =>
+          (c.id === targetId || c.id === consultaId)
+            ? {
+                ...c,
+                geclisa_sincronizado_en: new Date().toISOString(),
+                sincronizado_geclisa_at: new Date().toISOString(),
+                geclisa_hc_id: assignedHcId || c.geclisa_hc_id
+              }
+            : c
+        ))
+        alert(data.mensaje || 'Evolución actualizada y sincronizada en Geclisa con éxito.')
+      } else {
+        const errMsg = data.detail || data.error || data.motivo || 'Error al sincronizar con Geclisa'
+        alert(`Evolución guardada en el CRM, pero falló la inyección en Geclisa: ${errMsg}`)
+      }
+    } catch (err: any) {
+      alert(`Error al actualizar evolución: ${err.message}`)
+    } finally {
+      setActualizandoGracia(false)
     }
   }
 
@@ -1112,19 +1184,6 @@ export default function ModalHistoriaClinica({
 
             <button
               type="button"
-              onClick={() => setActiveTab('notas_internas')}
-              className={`transition-all flex items-center gap-1.5 whitespace-nowrap rounded-t-lg text-xs ${
-                activeTab === 'notas_internas'
-                  ? 'bg-white text-amber-700 border-t-[3px] border-l border-r border-t-amber-500 border-l-[#b8cdd6] border-r-[#b8cdd6] font-black px-3 py-1.5 -mb-[2px] shadow-xs z-10'
-                  : 'bg-[#cad9e2] hover:bg-white/70 text-[#4d6675] hover:text-[#16323f] border-t border-l border-r border-transparent hover:border-[#b8cdd6] px-2.5 py-1.5 font-bold mb-0'
-              }`}
-            >
-              <Lock className="w-3.5 h-3.5 text-amber-600" />
-              Notas Internas
-            </button>
-
-            <button
-              type="button"
               onClick={() => setActiveTab('conversacion')}
               className={`transition-all flex items-center gap-1.5 whitespace-nowrap rounded-t-lg text-xs ${
                 activeTab === 'conversacion'
@@ -1218,6 +1277,8 @@ export default function ModalHistoriaClinica({
                   onOpenDrawer={handleOpenDrawer}
                   onFirmarConsulta={handleFirmarConsulta}
                   firmandoConsulta={firmandoConsulta}
+                  onActualizarGracia={handleActualizarGracia}
+                  actualizandoGracia={actualizandoGracia}
                   creandoConsulta={creandoConsulta}
                   onAgregarEnmienda={handleAgregarEnmienda}
                 />
@@ -1292,13 +1353,6 @@ export default function ModalHistoriaClinica({
                   onAddPedido={handleAddPedidoEstudios}
                   onDeletePedido={handleDeletePedidoEstudios}
                   onImprimirPedido={pedido => handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedido })}
-                />
-              )}
-
-              {activeTab === 'notas_internas' && pacienteData && (
-                <TabNotasInternas
-                  pacienteId={pacienteData.id}
-                  consultaActivaId={consultaActivaId}
                 />
               )}
 

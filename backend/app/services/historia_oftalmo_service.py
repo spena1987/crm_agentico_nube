@@ -6,7 +6,7 @@ import time
 import hashlib
 import json
 import secrets
-from datetime import datetime, date, timezone, timedelta
+from datetime import datetime, date, timezone, timedelta, timedelta
 from typing import Dict, Any, List, Optional, Union
 from app.db import supabase
 from app.services.logger_service import log_event
@@ -20,7 +20,8 @@ class ConflictError(Exception):
 
 HCE_CONFIG_CLAVES = {
     "motivos", "diagnosticos_presuntivos", "conductas", "antOc", "antGr",
-    "medic", "complic", "explico", "valores", "cirugias", "uso_lentes", "catarata"
+    "medic", "complic", "explico", "valores", "cirugias", "uso_lentes", "catarata",
+    "alineacion", "estereopsis"
 }
 
 CUADRO_KEYS_VALIDOS = {
@@ -80,11 +81,60 @@ def calc_dias_postop(fecha_cx_str: Optional[str], fecha_visita_str: Optional[str
     except Exception:
         return ""
 
+def _compute_consulta_sha256_v2(
+    consulta_id: str,
+    paciente_id: str,
+    c_data: Dict[str, Any],
+    profesional_nombre: str,
+    profesional_matricula: str,
+    signed_at_iso: str
+) -> str:
+    canonical_record = {
+        "consulta_id": str(consulta_id),
+        "paciente_id": str(paciente_id),
+        "fecha": str(c_data.get("fecha")),
+        "profesional_nombre": profesional_nombre,
+        "profesional_matricula": profesional_matricula,
+        "motivo_consulta": c_data.get("motivo_consulta") or "",
+        "motivos_consulta": c_data.get("motivos_consulta") or [],
+        "cuadros_activos": c_data.get("cuadros_activos") or [],
+        "observaciones_consulta": c_data.get("observaciones_consulta") or "",
+        "agudeza_visual": c_data.get("agudeza_visual") or {},
+        "refraccion": c_data.get("refraccion") or {},
+        "lentes_anteriores": c_data.get("lentes_anteriores") or {},
+        "arm_cicloplejia": c_data.get("arm_cicloplejia") or {},
+        "queratometria": c_data.get("queratometria") or {},
+        "presion_intraocular": c_data.get("presion_intraocular") or {},
+        "lentes_contacto": c_data.get("lentes_contacto") or {},
+        "examen_sensoriomotor": c_data.get("examen_sensoriomotor") or {},
+        "superficie_ocular": c_data.get("superficie_ocular") or {},
+        "biomicroscopia": c_data.get("biomicroscopia") or {},
+        "fondo_ojo": c_data.get("fondo_ojo") or {},
+        "conducta": c_data.get("conducta") or {},
+        "datos_postop": c_data.get("datos_postop") or {},
+        "signed_at": signed_at_iso
+    }
+    canonical_json = json.dumps(canonical_record, sort_keys=True, default=str)
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+def _parse_iso_dt(val: Any) -> Optional[datetime]:
+    if not val:
+        return None
+    if isinstance(val, datetime):
+        return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+    s = str(val).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
 def formatear_evolucion_texto_geclisa(consulta: Dict[str, Any], paciente: Dict[str, Any]) -> str:
     """
-    Compila el estado clínico de la consulta en un texto estructurado, limpio y profesional
-    apto para la Historia Clínica nativa de Geclisa (POST /api/Pantallas/texto-libre/HC).
-    Omite automáticamente secciones y campos sin datos.
+    Compila la evolución clínica en texto plano abreviado para Geclisa,
+    iniciando desde Motivo de consulta, omitiendo cabecera/EE y usando abreviaturas estándar.
     """
     tipo = consulta.get("tipo", "consulta")
     pop_raw = consulta.get("datos_postop") or {}
@@ -94,65 +144,76 @@ def formatear_evolucion_texto_geclisa(consulta: Dict[str, Any], paciente: Dict[s
         or any(bool(v) for v in pop_raw.values())
         or ("datos_cirugia_postop" in cuadros_act)
     )
-    tipo_label = "CONTROL POSTOPERATORIO" if tiene_postop else "CONSULTA OFTALMOLÓGICA"
     fecha = consulta.get("fecha") or str(date.today())
-    prof = consulta.get("profesional_nombre") or "Oftalmología CREO"
-    p_nombre = paciente.get("nombre", "")
-    p_dni = paciente.get("dni", "")
-    p_ficha = paciente.get("geclisa_ficha_id", "")
 
-    lineas = [
-        f"=== {tipo_label} ===",
-        f"Fecha: {fecha} | Profesional: {prof}",
-        f"Paciente: {p_nombre} | DNI: {p_dni} | Ficha: {p_ficha}",
-    ]
+    lineas = []
 
     motivo = (consulta.get("motivo_consulta") or "").strip()
+    if not motivo and isinstance(consulta.get("motivos_consulta"), list):
+        motivo = ", ".join(str(m) for m in consulta["motivos_consulta"] if m)
     if motivo:
         lineas.append(f"Motivo de consulta: {motivo}")
-    derivado = (consulta.get("derivado_por") or "").strip()
-    if derivado:
-        lineas.append(f"Derivado por: {derivado}")
-    ocupacion = (consulta.get("ocupacion") or "").strip()
-    if ocupacion:
-        lineas.append(f"Ocupación: {ocupacion}")
 
-    # 1. Agudeza Visual
+    obs = (consulta.get("observaciones_consulta") or "").strip()
+    if obs:
+        lineas.append(f"Obs: {obs}")
+
+    # 1. AV (Agudeza Visual)
     av = consulta.get("agudeza_visual") or {}
     av_od = av.get("od") or {}
     av_oi = av.get("oi") or {}
     av_ao = av.get("ao") or {}
     av_items = []
-    if any(av_od.values()):
-        av_items.append(f"OD: SC {av_od.get('sc','-')} | CC {av_od.get('cc','-')} | Est {av_od.get('est','-')}")
-    if any(av_oi.values()):
-        av_items.append(f"OI: SC {av_oi.get('sc','-')} | CC {av_oi.get('cc','-')} | Est {av_oi.get('est','-')}")
-    if any(av_ao.values()):
-        av_items.append(f"AO: SC {av_ao.get('sc','-')} | CC {av_ao.get('cc','-')}")
+    if any(av_od.get(k) for k in ("sc", "cc", "est", "csc")):
+        parts = []
+        if av_od.get("sc"): parts.append(f"SC {av_od['sc']}")
+        if av_od.get("cc"): parts.append(f"CC {av_od['cc']}")
+        if av_od.get("est"): parts.append(f"Est {av_od['est']}")
+        if av_od.get("csc"): parts.append(f"CSC {av_od['csc']}")
+        tags = [t for t, flag in (("amb", av_od.get("amb")), ("dif", av_od.get("dif"))) if flag]
+        tag_str = f" [{','.join(tags)}]" if tags else ""
+        av_items.append(f"OD{tag_str}: {' | '.join(parts)}")
+    if any(av_oi.get(k) for k in ("sc", "cc", "est", "csc")):
+        parts = []
+        if av_oi.get("sc"): parts.append(f"SC {av_oi['sc']}")
+        if av_oi.get("cc"): parts.append(f"CC {av_oi['cc']}")
+        if av_oi.get("est"): parts.append(f"Est {av_oi['est']}")
+        if av_oi.get("csc"): parts.append(f"CSC {av_oi['csc']}")
+        tags = [t for t, flag in (("amb", av_oi.get("amb")), ("dif", av_oi.get("dif"))) if flag]
+        tag_str = f" [{','.join(tags)}]" if tags else ""
+        av_items.append(f"OI{tag_str}: {' | '.join(parts)}")
+    if any(av_ao.get(k) for k in ("sc", "cc", "est", "csc")):
+        parts = []
+        if av_ao.get("sc"): parts.append(f"SC {av_ao['sc']}")
+        if av_ao.get("cc"): parts.append(f"CC {av_ao['cc']}")
+        if av_ao.get("csc"): parts.append(f"CSC {av_ao['csc']}")
+        av_items.append(f"AO: {' | '.join(parts)}")
+    cerca_ao = av.get("cerca_ao") or {}
     cerca_od = av.get("cerca_od") or {}
     cerca_oi = av.get("cerca_oi") or {}
     if any(cerca_od.values()) or any(cerca_oi.values()):
-        av_items.append(f"Cerca: OD {cerca_od.get('cc','-')} | OI {cerca_oi.get('cc','-')}")
+        av_items.append(f"Cerca OD: SC {cerca_od.get('sc','-')} / CC lejos {cerca_od.get('cl','-')} / CC cerca {cerca_od.get('cc','-')}")
+        av_items.append(f"Cerca OI: SC {cerca_oi.get('sc','-')} / CC lejos {cerca_oi.get('cl','-')} / CC cerca {cerca_oi.get('cc','-')}")
+    elif any(cerca_ao.values()):
+        av_items.append(f"Cerca AO: SC {cerca_ao.get('sc','-')} / CC lejos {cerca_ao.get('cl','-')} / CC cerca {cerca_ao.get('cc','-')}")
 
     if av_items:
-        lineas.append("\n[AGUDEZA VISUAL]")
+        lineas.append("\n[AV]")
         lineas.extend([f"  • {item}" for item in av_items])
 
-    # 2. Refracción Subjetiva
+    # 2. Refracción Subjetiva (sin EE)
     rx = consulta.get("refraccion") or {}
     rx_od = rx.get("od") or {}
     rx_oi = rx.get("oi") or {}
     rx_items = []
-    if any(rx_od.values()):
-        ee_str = f" (EE: {rx_od.get('ee')})" if rx_od.get('ee') is not None else ""
+    if any(rx_od.get(k) for k in ("esf", "cil", "eje", "add")):
         add_str = f" | Add: {rx_od.get('add')}" if rx_od.get('add') else ""
-        rx_items.append(f"OD: {rx_od.get('esf','')} {rx_od.get('cil','')} x {rx_od.get('eje','')}°{ee_str}{add_str}".strip())
-    if any(rx_oi.values()):
-        ee_str = f" (EE: {rx_oi.get('ee')})" if rx_oi.get('ee') is not None else ""
+        rx_items.append(f"OD: {rx_od.get('esf','')} {rx_od.get('cil','')} x {rx_od.get('eje','')}°{add_str}".strip())
+    if any(rx_oi.get(k) for k in ("esf", "cil", "eje", "add")):
         add_str = f" | Add: {rx_oi.get('add')}" if rx_oi.get('add') else ""
-        rx_items.append(f"OI: {rx_oi.get('esf','')} {rx_oi.get('cil','')} x {rx_oi.get('eje','')}°{ee_str}{add_str}".strip())
+        rx_items.append(f"OI: {rx_oi.get('esf','')} {rx_oi.get('cil','')} x {rx_oi.get('eje','')}°{add_str}".strip())
     if rx_items:
-        lineas.append("\n[REFRACCIÓN SUBJETIVA]")
+        lineas.append("\n[RX SUBJETIVA]")
         lineas.extend([f"  • {item}" for item in rx_items])
 
     # 3. Queratometría
@@ -161,47 +222,47 @@ def formatear_evolucion_texto_geclisa(consulta: Dict[str, Any], paciente: Dict[s
     k_oi = k.get("oi") or {}
     k_items = []
     if any(k_od.values()):
-        cil_c = f" | Cil corneal: {k_od.get('cil')}" if k_od.get('cil') else ""
+        cil_c = f" | Cil: {k_od.get('cil')}" if k_od.get('cil') else ""
         k_items.append(f"OD: K1 {k_od.get('k1','-')} / K2 {k_od.get('k2','-')} x {k_od.get('eje','-')}°{cil_c}")
     if any(k_oi.values()):
-        cil_c = f" | Cil corneal: {k_oi.get('cil')}" if k_oi.get('cil') else ""
+        cil_c = f" | Cil: {k_oi.get('cil')}" if k_oi.get('cil') else ""
         k_items.append(f"OI: K1 {k_oi.get('k1','-')} / K2 {k_oi.get('k2','-')} x {k_oi.get('eje','-')}°{cil_c}")
     if k_items:
-        lineas.append("\n[QUERATOMETRÍA]")
+        lineas.append("\n[K]")
         lineas.extend([f"  • {item}" for item in k_items])
 
-    # 4. Presión Intraocular (PIO)
+    # 4. PIO
     pio = consulta.get("presion_intraocular") or {}
     pio_od = pio.get("od") or {}
     pio_oi = pio.get("oi") or {}
     pio_items = []
     if any(pio_od.values()) or any(pio_oi.values()):
         tto = f" (Tto: {pio.get('tto')})" if pio.get("tto") else ""
-        pio_items.append(f"OD: Aplanación {pio_od.get('apl','-')} mmHg / Aire {pio_od.get('aire','-')} mmHg")
-        pio_items.append(f"OI: Aplanación {pio_oi.get('apl','-')} mmHg / Aire {pio_oi.get('aire','-')} mmHg{tto}")
+        pio_items.append(f"OD: Apl {pio_od.get('apl','-')} / Aire {pio_od.get('aire','-')} mmHg")
+        pio_items.append(f"OI: Apl {pio_oi.get('apl','-')} / Aire {pio_oi.get('aire','-')} mmHg{tto}")
     if pio_items:
-        lineas.append("\n[PRESIÓN INTRAOCULAR]")
+        lineas.append("\n[PIO]")
         lineas.extend([f"  • {item}" for item in pio_items])
 
-    # 5. Biomicroscopía
+    # 5. BMC
     bio = consulta.get("biomicroscopia") or {}
     bio_items = []
     if bio.get("modo") == "ao" and bio.get("od"):
         bio_items.append(f"AO: {bio.get('od')}")
     else:
         if bio.get("od"):
-            cat = f" (Catarata: {bio.get('cat_od')})" if bio.get('cat_od') else ""
+            cat = f" (Cat: {bio.get('cat_od')})" if bio.get('cat_od') else ""
             bio_items.append(f"OD: {bio.get('od')}{cat}")
         if bio.get("oi"):
-            cat = f" (Catarata: {bio.get('cat_oi')})" if bio.get('cat_oi') else ""
+            cat = f" (Cat: {bio.get('cat_oi')})" if bio.get('cat_oi') else ""
             bio_items.append(f"OI: {bio.get('oi')}{cat}")
     if bio.get("dilata"):
         bio_items.append(f"Dilatación: {bio.get('dilata')}")
     if bio_items:
-        lineas.append("\n[BIOMICROSCOPÍA]")
+        lineas.append("\n[BMC]")
         lineas.extend([f"  • {item}" for item in bio_items])
 
-    # 6. Fondo de Ojo
+    # 6. FO
     fo = consulta.get("fondo_ojo") or {}
     fo_items = []
     if fo.get("modo") == "ao" and fo.get("od"):
@@ -212,7 +273,7 @@ def formatear_evolucion_texto_geclisa(consulta: Dict[str, Any], paciente: Dict[s
         if fo.get("oi"):
             fo_items.append(f"OI: {fo.get('oi')}")
     if fo_items:
-        lineas.append("\n[FONDO DE OJO]")
+        lineas.append("\n[FO]")
         lineas.extend([f"  • {item}" for item in fo_items])
 
     # 7. Datos Postoperatorios (si aplica)
@@ -418,6 +479,7 @@ class HistoriaOftalmoService:
                 "medicacion_habitual",
                 "medicacion_otra",
                 "alergias",
+                "ocupacion",
                 "extra_catalogos"
             ]
             hc_update: Dict[str, Any] = {"updated_at": "now()"}
@@ -459,7 +521,109 @@ class HistoriaOftalmoService:
             raise
 
     @staticmethod
-    def save_consulta(paciente_id: str, consulta_data: Dict[str, Any]) -> Dict[str, Any]:
+    def get_edit_window_hours() -> int:
+        try:
+            res = supabase.table("hce_ajustes_globales").select("valor").eq("clave", "edit_window_hours").limit(1).execute()
+            if res.data:
+                val = res.data[0].get("valor") or {}
+                hrs = int(val.get("hours", 24))
+                return max(0, min(72, hrs))
+        except Exception as err:
+            logger.warning(f"No se pudo leer edit_window_hours, usando 24h: {err}")
+        return 24
+
+    @staticmethod
+    def set_edit_window_hours(hours: int, user_id: Optional[str] = None) -> Dict[str, Any]:
+        hrs = int(hours)
+        if hrs < 0 or hrs > 72:
+            raise ValueError("La ventana de edición debe estar entre 0 y 72 horas.")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "clave": "edit_window_hours",
+            "valor": {"hours": hrs},
+            "updated_at": now_iso,
+            "updated_by": user_id
+        }
+        curr = supabase.table("hce_ajustes_globales").select("clave").eq("clave", "edit_window_hours").limit(1).execute()
+        if curr.data:
+            supabase.table("hce_ajustes_globales").update(payload).eq("clave", "edit_window_hours").execute()
+        else:
+            supabase.table("hce_ajustes_globales").insert(payload).execute()
+        return {"hours": hrs, "updated_at": now_iso}
+
+    @staticmethod
+    def _resolve_profesional_perfil(user_id: Optional[str]) -> Dict[str, Any]:
+        info: Dict[str, Any] = {
+            "nombre": "",
+            "matricula": "",
+            "geclisa_pre_id": None,
+            "medico_titular_id": None,
+            "titular_geclisa_pre_id": None,
+        }
+        if not user_id:
+            return info
+        try:
+            u_res = (
+                supabase.table("usuarios_perfil")
+                .select("id, nombre_completo, geclisa_matricula, geclisa_pre_id, medico_titular_id")
+                .eq("id", user_id)
+                .limit(1)
+                .execute()
+            )
+            if not u_res.data:
+                return info
+            u = u_res.data[0]
+            nombre = (u.get("nombre_completo") or "").strip()
+            info["matricula"] = u.get("geclisa_matricula") or ""
+            info["geclisa_pre_id"] = u.get("geclisa_pre_id")
+            titular_id = u.get("medico_titular_id")
+            info["medico_titular_id"] = titular_id
+            if titular_id:
+                t_res = (
+                    supabase.table("usuarios_perfil")
+                    .select("id, nombre_completo, geclisa_pre_id")
+                    .eq("id", titular_id)
+                    .limit(1)
+                    .execute()
+                )
+                if t_res.data:
+                    t = t_res.data[0]
+                    t_nom = (t.get("nombre_completo") or "").strip()
+                    info["titular_geclisa_pre_id"] = t.get("geclisa_pre_id")
+                    if nombre and t_nom:
+                        nombre = f"{nombre} ({t_nom})"
+            info["nombre"] = nombre
+        except Exception as err:
+            logger.debug(f"No se pudo resolver perfil profesional {user_id}: {err}")
+        return info
+
+    @staticmethod
+    def _is_user_admin(user_id: Optional[str]) -> bool:
+        if not user_id:
+            return False
+        try:
+            u_res = supabase.table("usuarios_perfil").select("rol_id, roles(nombre, permisos)").eq("id", user_id).limit(1).execute()
+            if u_res.data:
+                rol = u_res.data[0].get("roles") or {}
+                rol_nombre = str(rol.get("nombre") or "").lower()
+                if "admin" in rol_nombre or "super" in rol_nombre:
+                    return True
+                permisos = rol.get("permisos") or {}
+                ajustes_perm = permisos.get("ajustes") or {}
+                if isinstance(ajustes_perm, dict) and ajustes_perm.get("editar"):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def save_consulta(
+        paciente_id: str,
+        consulta_data: Dict[str, Any],
+        user_payload: Optional[Dict[str, Any]] = None,
+        ip_address: Optional[str] = None,
+        user_agent: Optional[str] = None
+    ) -> Dict[str, Any]:
         try:
             historia_id = consulta_data.get("historia_id")
             if not historia_id:
@@ -543,16 +707,71 @@ class HistoriaOftalmoService:
                 except (ValueError, TypeError, AttributeError):
                     is_valid_uuid = False
 
+            user_id = (user_payload.get("sub") or user_payload.get("id")) if user_payload else None
+            if user_id and not (registro.get("profesional_nombre") or "").strip():
+                prof_info = HistoriaOftalmoService._resolve_profesional_perfil(user_id)
+                if prof_info["nombre"]:
+                    registro["profesional_nombre"] = prof_info["nombre"]
+
+            is_grace_update = False
+            grace_diff: Dict[str, Any] = {}
+
             if consulta_id and is_valid_uuid:
-                exists_res = supabase.table("consultas_oftalmo").select("id, estado_legal, geclisa_hc_id, updated_at").eq("id", consulta_id).limit(1).execute()
+                exists_res = (
+                    supabase.table("consultas_oftalmo")
+                    .select("*")
+                    .eq("id", consulta_id)
+                    .limit(1)
+                    .execute()
+                )
                 if exists_res.data:
                     curr_row = exists_res.data[0]
                     curr_estado = curr_row.get("estado_legal")
-                    if curr_estado in ["SIGNED", "AMENDED"]:
-                        raise ValueError("Operación denegada: La consulta médica se encuentra firmada e inmutable (Ley 26.529). Confeccione una adenda.")
+                    if curr_estado == "AMENDED":
+                        raise ValueError("Operación denegada: La consulta médica tiene adendas y es inmutable (Ley 26.529).")
+                    if curr_estado == "SIGNED":
+                        grace_dt = _parse_iso_dt(curr_row.get("grace_until"))
+                        now_utc = datetime.now(timezone.utc)
+                        if not grace_dt or now_utc >= grace_dt:
+                            raise ValueError("Operación denegada: Venció el plazo de edición de la consulta firmada (Ley 26.529). Confeccione una adenda.")
+                        if not user_id:
+                            raise PermissionError("Sesión requerida para editar una consulta dentro de la ventana de gracia.")
+                        autor_id = curr_row.get("profesional_user_id")
+                        autor_perfil = HistoriaOftalmoService._resolve_profesional_perfil(autor_id)
+                        es_autor = bool(autor_id and str(autor_id) == str(user_id))
+                        es_titular = bool(autor_perfil.get("medico_titular_id") and str(autor_perfil["medico_titular_id"]) == str(user_id))
+                        if not (es_autor or es_titular or HistoriaOftalmoService._is_user_admin(user_id)):
+                            raise ValueError("No tenés permisos para modificar esta evolución cerrada.")
+                        is_grace_update = True
+
                     expected_upd = consulta_data.get("expected_updated_at")
                     if expected_upd and curr_row.get("updated_at") and str(curr_row.get("updated_at")) != str(expected_upd):
                         raise ConflictError("La consulta fue modificada por otro usuario. Recargá antes de guardar.")
+
+                    if is_grace_update:
+                        # Preservar identidad profesional y recalcular SHA-256 v2
+                        prof_nom = curr_row.get("profesional_nombre") or registro.get("profesional_nombre") or ""
+                        prof_mat = curr_row.get("profesional_matricula") or ""
+                        signed_at_iso = str(curr_row.get("signed_at") or "")
+                        merged_for_hash = {**curr_row, **registro}
+                        new_sha = _compute_consulta_sha256_v2(
+                            consulta_id=str(consulta_id),
+                            paciente_id=str(paciente_id),
+                            c_data=merged_for_hash,
+                            profesional_nombre=prof_nom,
+                            profesional_matricula=prof_mat,
+                            signed_at_iso=signed_at_iso
+                        )
+                        registro["profesional_nombre"] = prof_nom
+                        registro["signature_sha256"] = new_sha
+                        registro["signature_version"] = 2
+                        for k, new_v in registro.items():
+                            if k in ("updated_at", "signature_sha256", "signature_version"):
+                                continue
+                            old_v = curr_row.get(k)
+                            if old_v != new_v:
+                                grace_diff[k] = {"antes": old_v, "despues": new_v}
+
                     res = supabase.table("consultas_oftalmo").update(registro).eq("id", consulta_id).execute()
                 else:
                     draft_chk = supabase.table("consultas_oftalmo").select("id").eq("paciente_id", paciente_id).eq("estado_legal", "DRAFT").limit(1).execute()
@@ -560,6 +779,8 @@ class HistoriaOftalmoService:
                         raise ConflictError("Ya existe una evolución en borrador pendiente de firma para este paciente. Firmala o descartala antes de crear otra.")
                     registro["id"] = consulta_id
                     registro["estado_legal"] = "DRAFT"
+                    if user_id:
+                        registro["profesional_user_id"] = user_id
                     registro["created_at"] = "now()"
                     res = supabase.table("consultas_oftalmo").insert(registro).execute()
                 saved_consulta = res.data[0] if res.data else {**registro, "id": consulta_id}
@@ -568,6 +789,8 @@ class HistoriaOftalmoService:
                 if draft_chk.data:
                     raise ConflictError("Ya existe una evolución en borrador pendiente de firma para este paciente. Firmala o descartala antes de crear otra.")
                 registro["estado_legal"] = "DRAFT"
+                if user_id:
+                    registro["profesional_user_id"] = user_id
                 registro["created_at"] = "now()"
                 res = supabase.table("consultas_oftalmo").insert(registro).execute()
                 saved_consulta = res.data[0] if res.data else registro
@@ -591,8 +814,15 @@ class HistoriaOftalmoService:
                 paciente_id=paciente_id,
                 entidad="CONSULTA",
                 entidad_id=consulta_id,
-                accion="UPDATE_DRAFT" if (exists_res.data if consulta_id and is_valid_uuid else False) else "CREATE_DRAFT",
-                detalles={"tipo": registro.get("tipo"), "fecha": registro.get("fecha")}
+                accion="UPDATE_GRACE" if is_grace_update else ("UPDATE_DRAFT" if (exists_res.data if consulta_id and is_valid_uuid else False) else "CREATE_DRAFT"),
+                usuario_id=user_id,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                detalles={
+                    "tipo": registro.get("tipo"),
+                    "fecha": registro.get("fecha"),
+                    **({"diff": grace_diff} if is_grace_update and grace_diff else {})
+                }
             )
 
             return {"success": True, "consulta": saved_consulta}
@@ -715,12 +945,20 @@ class HistoriaOftalmoService:
                 except Exception:
                     hora_str = None
 
-            # Prestador médico si está disponible en la sesión
+            # Prestador médico: primero JWT si trae, sino usuarios_perfil del usuario/autor (con fallback al titular)
             pre_id = None
             me_id = None
             if usuario_actual:
                 pre_id = usuario_actual.get("geclisa_pre_id") or usuario_actual.get("pre_id")
                 me_id = usuario_actual.get("geclisa_me_id") or usuario_actual.get("me_id")
+            if not pre_id:
+                lookup_uid = (
+                    (usuario_actual.get("sub") or usuario_actual.get("id"))
+                    if usuario_actual else None
+                ) or c.get("profesional_user_id")
+                if lookup_uid:
+                    prof_info = HistoriaOftalmoService._resolve_profesional_perfil(lookup_uid)
+                    pre_id = prof_info.get("geclisa_pre_id") or prof_info.get("titular_geclisa_pre_id")
 
             # Inyectar evolución nativa de texto libre en Geclisa
             res_geclisa = geclisa.grabar_texto_libre_hc(
@@ -974,20 +1212,16 @@ class HistoriaOftalmoService:
 
             paciente_id = c_data.get("paciente_id")
 
-            # 1. Determinar datos del profesional actuante
-            user_id = user_payload.get("sub") or user_payload.get("id") if user_payload else None
+            # 1. Determinar datos del profesional actuante (incluyendo formato Colaborador (Titular))
+            user_id = (user_payload.get("sub") or user_payload.get("id")) if user_payload else None
             profesional_nombre = c_data.get("profesional_nombre") or ""
             profesional_matricula = c_data.get("profesional_matricula") or ""
 
-            if user_id:
-                try:
-                    u_res = supabase.table("usuarios_perfil").select("id, nombre_completo, geclisa_matricula").eq("id", user_id).limit(1).execute()
-                    if u_res.data:
-                        u = u_res.data[0]
-                        profesional_nombre = u.get("nombre_completo") or profesional_nombre
-                        profesional_matricula = u.get("geclisa_matricula") or profesional_matricula
-                except Exception as u_err:
-                    logger.debug(f"No se pudo resolver usuario_perfil para {user_id}: {u_err}")
+            prof_info = HistoriaOftalmoService._resolve_profesional_perfil(user_id or c_data.get("profesional_user_id"))
+            if prof_info.get("nombre"):
+                profesional_nombre = prof_info["nombre"]
+            if prof_info.get("matricula"):
+                profesional_matricula = prof_info["matricula"]
 
             if profesional_override:
                 if profesional_override.get("nombre"):
@@ -998,41 +1232,27 @@ class HistoriaOftalmoService:
             if not profesional_nombre:
                 profesional_nombre = "Médico Oftalmólogo Responsable"
 
-            # 2. Generar Hash Criptográfico SHA-256 canónico v2 (Inviolabilidad Ley 26.529 Art. 15)
-            now_iso = datetime.now(timezone.utc).isoformat()
-            canonical_record = {
-                "consulta_id": str(consulta_id),
-                "paciente_id": str(paciente_id),
-                "fecha": str(c_data.get("fecha")),
-                "profesional_nombre": profesional_nombre,
-                "profesional_matricula": profesional_matricula,
-                "motivo_consulta": c_data.get("motivo_consulta") or "",
-                "motivos_consulta": c_data.get("motivos_consulta") or [],
-                "cuadros_activos": c_data.get("cuadros_activos") or [],
-                "observaciones_consulta": c_data.get("observaciones_consulta") or "",
-                "agudeza_visual": c_data.get("agudeza_visual") or {},
-                "refraccion": c_data.get("refraccion") or {},
-                "lentes_anteriores": c_data.get("lentes_anteriores") or {},
-                "arm_cicloplejia": c_data.get("arm_cicloplejia") or {},
-                "queratometria": c_data.get("queratometria") or {},
-                "presion_intraocular": c_data.get("presion_intraocular") or {},
-                "lentes_contacto": c_data.get("lentes_contacto") or {},
-                "examen_sensoriomotor": c_data.get("examen_sensoriomotor") or {},
-                "superficie_ocular": c_data.get("superficie_ocular") or {},
-                "biomicroscopia": c_data.get("biomicroscopia") or {},
-                "fondo_ojo": c_data.get("fondo_ojo") or {},
-                "conducta": c_data.get("conducta") or {},
-                "datos_postop": c_data.get("datos_postop") or {},
-                "signed_at": now_iso
-            }
-            canonical_json = json.dumps(canonical_record, sort_keys=True, default=str)
-            signature_sha256 = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+            # 2. Generar Hash Criptográfico SHA-256 canónico v2 + calcular ventana de gracia
+            now_dt = datetime.now(timezone.utc)
+            now_iso = now_dt.isoformat()
+            edit_hours = HistoriaOftalmoService.get_edit_window_hours()
+            grace_until_iso = (now_dt + timedelta(hours=edit_hours)).isoformat()
+
+            signature_sha256 = _compute_consulta_sha256_v2(
+                consulta_id=str(consulta_id),
+                paciente_id=str(paciente_id),
+                c_data=c_data,
+                profesional_nombre=profesional_nombre,
+                profesional_matricula=profesional_matricula,
+                signed_at_iso=now_iso
+            )
 
             # 3. Guardar estado legal firmado
             update_fields = {
                 "estado_legal": "SIGNED",
                 "signed_at": now_iso,
-                "profesional_user_id": user_id,
+                "grace_until": grace_until_iso,
+                "profesional_user_id": user_id or c_data.get("profesional_user_id"),
                 "profesional_nombre": profesional_nombre,
                 "profesional_matricula": profesional_matricula,
                 "signature_sha256": signature_sha256,
@@ -1046,12 +1266,15 @@ class HistoriaOftalmoService:
             # 4. Sincronización automática unificada con Geclisa (1-Clic)
             sync_result = {}
             try:
-                sync_result = HistoriaOftalmoService.sincronizar_con_geclisa(consulta_id)
+                sync_result = HistoriaOftalmoService.sincronizar_con_geclisa(
+                    consulta_id,
+                    usuario_actual=user_payload
+                )
                 status_sync = "SYNCED" if sync_result.get("success") else "ERROR"
                 supabase.table("consultas_oftalmo").update({"geclisa_sync_status": status_sync}).eq("id", consulta_id).execute()
                 signed_consulta["geclisa_sync_status"] = status_sync
-                if sync_result.get("hc_id"):
-                    signed_consulta["geclisa_hc_id"] = sync_result["hc_id"]
+                if sync_result.get("geclisa_hc_id"):
+                    signed_consulta["geclisa_hc_id"] = sync_result["geclisa_hc_id"]
             except Exception as sync_ex:
                 logger.warning(f"Aviso: Falló sincronización con Geclisa al firmar consulta {consulta_id}: {sync_ex}")
                 supabase.table("consultas_oftalmo").update({"geclisa_sync_status": "ERROR"}).eq("id", consulta_id).execute()

@@ -40,7 +40,9 @@ const CATALOGOS_LABELS: { clave: HceClaveCatalogo; label: string; tieneAlerta?: 
   { clave: 'valores', label: 'Pasar valores a asesoría' },
   { clave: 'cirugias', label: 'Cirugías' },
   { clave: 'uso_lentes', label: 'Uso de lentes' },
-  { clave: 'catarata', label: 'Clasificación de catarata' }
+  { clave: 'catarata', label: 'Clasificación de catarata' },
+  { clave: 'alineacion', label: 'Alineación ocular' },
+  { clave: 'estereopsis', label: 'Estereopsis / PPC' }
 ]
 
 export default function HceConfigSettingsCard() {
@@ -56,13 +58,24 @@ export default function HceConfigSettingsCard() {
   const [nuevoGrupo, setNuevoGrupo] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [editWindowHours, setEditWindowHours] = useState<number>(24)
+  const [savingWindow, setSavingWindow] = useState(false)
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'err'; texto: string } | null>(null)
 
   const loadConfig = useCallback(async () => {
     setLoading(true)
     setMensaje(null)
     try {
-      const res = await apiFetch('/api/oftalmo/config')
+      const [res, winRes] = await Promise.all([
+        apiFetch('/api/oftalmo/config'),
+        apiFetch('/api/oftalmo/config/edit-window').catch(() => null)
+      ])
+      if (winRes?.ok) {
+        const wData = await winRes.json()
+        if (typeof wData?.hours === 'number') {
+          setEditWindowHours(wData.hours)
+        }
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       const data = await res.json()
       const loaded: HceConfigMap = data?.catalogos || {}
@@ -303,6 +316,58 @@ export default function HceConfigSettingsCard() {
 
       <div className="bg-sky-50 border border-sky-200 rounded-lg px-3 py-2 text-[11px] text-sky-900">
         Las modificaciones aplican únicamente a consultas nuevas o borradores al seleccionarse. Las consultas previas guardadas o firmadas conservan sus cuadros y textos originales de forma inmutable.
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="text-xs font-bold text-slate-800">
+            Ventana de edición tras cierre de evolución
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Plazo en horas (0 a 72) durante el cual el médico puede corregir o completar una consulta firmada antes del bloqueo definitivo.
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            type="number"
+            min={0}
+            max={72}
+            disabled={!canEdit}
+            value={editWindowHours}
+            onChange={e => setEditWindowHours(Math.max(0, Math.min(72, Number(e.target.value) || 0)))}
+            className="w-20 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-bold text-center outline-none focus:border-[#0e7c86]"
+          />
+          <span className="text-xs font-semibold text-slate-600">horas</span>
+          {canEdit && (
+            <button
+              type="button"
+              disabled={savingWindow}
+              onClick={async () => {
+                setSavingWindow(true)
+                setMensaje(null)
+                try {
+                  const res = await apiFetch('/api/oftalmo/config/edit-window', {
+                    method: 'PUT',
+                    body: JSON.stringify({ hours: editWindowHours })
+                  })
+                  const data = await res.json().catch(() => ({}))
+                  if (!res.ok) {
+                    setMensaje({ tipo: 'err', texto: data?.detail || 'No se pudo guardar la ventana de edición.' })
+                  } else {
+                    setMensaje({ tipo: 'ok', texto: `Ventana de edición actualizada a ${editWindowHours} horas.` })
+                  }
+                } catch (err: any) {
+                  setMensaje({ tipo: 'err', texto: err?.message || 'Error de red.' })
+                } finally {
+                  setSavingWindow(false)
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-bold bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded-lg disabled:opacity-50"
+            >
+              {savingWindow ? 'Guardando...' : 'Guardar plazo'}
+            </button>
+          )}
+        </div>
       </div>
 
       {subTab === 'listas' ? (

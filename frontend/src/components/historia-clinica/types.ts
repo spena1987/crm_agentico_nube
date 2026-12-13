@@ -24,6 +24,7 @@ export interface HistoriaClinicaOftalmo {
   medicacion_habitual: string[]
   medicacion_otra?: string
   alergias?: string
+  ocupacion?: string
   observaciones_permanentes?: string
   extra_catalogos?: Record<string, string[]>
 }
@@ -46,12 +47,15 @@ export interface AvOjo {
   cc?: string
   est?: string
   csc?: string
+  amb?: boolean
+  dif?: boolean
 }
 
 export interface AgudezaVisualData {
   od?: AvOjo
   oi?: AvOjo
   ao?: AvOjo
+  cerca_modo?: 'ao' | 'od_oi'
   cerca_od?: { sc?: string; cl?: string; cc?: string }
   cerca_oi?: { sc?: string; cl?: string; cc?: string }
   cerca_ao?: { sc?: string; cl?: string; cc?: string }
@@ -162,6 +166,8 @@ export type HceClaveCatalogo =
   | 'cirugias'
   | 'uso_lentes'
   | 'catarata'
+  | 'alineacion'
+  | 'estereopsis'
 
 export interface HceCatalogoItem {
   id: string
@@ -231,6 +237,7 @@ export interface ConsultaOftalmo {
   profesional_user_id?: string | null
   profesional_matricula?: string | null
   signed_at?: string | null
+  grace_until?: string | null
   signature_sha256?: string | null
   signature_version?: number
   geclisa_sync_status?: string | null

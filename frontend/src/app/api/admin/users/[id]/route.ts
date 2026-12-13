@@ -35,6 +35,7 @@ export async function PATCH(
       geclisa_pre_id,
       geclisa_matricula,
       geclisa_prestador_nombre,
+      medico_titular_id,
     } = body
 
     // Prevención de auto-suspensión del administrador activo
@@ -160,6 +161,7 @@ export async function PATCH(
     if (geclisa_pre_id !== undefined) updateFields.geclisa_pre_id = geclisa_pre_id ? parseInt(String(geclisa_pre_id)) : null
     if (geclisa_matricula !== undefined) updateFields.geclisa_matricula = geclisa_matricula ? String(geclisa_matricula).trim() : null
     if (geclisa_prestador_nombre !== undefined) updateFields.geclisa_prestador_nombre = geclisa_prestador_nombre ? String(geclisa_prestador_nombre).trim() : null
+    if (medico_titular_id !== undefined) updateFields.medico_titular_id = medico_titular_id && medico_titular_id !== userId ? medico_titular_id : null
 
     const { data: updatedProfile, error: profileError } = await supabaseAdmin
       .from('usuarios_perfil')
@@ -177,6 +179,7 @@ export async function PATCH(
         geclisa_pre_id,
         geclisa_matricula,
         geclisa_prestador_nombre,
+        medico_titular_id,
         created_at,
         updated_at,
         roles (

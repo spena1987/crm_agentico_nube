@@ -51,6 +51,7 @@ interface UserItem {
   geclisa_pre_id?: number | null
   geclisa_matricula?: string | null
   geclisa_prestador_nombre?: string | null
+  medico_titular_id?: string | null
   last_sign_in_at?: string | null
   created_at: string
   updated_at?: string
@@ -149,6 +150,7 @@ export default function UsuariosPage() {
   const [createPreId, setCreatePreId] = useState<number | null>(null)
   const [createMatricula, setCreateMatricula] = useState('')
   const [createPrestadorNombre, setCreatePrestadorNombre] = useState('')
+  const [createTitularId, setCreateTitularId] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [copiedPassword, setCopiedPassword] = useState(false)
   const [copiedShareCard, setCopiedShareCard] = useState(false)
@@ -167,6 +169,7 @@ export default function UsuariosPage() {
   const [editPreId, setEditPreId] = useState<number | null>(null)
   const [editMatricula, setEditMatricula] = useState('')
   const [editPrestadorNombre, setEditPrestadorNombre] = useState('')
+  const [editTitularId, setEditTitularId] = useState('')
 
   // Búsqueda interna para Combobox de Prestadores
   const [searchPreCreate, setSearchPreCreate] = useState('')
@@ -334,6 +337,7 @@ export default function UsuariosPage() {
           geclisa_pre_id: createPreId,
           geclisa_matricula: createMatricula,
           geclisa_prestador_nombre: createPrestadorNombre,
+          medico_titular_id: createTitularId || null,
         }),
       })
 
@@ -358,6 +362,7 @@ export default function UsuariosPage() {
       setCreatePreId(null)
       setCreateMatricula('')
       setCreatePrestadorNombre('')
+      setCreateTitularId('')
       setSearchPreCreate('')
       await loadData()
     } catch (err: any) {
@@ -381,6 +386,7 @@ export default function UsuariosPage() {
     setEditPreId(u.geclisa_pre_id || null)
     setEditMatricula(u.geclisa_matricula || '')
     setEditPrestadorNombre(u.geclisa_prestador_nombre || '')
+    setEditTitularId(u.medico_titular_id || '')
     setSearchPreEdit('')
     setDropdownOpenEdit(false)
     setShowEditModal(true)
@@ -404,6 +410,7 @@ export default function UsuariosPage() {
         geclisa_pre_id: editPreId,
         geclisa_matricula: editMatricula,
         geclisa_prestador_nombre: editPrestadorNombre,
+        medico_titular_id: editTitularId || null,
       }
       if (editPassword.trim()) {
         payload.password = editPassword.trim()
@@ -1186,6 +1193,26 @@ export default function UsuariosPage() {
                 )}
               </div>
 
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase mb-1">
+                  Médico Titular / Supervisor (si es colaborador)
+                </label>
+                <select
+                  value={createTitularId}
+                  onChange={(e) => setCreateTitularId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--background)] text-sm font-medium outline-none focus:border-blue-500"
+                >
+                  <option value="">Ninguno (Médico independiente / titular)</option>
+                  {users
+                    .filter((u) => u.activo)
+                    .map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.nombre_completo}
+                      </option>
+                    ))}
+                </select>
+              </div>
+
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-500 uppercase mb-1">
@@ -1443,6 +1470,26 @@ export default function UsuariosPage() {
                     )}
                   </div>
                 )}
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase mb-1">
+                  Médico Titular / Supervisor (si es colaborador)
+                </label>
+                <select
+                  value={editTitularId}
+                  onChange={(e) => setEditTitularId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--background)] text-sm font-medium outline-none focus:border-blue-500"
+                >
+                  <option value="">Ninguno (Médico independiente / titular)</option>
+                  {users
+                    .filter((u) => u.activo && u.id !== selectedUser?.id)
+                    .map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.nombre_completo}
+                      </option>
+                    ))}
+                </select>
               </div>
 
               <div className="grid grid-cols-2 gap-3">

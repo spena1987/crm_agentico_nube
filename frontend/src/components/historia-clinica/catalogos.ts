@@ -248,7 +248,8 @@ export const DX_COMUNES = [
   'Presbicia', 'Ojo seco', 'Blefaritis', 'Disfunción de glándulas de Meibomio',
   'Conjuntivitis alérgica', 'Queratocono', 'Sospecha de queratocono',
   'Distrofia de Fuchs', 'Catarata', 'Pseudofaquia', 'Opacidad de cápsula posterior',
-  'Glaucoma', 'Hipertensión ocular', 'Retinopatía diabética', 'DMAE', 'Examen normal'
+  'Glaucoma', 'Hipertensión ocular', 'Retinopatía diabética', 'Diabetes sin retinopatía diabética',
+  'DMAE', 'Examen normal', 'Examen oftalmológico normal'
 ]
 
 import type { CuadroKey, HceClaveCatalogo, HceConfigMap, HceCatalogoItem, ConsultaOftalmo } from './types'
@@ -342,7 +343,8 @@ const catGroupToItems = (catKey: string): HceCatalogoItem[] => {
 }
 
 export const DEFAULT_CUADROS_GENERAL: CuadroKey[] = [
-  'agudeza_visual', 'refraccion', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo'
+  'agudeza_visual', 'refraccion', 'arm_cicloplejia', 'queratometria',
+  'presion_intraocular', 'biomicroscopia', 'fondo_ojo', 'conducta'
 ]
 
 export const DEFAULT_CUADROS_POSTOP: CuadroKey[] = [
@@ -374,7 +376,9 @@ export function buildFallbackHceConfig(): HceConfigMap {
     valores: catGroupToItems('valores'),
     cirugias: toItems(CIRUGIAS, 'cx_fb'),
     uso_lentes: toItems(USO_LENTES, 'ul_fb'),
-    catarata: toItems(CATARATA, 'cat_fb')
+    catarata: toItems(CATARATA, 'cat_fb'),
+    alineacion: [],
+    estereopsis: []
   }
   const out: HceConfigMap = {}
   for (const [k, items] of Object.entries(map)) {
@@ -412,13 +416,52 @@ export const CONDUCTAS = [
   'Capsulotomía YAG', 'Retoque', 'Adaptación de LC', 'Tratar superficie ocular primero', 'No candidato'
 ]
 
-export const AV_LEJOS = [
-  '20/15', '20/20', '20/25', '20/30', '20/40', '20/50', '20/60', '20/70', '20/80', '20/100', '20/150', '20/200',
-  '20/400', 'Cuenta dedos', 'Movimiento de manos', 'Percepción luminosa', 'No percibe luz'
+export interface AvOpcion {
+  code: string
+  meaning: string
+}
+
+export const AV_LEJOS_OPCIONES: AvOpcion[] = [
+  { code: '20/10', meaning: '20/10' },
+  { code: '20/15', meaning: '20/15' },
+  { code: '20/20', meaning: '20/20' },
+  { code: '20/25', meaning: '20/25' },
+  { code: '20/30', meaning: '20/30' },
+  { code: '20/40', meaning: '20/40' },
+  { code: '20/50', meaning: '20/50' },
+  { code: '20/60', meaning: '20/60' },
+  { code: '20/70', meaning: '20/70' },
+  { code: '20/80', meaning: '20/80' },
+  { code: '20/100', meaning: '20/100' },
+  { code: '20/150', meaning: '20/150' },
+  { code: '20/200', meaning: '20/200' },
+  { code: '20/400', meaning: '20/400' },
+  { code: 'CD 1 m', meaning: 'Cuenta dedos a 1 metro' },
+  { code: 'CD 50 cm', meaning: 'Cuenta dedos a 50 centímetros' },
+  { code: 'MM', meaning: 'Movimiento de manos' },
+  { code: 'PL c/p', meaning: 'Percepción luminosa con proyección' },
+  { code: 'PL s/p', meaning: 'Percepción luminosa sin proyección' },
+  { code: 'NPL', meaning: 'No percibe luz' }
 ]
+
+export const AV_NM_OPCION: AvOpcion = { code: 'NM', meaning: 'No mejora' }
+
+export const AV_MODIFICADORES = ['-2', '-1', 'sin', '+1', '+2'] as const
+
+export const AV_LEJOS = AV_LEJOS_OPCIONES.map(o => o.code)
 
 export const AV_CERCA = [
   'J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J8', 'J9', 'J10', 'J11', 'J12', 'J14', 'J16', '> J16'
+]
+
+export const MOTIVOS_REFRACTIVOS_SENSORIOMOTOR = [
+  'Quiere liberarse de los lentes',
+  'Quiere operarse de cataratas',
+  'Control de queratocono',
+  'Quiere operarse de queratocono',
+  'Control pediátrico',
+  'Desviación ocular / estrabismo',
+  'Segunda opinión'
 ]
 
 export const TIPOS_ESTUDIO = [

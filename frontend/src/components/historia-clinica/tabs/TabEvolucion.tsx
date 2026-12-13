@@ -31,7 +31,7 @@ interface TabEvolucionProps {
   onSelectConsulta: (id: string) => void
   onNuevaConsulta: (tipo: 'consulta' | 'postop') => void
   onEliminarConsulta: (id: string) => void
-  onUpdateConsultaActiva: (fields: Partial<ConsultaOftalmo>) => void
+  onUpdateConsultaActiva: (fields: Partial<ConsultaOftalmo> | ((prev: ConsultaOftalmo) => Partial<ConsultaOftalmo>)) => void
   onSincronizarGeclisa: (consultaId: string) => void
   sincronizandoGeclisa: boolean
   onOpenOCR: () => void
@@ -43,6 +43,8 @@ interface TabEvolucionProps {
   onOpenDrawer?: (tab: 'farmacos' | 'pedidos' | 'estudios') => void
   onFirmarConsulta?: (consultaId: string) => Promise<void | boolean>
   firmandoConsulta?: boolean
+  onActualizarGracia?: (consultaId: string) => Promise<void>
+  actualizandoGracia?: boolean
   creandoConsulta?: boolean
   onAgregarEnmienda?: (consultaId: string, motivo: string, texto: string) => Promise<boolean>
 }
@@ -67,6 +69,8 @@ export default function TabEvolucion({
   onOpenDrawer,
   onFirmarConsulta,
   firmandoConsulta,
+  onActualizarGracia,
+  actualizandoGracia,
   creandoConsulta,
   onAgregarEnmienda
 }: TabEvolucionProps) {
@@ -80,6 +84,12 @@ export default function TabEvolucion({
   const consultaActivaIndex = sortedConsultas.findIndex(c => c.id === consultaActivaId)
   const consultaActiva = sortedConsultas[consultaActivaIndex >= 0 ? consultaActivaIndex : 0]
   const isFirmada = consultaActiva?.estado_legal === 'SIGNED' || consultaActiva?.estado_legal === 'AMENDED'
+  const enVentanaGracia = Boolean(
+    consultaActiva?.estado_legal === 'SIGNED' &&
+    consultaActiva?.grace_until &&
+    new Date() < new Date(consultaActiva.grace_until)
+  )
+  const isBloqueadaDefinitiva = isFirmada && !enVentanaGracia
   // La consulta inmediatamente previa en el tiempo
   const consultaPrevia = consultaActivaIndex >= 0 && consultaActivaIndex < sortedConsultas.length - 1
     ? sortedConsultas[consultaActivaIndex + 1]
@@ -129,24 +139,16 @@ export default function TabEvolucion({
             <span className="text-[10px] uppercase font-black text-[#728a99] tracking-wider hidden sm:inline">
               Geclisa <span className="text-[#0e7c86]">#{paciente.geclisa_ficha_id}</span>
             </span>
-            {consultaActiva && (
+            {consultaActiva && isFirmada && !consultaActiva.geclisa_hc_id && (
               <button
                 type="button"
                 disabled={sincronizandoGeclisa}
                 onClick={() => onSincronizarGeclisa(consultaActiva.id)}
-                title="Inyecta o actualiza la evolución estructurada en la Historia Clínica nativa de Geclisa"
-                className={`px-2.5 py-1 font-bold rounded text-[11px] flex items-center gap-1.5 transition-colors disabled:opacity-50 border ${
-                  consultaActiva.geclisa_hc_id
-                    ? 'bg-[#e4f3f4] text-[#0e7c86] border-[#c3e2e4] hover:bg-[#d0ecee]'
-                    : 'bg-white text-[#0e7c86] border-[#dde6ec] hover:bg-[#e4f3f4]'
-                }`}
+                title="Reintentar inyección en la Historia Clínica nativa de Geclisa"
+                className="px-2.5 py-1 font-bold rounded text-[11px] flex items-center gap-1.5 transition-colors disabled:opacity-50 border bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100"
               >
                 <RefreshCw className={`w-3 h-3 ${sincronizandoGeclisa ? 'animate-spin' : ''}`} />
-                {sincronizandoGeclisa
-                  ? 'Sincronizando...'
-                  : consultaActiva.geclisa_hc_id
-                  ? `Actualizar en Geclisa (hcId #${consultaActiva.geclisa_hc_id})`
-                  : 'Inyectar en HC Geclisa'}
+                {sincronizandoGeclisa ? 'Sincronizando...' : 'Reintentar Geclisa'}
               </button>
             )}
             {consultaActiva?.geclisa_hc_id ? (
@@ -342,7 +344,7 @@ export default function TabEvolucion({
                 <span className="text-[10px] uppercase font-extrabold text-[#728a99]">Fecha:</span>
                 <input
                   type="date"
-                  disabled={isFirmada}
+                  disabled={isBloqueadaDefinitiva}
                   value={consultaActiva.fecha ? consultaActiva.fecha.slice(0, 10) : ''}
                   onChange={e => onUpdateConsultaActiva({ fecha: e.target.value })}
                   className="border border-[#dde6ec] rounded px-2 py-1 font-bold text-xs focus:border-[#0e7c86] outline-none disabled:bg-slate-50 disabled:text-slate-500"
@@ -358,7 +360,7 @@ export default function TabEvolucion({
                 </span>
 
                 {/* Badge de Trazabilidad e Inmutabilidad Legal (Ley 26.529) */}
-                {isFirmada ? (
+                {isBloqueadaDefinitiva ? (
                   <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full flex items-center gap-1 border ${
                     consultaActiva.estado_legal === 'AMENDED'
                       ? 'bg-amber-50 text-amber-800 border-amber-300'
@@ -366,6 +368,13 @@ export default function TabEvolucion({
                   }`}>
                     <Lock className="w-3 h-3 text-emerald-600" />
                     {consultaActiva.estado_legal === 'AMENDED' ? 'Firmada con Adendas' : 'Firmada e Inmutable'}
+                  </span>
+                ) : enVentanaGracia ? (
+                  <span
+                    className="text-[10px] font-extrabold px-2 py-0.5 rounded-full flex items-center gap-1 border bg-amber-50 text-amber-800 border-amber-300"
+                    title={consultaActiva.grace_until ? `Editable hasta ${new Date(consultaActiva.grace_until).toLocaleString('es-AR')}` : undefined}
+                  >
+                    En ventana de edición
                   </span>
                 ) : (
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
@@ -375,8 +384,18 @@ export default function TabEvolucion({
               </div>
 
               <div className="flex items-center gap-2">
-                {/* Botón de Firma Digital o Agregar Adenda */}
-                {isFirmada ? (
+                {/* Botón de Firma Digital, Actualización en Gracia o Agregar Adenda */}
+                {enVentanaGracia && onActualizarGracia ? (
+                  <button
+                    type="button"
+                    disabled={actualizandoGracia}
+                    onClick={() => onActualizarGracia(consultaActiva.id)}
+                    className="px-3 py-1 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 disabled:opacity-50 text-white font-bold rounded text-xs flex items-center gap-1.5 shadow-sm transition-all"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${actualizandoGracia ? 'animate-spin' : ''}`} />
+                    {actualizandoGracia ? 'Actualizando...' : 'Actualizar evolución e inyección en Geclisa'}
+                  </button>
+                ) : isBloqueadaDefinitiva ? (
                   <button
                     type="button"
                     onClick={() => setModalEnmiendaOpen(true)}
@@ -393,13 +412,13 @@ export default function TabEvolucion({
                     className="px-3 py-1 bg-gradient-to-r from-emerald-600 to-teal-700 hover:from-emerald-700 hover:to-teal-800 disabled:opacity-50 text-white font-bold rounded text-xs flex items-center gap-1.5 shadow-sm transition-all"
                   >
                     <PenTool className={`w-3.5 h-3.5 ${firmandoConsulta ? 'animate-spin' : ''}`} />
-                    {firmandoConsulta ? 'Firmando e Inyectando...' : 'Firmar y Cerrar (1-Clic)'}
+                    {firmandoConsulta ? 'Firmando e Inyectando...' : 'Firmar, Cerrar e Inyectar en Geclisa'}
                   </button>
                 ) : null}
 
                 <button
                   type="button"
-                  disabled={isFirmada}
+                  disabled={isBloqueadaDefinitiva}
                   onClick={onOpenOCR}
                   className="px-2.5 py-1 bg-white border border-[#dde6ec] hover:border-[#0e7c86] hover:bg-[#e4f3f4] text-[#0e7c86] font-bold rounded text-xs flex items-center gap-1.5 transition-colors disabled:opacity-40"
                 >

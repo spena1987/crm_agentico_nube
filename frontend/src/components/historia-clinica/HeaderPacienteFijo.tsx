@@ -39,6 +39,7 @@ export default function HeaderPacienteFijo({
   ultimoGuardado
 }: HeaderPacienteFijoProps) {
   const [modalEditarFiliacion, setModalEditarFiliacion] = useState(false)
+  const [mostrarAlergias, setMostrarAlergias] = useState(false)
 
   // Cálculo dinámico de edad
   const edadCalculada = useMemo(() => {
@@ -77,7 +78,7 @@ export default function HeaderPacienteFijo({
         {/* Identidad del Paciente */}
         <div className="flex items-center gap-2 min-w-0">
           <div className="w-7 h-7 rounded-full bg-[#0e7c86]/10 text-[#0e7c86] flex items-center justify-center font-black text-xs flex-shrink-0">
-            {paciente.sexo || <User className="w-4 h-4" />}
+            <User className="w-4 h-4" />
           </div>
           <div className="flex items-baseline gap-2 truncate">
             <h1 className="font-black text-sm text-[#16323f] tracking-tight truncate">
@@ -127,14 +128,6 @@ export default function HeaderPacienteFijo({
             )}
           </div>
 
-          {/* Teléfono */}
-          {paciente.telefono && (
-            <div className="hidden md:flex items-center gap-1 text-xs text-[#526b7a]">
-              <Phone className="w-3 h-3 text-[#1a7f4b]" />
-              <span className="font-semibold">{paciente.telefono}</span>
-            </div>
-          )}
-
           {/* Estado de Guardado */}
           <div className="text-[11px] font-medium text-[#728a99] flex items-center gap-1.5">
             {guardando ? (
@@ -155,26 +148,42 @@ export default function HeaderPacienteFijo({
       {/* 2. BARRA DE FACTORES DE RIESGO CLÍNICOS Y OBSERVACIONES FIJAS */}
       <div className="px-3 py-1.5 bg-[#fbfcfd] space-y-1.5 text-xs">
         <div className="flex items-center gap-2 flex-wrap xl:flex-nowrap">
-          {/* Alergias Destacadas (Prioridad Máxima de Seguridad) */}
-          <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded border transition-colors ${
-            tieneAlergias
-              ? 'bg-red-50 border-red-300 text-red-800'
-              : 'bg-white border-[#dde6ec] text-[#526b7a]'
-          }`}>
-            <span className="text-[9px] uppercase font-black tracking-wider flex items-center gap-1 text-red-600">
+          {/* Alergias (colapsado detrás de botón si no hay alergias) */}
+          {tieneAlergias || mostrarAlergias ? (
+            <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded border transition-colors ${
+              tieneAlergias
+                ? 'bg-red-50 border-red-300 text-red-800'
+                : 'bg-white border-[#dde6ec] text-[#526b7a]'
+            }`}>
+              <span className="text-[9px] uppercase font-black tracking-wider flex items-center gap-1 text-red-600">
+                <AlertTriangle className="w-3 h-3" />
+                Alergias:
+              </span>
+              <input
+                type="text"
+                autoFocus={mostrarAlergias && !tieneAlergias}
+                placeholder="especificar alergia..."
+                value={historia.alergias || ''}
+                onChange={e => onUpdateHistoria({ alergias: e.target.value })}
+                onBlur={() => {
+                  if (!(historia.alergias || '').trim()) setMostrarAlergias(false)
+                }}
+                className={`bg-transparent outline-none font-bold text-xs w-28 sm:w-36 ${
+                  tieneAlergias ? 'text-red-900 font-black' : 'text-[#728a99]'
+                }`}
+              />
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setMostrarAlergias(true)}
+              className="px-2 py-1 rounded border border-dashed border-red-200 bg-white hover:bg-red-50 text-red-700 text-[11px] font-bold flex items-center gap-1 transition-colors flex-shrink-0"
+              title="Registrar alergia del paciente"
+            >
               <AlertTriangle className="w-3 h-3" />
-              Alergias:
-            </span>
-            <input
-              type="text"
-              placeholder="sin alergias conocidas"
-              value={historia.alergias || ''}
-              onChange={e => onUpdateHistoria({ alergias: e.target.value })}
-              className={`bg-transparent outline-none font-bold text-xs w-28 sm:w-36 ${
-                tieneAlergias ? 'text-red-900 font-black' : 'text-[#728a99]'
-              }`}
-            />
-          </div>
+              + Agregar alergia
+            </button>
+          )}
 
           {/* Antecedentes Oculares */}
           <div className="flex-1 min-w-[200px]">
@@ -215,6 +224,20 @@ export default function HeaderPacienteFijo({
               label="Medicación"
               extraItems={historia.extra_catalogos?.['medic'] || []}
               onAddExtra={tag => handleAddExtraTag('medic', tag)}
+            />
+          </div>
+
+          {/* Ocupación */}
+          <div className="w-40 xl:w-44 flex-shrink-0 flex items-center gap-1.5 px-2 py-0.5 rounded border border-[#dde6ec] bg-white">
+            <span className="text-[9px] uppercase font-extrabold text-[#728a99] flex-shrink-0">
+              Ocup.:
+            </span>
+            <input
+              type="text"
+              placeholder="ocupación / hobbies..."
+              value={historia.ocupacion || ''}
+              onChange={e => onUpdateHistoria({ ocupacion: e.target.value })}
+              className="bg-transparent outline-none text-xs font-semibold text-[#16323f] w-full min-w-0"
             />
           </div>
         </div>
@@ -327,7 +350,7 @@ export default function HeaderPacienteFijo({
                   />
                 </div>
 
-                <div className="sm:col-span-12">
+                <div className="sm:col-span-6">
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Domicilio / Dirección</label>
                   <input
                     type="text"
@@ -335,6 +358,16 @@ export default function HeaderPacienteFijo({
                     onChange={e => onUpdatePaciente({ direccion: e.target.value })}
                     className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none"
                     placeholder="Calle, número, localidad..."
+                  />
+                </div>
+                <div className="sm:col-span-6">
+                  <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Email</label>
+                  <input
+                    type="email"
+                    value={paciente.email || ''}
+                    onChange={e => onUpdatePaciente({ email: e.target.value })}
+                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none"
+                    placeholder="correo@ejemplo.com"
                   />
                 </div>
               </div>
