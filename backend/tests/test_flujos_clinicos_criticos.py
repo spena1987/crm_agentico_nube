@@ -334,19 +334,21 @@ class TestIntegridadHistoriaClinica:
 
         texto = formatear_evolucion_texto_geclisa(self.CONSULTA_OFTALMO_COMPLETA, paciente)
 
-        # Campos obligatorios en una evolución oftalmológica
+        # Campos obligatorios en una evolución oftalmológica (formato abreviado sin cabecera)
         campos_criticos = [
-            "Dr. Alejandro Ramos",
-            "RODRÍGUEZ, ANA PAULA",
+            "Motivo de consulta:",
+            "[AV]",
             "20/20",        # AV OD
             "20/40",        # AV OI
+            "[RX SUBJETIVA]",
             "+0.25",        # Refracción OD esfera
-            "Ficha: 88421"
+            "[DIAGNÓSTICO Y CONDUCTA]",
         ]
         for campo in campos_criticos:
             assert campo in texto, (
                 f"Campo clínico CRÍTICO ausente en evolución HC: '{campo}'"
             )
+        assert "=== CONSULTA OFTALMOLÓGICA ===" not in texto
 
     def test_sincronizacion_hc_con_datos_faltantes(self):
         """
@@ -367,8 +369,7 @@ class TestIntegridadHistoriaClinica:
         # No debe lanzar excepción — debe retornar texto con lo disponible
         texto = formatear_evolucion_texto_geclisa(consulta_minima, paciente)
         assert isinstance(texto, str)
-        assert "Dr. Ramos" in texto
-        assert "TEST, PACIENTE" in texto
+        assert "Motivo de consulta: Consulta de rutina" in texto
 
     def test_historia_clinica_endpoint_sin_ficha_geclisa(self):
         """
@@ -910,7 +911,7 @@ class TestHceConfigurableYNotasInternas:
         }
         paciente = {"nombre": "PACIENTE TEST", "dni": "30111222", "geclisa_ficha_id": 99}
         texto = formatear_evolucion_texto_geclisa(consulta, paciente)
-        assert "CONTROL POSTOPERATORIO" in texto
+        assert "[CONTROL POSQUIRÚRGICO]" in texto
         assert "Faco + monofocal" in texto
         assert "CONFIDENCIAL EQUIPO NO EXPORTAR" not in texto
 

@@ -50,17 +50,16 @@ def test_formatear_evolucion_texto_geclisa():
 
     texto = formatear_evolucion_texto_geclisa(consulta, paciente)
 
-    assert "=== CONSULTA OFTALMOLÓGICA ===" in texto
-    assert "Dr. Alejandro Ramos" in texto
-    assert "PEREZ, JUAN CARLOS" in texto
-    assert "Ficha: 88421" in texto
-    assert "[AGUDEZA VISUAL]" in texto
+    assert texto.startswith("Motivo de consulta: Disminución visual OI")
+    assert "=== CONSULTA OFTALMOLÓGICA ===" not in texto
+    assert "(EE:" not in texto
+    assert "[AV]" in texto
     assert "OD: SC 20/25 | CC 20/20 | Est 20/20" in texto
-    assert "[REFRACCIÓN SUBJETIVA]" in texto
-    assert "OD: +1.00 -0.50 x 90° (EE: +0.75) | Add: +2.50" in texto
-    assert "[QUERATOMETRÍA]" in texto
-    assert "[PRESIÓN INTRAOCULAR]" in texto
-    assert "[BIOMICROSCOPÍA]" in texto
+    assert "[RX SUBJETIVA]" in texto
+    assert "OD: +1.00 -0.50 x 90° | Add: +2.50" in texto
+    assert "[K]" in texto
+    assert "[PIO]" in texto
+    assert "[BMC]" in texto
     assert "[DIAGNÓSTICO Y CONDUCTA]" in texto
     assert "Catarata senil OI" in texto
     assert "[INDICACIONES]" in texto
