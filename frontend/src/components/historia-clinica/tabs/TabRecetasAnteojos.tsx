@@ -42,6 +42,9 @@ export default function TabRecetasAnteojos({
   const [cercaOd, setCercaOd] = useState({ esf: '', cil: '', eje: '', dnp: '' })
   const [cercaOi, setCercaOi] = useState({ esf: '', cil: '', eje: '', dnp: '' })
   const [tipoCristal, setTipoCristal] = useState('Monofocales')
+  const [diagnostico, setDiagnostico] = useState('')
+  const [diagnosticoEditadoManual, setDiagnosticoEditadoManual] = useState(false)
+  const [notaOptica, setNotaOptica] = useState('Medir centros')
   const [observaciones, setObservaciones] = useState('Filtro antirreflejo + protección Blue Light')
   const [enviarWhatsapp, setEnviarWhatsapp] = useState(true)
   const [telefonoConfirmado, setTelefonoConfirmado] = useState(paciente?.telefono || '')
@@ -94,6 +97,12 @@ export default function TabRecetasAnteojos({
   const sortedRecetas = legacyRecetas
   const dxAuto = calcDiagnosticoReceta(lejosOd, lejosOi, cercaOd, cercaOi)
 
+  useEffect(() => {
+    if (!diagnosticoEditadoManual) {
+      setDiagnostico(dxAuto || '')
+    }
+  }, [dxAuto, diagnosticoEditadoManual])
+
   const copiarRecetaAnterior = () => {
     const prev = sortedRecetas[0]
     if (!prev) {
@@ -125,7 +134,34 @@ export default function TabRecetasAnteojos({
     cercaOi.esf || cercaOi.cil || cercaOi.eje || cercaOi.dnp
   )
 
+  const tieneGraduacion = Boolean(
+    lejosOd.esf.trim() || lejosOd.cil.trim() ||
+    lejosOi.esf.trim() || lejosOi.cil.trim() ||
+    cercaOd.esf.trim() || cercaOd.cil.trim() ||
+    cercaOi.esf.trim() || cercaOi.cil.trim()
+  )
+
   const handleGuardar = async () => {
+    if (!tieneGraduacion) {
+      setEstadoMsg({ type: 'err', text: 'Cargá al menos un valor de Esfera o Cilindro (Lejos o Cerca) antes de emitir.' })
+      return
+    }
+    if (!diagnostico.trim()) {
+      setEstadoMsg({ type: 'err', text: 'El diagnóstico es obligatorio para emitir la receta.' })
+      return
+    }
+    if (!tipoCristal.trim()) {
+      setEstadoMsg({ type: 'err', text: 'El tipo de lentes es obligatorio para emitir la receta.' })
+      return
+    }
+    if (!notaOptica.trim()) {
+      setEstadoMsg({ type: 'err', text: 'La nota a la óptica es obligatoria para emitir la receta.' })
+      return
+    }
+    if (enviarWhatsapp && !telefonoConfirmado.trim()) {
+      setEstadoMsg({ type: 'err', text: 'Ingresá un teléfono válido para enviar por WhatsApp o desactivá el envío.' })
+      return
+    }
     if (!sesionGeclisa?.activa) {
       setEstadoMsg({ type: 'warn', text: 'Activá tu sesión personal de Geclisa para emitir y firmar la receta.' })
       onSolicitarLoginGeclisa?.()
@@ -144,8 +180,10 @@ export default function TabRecetasAnteojos({
           fecha,
           lejos: { od: lejosOd, oi: lejosOi },
           cerca: tieneCerca ? { od: cercaOd, oi: cercaOi } : null,
-          tipo_cristal: tipoCristal,
+          tipo_cristal: tipoCristal.trim(),
+          diagnostico: diagnostico.trim(),
           diagnostico_auto: dxAuto || null,
+          nota_optica: notaOptica.trim(),
           observaciones,
         },
         enviar_whatsapp: enviarWhatsapp,
@@ -419,20 +457,67 @@ export default function TabRecetasAnteojos({
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
           <div className="md:col-span-4">
-            <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Tipo de cristales</label>
-            <select
+            <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">
+              Tipo de lentes *
+            </label>
+            <input
+              type="text"
+              list="tipos-lentes-sugerencias"
               value={tipoCristal}
               onChange={e => setTipoCristal(e.target.value)}
+              placeholder="Ej. Monofocales, Multifocales..."
               className="w-full border border-[#dde6ec] rounded px-2 py-1 bg-white text-xs font-bold"
-            >
-              <option>Monofocales</option>
-              <option>Multifocales / Progresivos</option>
-              <option>Bifocales</option>
-              <option>Ocupacionales</option>
-              <option>Para descanso / Pantallas</option>
-            </select>
+            />
+            <datalist id="tipos-lentes-sugerencias">
+              <option value="Monofocales" />
+              <option value="Multifocales / Progresivos" />
+              <option value="Bifocales" />
+              <option value="Ocupacionales" />
+              <option value="Para descanso / Pantallas" />
+            </datalist>
           </div>
-          <div className="md:col-span-8">
+          <div className="md:col-span-4">
+            <div className="flex items-center justify-between mb-0.5">
+              <label className="text-[9px] uppercase font-bold text-[#728a99]">
+                Diagnóstico *
+              </label>
+              {diagnosticoEditadoManual && dxAuto && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDiagnosticoEditadoManual(false)
+                    setDiagnostico(dxAuto)
+                  }}
+                  className="text-[9px] font-bold text-[#0e7c86] hover:underline"
+                >
+                  Usar automático
+                </button>
+              )}
+            </div>
+            <input
+              type="text"
+              value={diagnostico}
+              onChange={e => {
+                setDiagnosticoEditadoManual(true)
+                setDiagnostico(e.target.value)
+              }}
+              placeholder={dxAuto || 'Ingresá diagnóstico...'}
+              className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs font-semibold"
+            />
+          </div>
+          <div className="md:col-span-4">
+            <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">
+              Nota a la óptica *
+            </label>
+            <input
+              type="text"
+              value={notaOptica}
+              onChange={e => setNotaOptica(e.target.value)}
+              placeholder="Ej. Medir centros"
+              className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs"
+            />
+          </div>
+          <div className="md:col-span-12">
             <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Tratamientos / Indicaciones ópticas</label>
             <input
               type="text"

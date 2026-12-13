@@ -450,7 +450,28 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
     if tipo == "receta_anteojos":
         from app.services.indicaciones_pdf_service import formatear_texto_receta_anteojos, normalizar_datos_opticos
 
-        datos_opticos_norm = normalizar_datos_opticos(data.get("datos_opticos"))
+        raw_datos = data.get("datos_opticos") or {}
+        datos_opticos_norm = normalizar_datos_opticos(raw_datos)
+        tiene_graduacion = any(
+            bool((sec or {}).get(eye, {}).get(k))
+            for sec in (datos_opticos_norm.get("lejos"), datos_opticos_norm.get("cerca"))
+            if sec
+            for eye in ("od", "oi")
+            for k in ("esf", "cil")
+        )
+        if not tiene_graduacion:
+            raise HTTPException(
+                status_code=422,
+                detail="Debe cargar al menos un valor de esfera o cilindro en Visión de Lejos o Cerca.",
+            )
+        raw_dx = str(raw_datos.get("diagnostico") or raw_datos.get("diagnostico_auto") or "").strip()
+        if not raw_dx:
+            raise HTTPException(status_code=422, detail="El diagnóstico de la receta de anteojos es obligatorio.")
+        if not (datos_opticos_norm.get("tipo_cristal") or "").strip():
+            raise HTTPException(status_code=422, detail="El tipo de lentes es obligatorio.")
+        if not (datos_opticos_norm.get("nota_optica") or "").strip():
+            raise HTTPException(status_code=422, detail="La nota a la óptica es obligatoria.")
+
         texto_ind = formatear_texto_receta_anteojos(datos_opticos_norm)
         if not geclisa_pim_id_val:
             geclisa_pim_id_val = get_prescripciones_config()["geclisa_pim_id_anteojos"]

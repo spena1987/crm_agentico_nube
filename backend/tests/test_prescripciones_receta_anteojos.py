@@ -3,6 +3,8 @@ import os
 import sys
 from unittest.mock import MagicMock, patch
 
+import pytest
+from fastapi import HTTPException
 from pypdf import PdfReader
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -27,18 +29,22 @@ def test_normalizar_y_formatear_datos_opticos():
             "oi": {"esf": "+2.50", "cil": "", "eje": "", "dnp": "29"},
         },
         "tipo_cristal": "Multifocales / Progresivos",
+        "diagnostico": "Astigmatismo miópico bilateral",
         "diagnostico_auto": "Astigmatismo miópico + Presbicia",
+        "nota_optica": "Altura pupilar 18mm",
         "observaciones": "Antirreflejo + Blue Light",
     }
     norm = normalizar_datos_opticos(raw)
-    assert norm["diagnostico"] == "Astigmatismo miópico + Presbicia"
+    assert norm["diagnostico"] == "Astigmatismo miópico bilateral"
+    assert norm["nota_optica"] == "Altura pupilar 18mm"
     assert norm["cerca"] is not None
 
     txt = formatear_texto_receta_anteojos(raw, max_chars=1800)
     assert "PRESCRIPCIÓN ÓPTICA DE ANTEOJOS" in txt
+    assert "Diagnóstico: Astigmatismo miópico bilateral" in txt
     assert "OD: Esf -1.50 | Cil -0.75 x 90° | DNP 32" in txt
     assert "OI: Esf Neutro | DNP 31" in txt
-    assert "Nota óptica: Medir centros" in txt
+    assert "Nota óptica: Altura pupilar 18mm" in txt
     assert "Indicaciones ópticas: Antirreflejo + Blue Light" in txt
 
     long_obs = "X" * 2500
@@ -144,3 +150,67 @@ def test_config_pim_id_anteojos_safe_env():
     ):
         cfg = get_prescripciones_config()
         assert cfg["geclisa_pim_id_anteojos"] == 77
+
+
+def test_crear_borrador_receta_anteojos_rechaza_campos_vacios():
+    mock_sb = MagicMock()
+    mock_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[]
+    )
+    base_payload = {
+        "tipo": "receta_anteojos",
+        "_allow_receta_anteojos": True,
+        "origen": "historia_clinica",
+        "paciente_id": "22222222-2222-2222-2222-222222222222",
+        "prestador_asignado_id": "33333333-3333-3333-3333-333333333333",
+        "idempotency_key": "11111111-1111-1111-1111-111111111111",
+    }
+
+    with patch.object(ps, "supabase", mock_sb):
+        # 1. Sin graduación en lejos ni cerca
+        with pytest.raises(HTTPException) as exc1:
+            ps.crear_borrador(
+                {
+                    **base_payload,
+                    "datos_opticos": {
+                        "lejos": {"od": {}, "oi": {}},
+                        "tipo_cristal": "Monofocales",
+                        "diagnostico": "Miopía",
+                        "nota_optica": "Medir centros",
+                    },
+                },
+                creador_id="44444444-4444-4444-4444-444444444444",
+            )
+        assert exc1.value.status_code == 422
+
+        # 2. Con graduación pero diagnóstico vacío
+        with pytest.raises(HTTPException) as exc2:
+            ps.crear_borrador(
+                {
+                    **base_payload,
+                    "datos_opticos": {
+                        "lejos": {"od": {"esf": "-1.00"}, "oi": {}},
+                        "tipo_cristal": "Monofocales",
+                        "diagnostico": "",
+                        "nota_optica": "Medir centros",
+                    },
+                },
+                creador_id="44444444-4444-4444-4444-444444444444",
+            )
+        assert exc2.value.status_code == 422
+
+        # 3. Con graduación pero nota_optica vacía
+        with pytest.raises(HTTPException) as exc3:
+            ps.crear_borrador(
+                {
+                    **base_payload,
+                    "datos_opticos": {
+                        "lejos": {"od": {"esf": "-1.00"}, "oi": {}},
+                        "tipo_cristal": "Monofocales",
+                        "diagnostico": "Miopía",
+                        "nota_optica": "",
+                    },
+                },
+                creador_id="44444444-4444-4444-4444-444444444444",
+            )
+        assert exc3.value.status_code == 422

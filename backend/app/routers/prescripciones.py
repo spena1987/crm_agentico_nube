@@ -91,6 +91,7 @@ class DatosOpticosInput(BaseModel):
     tipo_cristal: Optional[str] = None
     diagnostico: Optional[str] = None
     diagnostico_auto: Optional[str] = None
+    nota_optica: Optional[str] = None
     observaciones: Optional[str] = None
 
 

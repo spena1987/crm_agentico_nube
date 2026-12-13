@@ -1011,6 +1011,7 @@ def normalizar_datos_opticos(datos_opticos: Optional[Dict[str, Any]]) -> Dict[st
     dx_manual = _norm_opt_val(raw.get("diagnostico"))
     dx_auto = _norm_opt_val(raw.get("diagnostico_auto"))
     diagnostico = dx_manual or dx_auto or "Ametropía"
+    nota_optica = _norm_opt_val(raw.get("nota_optica")) if "nota_optica" in raw and raw.get("nota_optica") is not None else "Medir centros"
 
     return {
         "fecha": _norm_opt_val(raw.get("fecha")) or datetime.now().strftime("%Y-%m-%d"),
@@ -1018,6 +1019,7 @@ def normalizar_datos_opticos(datos_opticos: Optional[Dict[str, Any]]) -> Dict[st
         "cerca": cerca,
         "tipo_cristal": _norm_opt_val(raw.get("tipo_cristal")),
         "diagnostico": diagnostico,
+        "nota_optica": nota_optica,
         "observaciones": _norm_opt_val(raw.get("observaciones")),
     }
 
@@ -1059,7 +1061,8 @@ def formatear_texto_receta_anteojos(
         lineas.append(_fmt_ojo_texto("OI", norm["cerca"]["oi"]))
     if norm["tipo_cristal"]:
         lineas.append(f"Tipo de cristales: {norm['tipo_cristal']}")
-    lineas.append("Nota óptica: Medir centros")
+    if norm["nota_optica"]:
+        lineas.append(f"Nota óptica: {norm['nota_optica']}")
 
     base_txt = "\n".join(lineas)
     obs = norm["observaciones"]
@@ -1282,10 +1285,16 @@ def generar_pdf_receta_anteojos_a5(
     dx_trunc = norm["diagnostico"][:140] + ("..." if len(norm["diagnostico"]) > 140 else "")
     obs_trunc = norm["observaciones"][:220] + ("..." if len(norm["observaciones"]) > 220 else "")
     cristal_str = norm["tipo_cristal"] or "Según indicación óptica"
+    nota_opt_str = norm.get("nota_optica") or ""
+
+    cristal_cell = _xml_escape(cristal_str)
+    if nota_opt_str:
+        nota_trunc = nota_opt_str[:90] + ("..." if len(nota_opt_str) > 90 else "")
+        cristal_cell += f" &nbsp;&nbsp;|&nbsp;&nbsp; <b>Nota óptica:</b> {_xml_escape(nota_trunc)}"
 
     info_rows: List[List[Any]] = [
         [Paragraph("<b>Diagnóstico:</b>", lbl_style), Paragraph(_xml_escape(dx_trunc), val_style)],
-        [Paragraph("<b>Tipo de cristales:</b>", lbl_style), Paragraph(f"{_xml_escape(cristal_str)} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Nota óptica:</b> Medir centros", val_style)],
+        [Paragraph("<b>Tipo de cristales:</b>", lbl_style), Paragraph(cristal_cell, val_style)],
     ]
     if obs_trunc:
         info_rows.append([

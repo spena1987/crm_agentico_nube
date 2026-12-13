@@ -22,6 +22,7 @@ export interface DatosOpticos {
   tipo_cristal?: string
   diagnostico?: string | null
   diagnostico_auto?: string | null
+  nota_optica?: string | null
   observaciones?: string | null
 }
 export type OrigenPrescripcion = 'historia_clinica' | 'asesoramiento' | 'quirofano'
