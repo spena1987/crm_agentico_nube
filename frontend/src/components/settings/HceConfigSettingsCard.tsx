@@ -27,6 +27,7 @@ import {
   CUADROS_CLINICOS_META,
   buildFallbackHceConfig
 } from '@/components/historia-clinica/catalogos'
+import HceEstudiosPacksAdminPanel from './HceEstudiosPacksAdminPanel'
 
 const CATALOGOS_LABELS: { clave: HceClaveCatalogo; label: string; tieneAlerta?: boolean }[] = [
   { clave: 'motivos', label: 'Motivos de consulta' },
@@ -42,15 +43,14 @@ const CATALOGOS_LABELS: { clave: HceClaveCatalogo; label: string; tieneAlerta?: 
   { clave: 'uso_lentes', label: 'Uso de lentes' },
   { clave: 'catarata', label: 'Clasificación de catarata' },
   { clave: 'alineacion', label: 'Alineación ocular' },
-  { clave: 'estereopsis', label: 'Estereopsis / PPC' },
-  { clave: 'packs_estudios', label: 'Packs de estudios' }
+  { clave: 'estereopsis', label: 'Estereopsis / PPC' }
 ]
 
 export default function HceConfigSettingsCard() {
   const { can, isAdmin } = usePermissions()
   const canEdit = isAdmin || can('ajustes', 'editar_config_hce')
 
-  const [subTab, setSubTab] = useState<'listas' | 'cuadros'>('listas')
+  const [subTab, setSubTab] = useState<'listas' | 'cuadros' | 'estudios_packs'>('listas')
   const [configMap, setConfigMap] = useState<HceConfigMap>({})
   const [claveActiva, setClaveActiva] = useState<HceClaveCatalogo>('motivos')
   const [motivoSeleccionadoId, setMotivoSeleccionadoId] = useState<string>('')
@@ -282,34 +282,50 @@ export default function HceConfigSettingsCard() {
             <LayoutGrid className="w-4 h-4" />
             Cuadros por Motivo de Consulta
           </button>
-        </div>
-
-        <div className="flex items-center gap-2">
-          {!canEdit && (
-            <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
-              Solo lectura (requiere permiso editar_config_hce)
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={loadConfig}
-            className="px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg border border-slate-200 flex items-center gap-1"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Recargar
-          </button>
-          {canEdit && (
+          {isAdmin && (
             <button
               type="button"
-              disabled={saving}
-              onClick={() => handleSaveCatalog(subTab === 'cuadros' ? 'motivos' : claveActiva)}
-              className="px-3.5 py-1.5 text-xs font-bold bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+              onClick={() => setSubTab('estudios_packs')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+                subTab === 'estudios_packs'
+                  ? 'bg-[#0e7c86] text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
             >
-              <Save className="w-3.5 h-3.5" />
-              {saving ? 'Guardando...' : 'Guardar Cambios'}
+              <ListChecks className="w-4 h-4" />
+              Estudios y Packs por Prestador
             </button>
           )}
         </div>
+
+        {subTab !== 'estudios_packs' && (
+          <div className="flex items-center gap-2">
+            {!canEdit && (
+              <span className="text-[11px] font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
+                Solo lectura (requiere permiso editar_config_hce)
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={loadConfig}
+              className="px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg border border-slate-200 flex items-center gap-1"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Recargar
+            </button>
+            {canEdit && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => handleSaveCatalog(subTab === 'cuadros' ? 'motivos' : claveActiva)}
+                className="px-3.5 py-1.5 text-xs font-bold bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded-lg flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {saving ? 'Guardando...' : 'Guardar Cambios'}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {mensaje && (
@@ -381,7 +397,9 @@ export default function HceConfigSettingsCard() {
         </div>
       </div>
 
-      {subTab === 'listas' ? (
+      {subTab === 'estudios_packs' && isAdmin ? (
+        <HceEstudiosPacksAdminPanel />
+      ) : subTab === 'listas' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Selector de catálogo */}
           <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-2 space-y-1 max-h-[540px] overflow-y-auto">

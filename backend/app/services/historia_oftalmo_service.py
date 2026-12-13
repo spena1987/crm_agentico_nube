@@ -617,6 +617,22 @@ class HistoriaOftalmoService:
         return False
 
     @staticmethod
+    def _is_strict_admin(user_id: Optional[str]) -> bool:
+        if not user_id:
+            return False
+        try:
+            u_res = supabase.table("usuarios_perfil").select("rol_id, roles(codigo, nombre)").eq("id", user_id).limit(1).execute()
+            if u_res.data:
+                rol = u_res.data[0].get("roles") or {}
+                codigo = str(rol.get("codigo") or "").strip().lower()
+                nombre = str(rol.get("nombre") or "").strip().lower()
+                if codigo in ("admin", "superadmin") or "admin" in nombre or "super" in nombre:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
     def save_consulta(
         paciente_id: str,
         consulta_data: Dict[str, Any],
@@ -1119,24 +1135,267 @@ class HistoriaOftalmoService:
         return {"success": True, "deleted_id": receta_id}
 
     @staticmethod
-    def save_pedidos_estudios(paciente_id: str, pedidos: Union[List[Dict[str, Any]], Dict[str, Any]]) -> Dict[str, Any]:
-        lista = pedidos if isinstance(pedidos, list) else [pedidos]
-        saved = []
+    def _attach_pack_items(packs: List[Dict[str, Any]], maestro_by_id: Dict[str, Dict[str, Any]], filter_inactive_studies: bool = True) -> List[Dict[str, Any]]:
+        if not packs:
+            return []
+        pack_ids = [str(p["id"]) for p in packs if p.get("id")]
+        items_by_pack: Dict[str, List[Dict[str, Any]]] = {pid: [] for pid in pack_ids}
+        if pack_ids:
+            it_res = supabase.table("hce_estudios_pack_items").select("pack_id, estudio_id, orden").in_("pack_id", pack_ids).order("orden").execute()
+            for it in (it_res.data or []):
+                pid = str(it.get("pack_id"))
+                eid = str(it.get("estudio_id"))
+                est = maestro_by_id.get(eid)
+                if filter_inactive_studies and (not est or est.get("activo") is False):
+                    continue
+                if pid in items_by_pack:
+                    items_by_pack[pid].append({"estudio_id": eid, "orden": it.get("orden", 0), "estudio": est})
+        out: List[Dict[str, Any]] = []
+        for p in packs:
+            pid = str(p.get("id"))
+            linked = items_by_pack.get(pid, [])
+            out.append({
+                **p,
+                "estudios_ids": [x["estudio_id"] for x in linked],
+                "estudios": [x["estudio"] for x in linked if x.get("estudio")],
+            })
+        return out
+
+    @staticmethod
+    def get_estudios_config_efectivos(user_id: Optional[str]) -> Dict[str, Any]:
+        maestro_res = supabase.table("hce_estudios_maestro").select("*").order("orden").execute()
+        all_maestro = maestro_res.data or []
+        maestro_by_id = {str(e["id"]): e for e in all_maestro if e.get("id")}
+        estudios_activos = [e for e in all_maestro if e.get("activo") is not False]
+
+        hereda_titular = True
+        medico_titular_id = None
+        if user_id:
+            try:
+                u_res = supabase.table("usuarios_perfil").select("id, medico_titular_id, hereda_packs_titular").eq("id", user_id).limit(1).execute()
+                if u_res.data:
+                    u_row = u_res.data[0]
+                    medico_titular_id = u_row.get("medico_titular_id")
+                    if u_row.get("hereda_packs_titular") is not None:
+                        hereda_titular = bool(u_row.get("hereda_packs_titular"))
+            except Exception:
+                pass
+
+        def _fetch_packs_for(prestador_id: Optional[str]) -> List[Dict[str, Any]]:
+            q = supabase.table("hce_estudios_packs").select("*")
+            if prestador_id is None:
+                q = q.is_("prestador_usuario_id", "null")
+            else:
+                q = q.eq("prestador_usuario_id", prestador_id)
+            return q.order("orden").execute().data or []
+
+        origen_packs = "generales"
+        raw_packs: List[Dict[str, Any]] = []
+
+        if user_id and not hereda_titular:
+            own_rows = _fetch_packs_for(str(user_id))
+            if len(own_rows) >= 1:
+                raw_packs = [r for r in own_rows if r.get("activo") is not False]
+                origen_packs = "propios"
+            elif medico_titular_id:
+                raw_packs = []
+                origen_packs = "propios_vacio"
+            else:
+                raw_packs = [r for r in _fetch_packs_for(None) if r.get("activo") is not False]
+                origen_packs = "generales"
+        elif user_id and hereda_titular and medico_titular_id:
+            titular_rows = _fetch_packs_for(str(medico_titular_id))
+            if len(titular_rows) >= 1:
+                raw_packs = [r for r in titular_rows if r.get("activo") is not False]
+                origen_packs = "titular"
+            else:
+                raw_packs = [r for r in _fetch_packs_for(None) if r.get("activo") is not False]
+                origen_packs = "generales"
+        elif user_id:
+            own_rows = _fetch_packs_for(str(user_id))
+            if len(own_rows) >= 1:
+                raw_packs = [r for r in own_rows if r.get("activo") is not False]
+                origen_packs = "propios"
+            else:
+                raw_packs = [r for r in _fetch_packs_for(None) if r.get("activo") is not False]
+                origen_packs = "generales"
+        else:
+            raw_packs = [r for r in _fetch_packs_for(None) if r.get("activo") is not False]
+            origen_packs = "generales"
+
+        packs_efectivos = HistoriaOftalmoService._attach_pack_items(raw_packs, maestro_by_id, filter_inactive_studies=True)
+        return {
+            "success": True,
+            "estudios_maestro": estudios_activos,
+            "packs_efectivos": packs_efectivos,
+            "origen_packs": origen_packs,
+        }
+
+    @staticmethod
+    def get_estudios_config_admin() -> Dict[str, Any]:
+        maestro_res = supabase.table("hce_estudios_maestro").select("*").order("orden").execute()
+        all_maestro = maestro_res.data or []
+        maestro_by_id = {str(e["id"]): e for e in all_maestro if e.get("id")}
+
+        packs_res = supabase.table("hce_estudios_packs").select("*").order("orden").execute()
+        all_packs = HistoriaOftalmoService._attach_pack_items(packs_res.data or [], maestro_by_id, filter_inactive_studies=False)
+
+        med_res = supabase.table("usuarios_perfil").select("id, nombre_completo, medico_titular_id, hereda_packs_titular, activo").eq("activo", True).order("nombre_completo").execute()
+        maestro_updated_at = max([str(e.get("updated_at") or "") for e in all_maestro], default="") or None
+        packs_updated_at = max([str(p.get("updated_at") or "") for p in all_packs], default="") or None
+        return {
+            "success": True,
+            "estudios_maestro": all_maestro,
+            "packs": all_packs,
+            "prestadores": med_res.data or [],
+            "maestro_updated_at": maestro_updated_at,
+            "packs_updated_at": packs_updated_at,
+        }
+
+    @staticmethod
+    def save_estudios_maestro(items: List[Dict[str, Any]], expected_updated_at: Optional[str] = None, user_id: Optional[str] = None) -> Dict[str, Any]:
+        curr_res = supabase.table("hce_estudios_maestro").select("id, updated_at").execute()
+        curr_rows = curr_res.data or []
+        curr_max_ts = max([str(r.get("updated_at") or "") for r in curr_rows], default="") or None
+        if expected_updated_at and curr_max_ts and str(curr_max_ts) != str(expected_updated_at):
+            raise ConflictError("El catálogo maestro de estudios fue modificado por otro administrador. Recargá antes de guardar.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing_ids = {str(r["id"]) for r in curr_rows if r.get("id")}
+        saved: List[Dict[str, Any]] = []
+
+        for idx, it in enumerate(items):
+            nombre = str(it.get("nombre") or "").strip()
+            if not nombre:
+                raise ValueError("Cada estudio debe tener un nombre no vacío")
+            item_id = str(it.get("id") or "").strip()
+            payload = {
+                "nombre": nombre,
+                "texto_default": str(it.get("texto_default") or ""),
+                "orden": int(it.get("orden") if it.get("orden") is not None else idx + 1),
+                "activo": bool(it.get("activo", True)),
+                "updated_at": now_iso,
+                "updated_by": user_id,
+            }
+            if item_id and item_id in existing_ids:
+                res = supabase.table("hce_estudios_maestro").update(payload).eq("id", item_id).execute()
+                saved.append(res.data[0] if res.data else {"id": item_id, **payload})
+            else:
+                res = supabase.table("hce_estudios_maestro").insert(payload).execute()
+                if res.data:
+                    saved.append(res.data[0])
+
+        return {"success": True, "estudios_maestro": saved, "updated_at": now_iso}
+
+    @staticmethod
+    def save_estudios_packs(
+        prestador_usuario_id: Optional[str],
+        packs: List[Dict[str, Any]],
+        hereda_packs_titular: Optional[bool] = None,
+        expected_updated_at: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        q_curr = supabase.table("hce_estudios_packs").select("id, updated_at")
+        if prestador_usuario_id:
+            q_curr = q_curr.eq("prestador_usuario_id", prestador_usuario_id)
+        else:
+            q_curr = q_curr.is_("prestador_usuario_id", "null")
+        curr_rows = q_curr.execute().data or []
+        curr_max_ts = max([str(r.get("updated_at") or "") for r in curr_rows], default="") or None
+        if expected_updated_at and curr_max_ts and str(curr_max_ts) != str(expected_updated_at):
+            raise ConflictError("Los packs fueron modificados por otro administrador. Recargá antes de guardar.")
+
+        if prestador_usuario_id and hereda_packs_titular is not None:
+            supabase.table("usuarios_perfil").update({"hereda_packs_titular": bool(hereda_packs_titular)}).eq("id", prestador_usuario_id).execute()
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing_ids = {str(r["id"]) for r in curr_rows if r.get("id")}
+        incoming_ids: set = set()
+        saved_packs: List[Dict[str, Any]] = []
+
+        for idx, pk in enumerate(packs):
+            nombre = str(pk.get("nombre") or "").strip()
+            if not nombre:
+                raise ValueError("Cada pack debe tener un nombre no vacío")
+            pk_id = str(pk.get("id") or "").strip()
+            payload = {
+                "prestador_usuario_id": prestador_usuario_id or None,
+                "nombre": nombre,
+                "diagnostico_default": str(pk.get("diagnostico_default") or ""),
+                "observaciones_default": str(pk.get("observaciones_default") or ""),
+                "orden": int(pk.get("orden") if pk.get("orden") is not None else idx + 1),
+                "activo": bool(pk.get("activo", True)),
+                "updated_at": now_iso,
+                "updated_by": user_id,
+            }
+            if pk_id and pk_id in existing_ids:
+                res = supabase.table("hce_estudios_packs").update(payload).eq("id", pk_id).execute()
+                row_saved = res.data[0] if res.data else {"id": pk_id, **payload}
+                final_id = pk_id
+            else:
+                res = supabase.table("hce_estudios_packs").insert(payload).execute()
+                row_saved = res.data[0] if res.data else payload
+                final_id = str(row_saved.get("id") or "")
+            if final_id:
+                incoming_ids.add(final_id)
+                supabase.table("hce_estudios_pack_items").delete().eq("pack_id", final_id).execute()
+                est_ids = [str(eid) for eid in (pk.get("estudios_ids") or []) if eid]
+                if est_ids:
+                    rows_items = [{"pack_id": final_id, "estudio_id": eid, "orden": i + 1} for i, eid in enumerate(est_ids)]
+                    supabase.table("hce_estudios_pack_items").insert(rows_items).execute()
+            saved_packs.append(row_saved)
+
+        for old_id in existing_ids:
+            if old_id not in incoming_ids:
+                supabase.table("hce_estudios_packs").delete().eq("id", old_id).execute()
+
+        return {"success": True, "packs": saved_packs, "updated_at": now_iso}
+
+    @staticmethod
+    def save_pedidos_estudios(
+        paciente_id: str,
+        pedidos: Union[List[Dict[str, Any]], Dict[str, Any]],
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        enviar_whatsapp = False
+        telefono_confirmado: Optional[str] = None
+        if isinstance(pedidos, dict) and "pedidos" in pedidos:
+            enviar_whatsapp = bool(pedidos.get("enviar_whatsapp", False))
+            telefono_confirmado = pedidos.get("telefono_confirmado")
+            raw_list = pedidos.get("pedidos") or []
+            lista = raw_list if isinstance(raw_list, list) else [raw_list]
+        else:
+            lista = pedidos if isinstance(pedidos, list) else [pedidos]
+
+        user_id = (user_payload or {}).get("user_id") or (user_payload or {}).get("id") or (user_payload or {}).get("sub")
+        prof_info = HistoriaOftalmoService._resolve_profesional_perfil(str(user_id)) if user_id else {}
+        prof_nombre = prof_info.get("nombre") or (user_payload or {}).get("nombre") or ""
+        prof_mat = prof_info.get("matricula") or ""
+
+        saved: List[Dict[str, Any]] = []
         lote_id = str(uuid.uuid4())
         for p in lista:
             estudios_list = p.get("estudios") or p.get("items") or []
+            est_nombre = str(p.get("estudio_nombre") or (estudios_list[0] if estudios_list else "") or p.get("titulo") or "Pedido de estudios").strip()
+            texto_est = str(p.get("texto_estudio") or "").strip()
+            obs_med = str(p.get("observaciones") or p.get("nota") or "").strip()
             item = {
                 "paciente_id": paciente_id,
                 "consulta_id": p.get("consulta_id"),
                 "lote_id": p.get("lote_id") or lote_id,
                 "fecha": p.get("fecha") or str(date.today()),
                 "grupo_preset": p.get("grupo_preset") or p.get("grupo", ""),
-                "titulo": p.get("titulo", "Pedido de estudios"),
-                "items": estudios_list if estudios_list else [p.get("titulo", "Pedido de estudios")],
-                "estudios": estudios_list,
+                "titulo": p.get("titulo") or est_nombre,
+                "items": estudios_list if estudios_list else [est_nombre],
+                "estudios": estudios_list if estudios_list else [est_nombre],
                 "ojo": p.get("ojo") or "AO",
                 "diagnostico": p.get("diagnostico") or p.get("dx", ""),
-                "observaciones": p.get("observaciones") or p.get("nota", ""),
+                "observaciones": obs_med,
+                "estudio_nombre": est_nombre,
+                "texto_estudio": texto_est,
+                "profesional_user_id": str(user_id) if user_id else None,
+                "profesional_nombre": prof_nombre or None,
+                "profesional_matricula": prof_mat or None,
                 "created_at": "now()"
             }
             res = supabase.table("pedidos_estudios_oftalmo").insert(item).execute()
@@ -1144,7 +1403,170 @@ class HistoriaOftalmoService:
                 saved.append(res.data[0])
             else:
                 saved.append(item)
-        return {"success": True, "pedidos": saved, "pedido": saved[0] if saved else None}
+
+        effective_lote = (saved[0].get("lote_id") if saved else None) or lote_id
+        wa_result = None
+        if enviar_whatsapp and saved:
+            wa_result = HistoriaOftalmoService.enviar_lote_estudios_whatsapp(
+                lote_id=str(effective_lote),
+                telefono_override=telefono_confirmado,
+                user_payload=user_payload,
+            )
+            if wa_result and wa_result.get("success"):
+                for row in saved:
+                    row["whatsapp_status"] = "enviado"
+                    row["whatsapp_telefono"] = wa_result.get("telefono")
+            elif wa_result:
+                for row in saved:
+                    row["whatsapp_status"] = "error"
+                    row["whatsapp_error"] = wa_result.get("error")
+
+        return {"success": True, "lote_id": effective_lote, "pedidos": saved, "pedido": saved[0] if saved else None, "whatsapp": wa_result}
+
+    @staticmethod
+    def _fetch_lote_y_paciente(lote_id: str) -> tuple:
+        res_ped = supabase.table("pedidos_estudios_oftalmo").select("*").eq("lote_id", lote_id).order("created_at").execute()
+        lote_rows = res_ped.data or []
+        if not lote_rows:
+            res_single = supabase.table("pedidos_estudios_oftalmo").select("*").eq("id", lote_id).limit(1).execute()
+            lote_rows = res_single.data or []
+        if not lote_rows:
+            raise ValueError(f"Lote de pedidos de estudios {lote_id} no encontrado.")
+        paciente_id = lote_rows[0]["paciente_id"]
+        pac_res = supabase.table("pacientes").select("*").eq("id", paciente_id).limit(1).execute()
+        paciente = pac_res.data[0] if pac_res.data else {"id": paciente_id, "nombre": "Paciente"}
+        return lote_rows, paciente
+
+    @staticmethod
+    def generar_pdf_lote_estudios(lote_id: str) -> tuple:
+        from app.services.indicaciones_pdf_service import generar_pdf_pedidos_estudios_a5
+        lote_rows, paciente = HistoriaOftalmoService._fetch_lote_y_paciente(lote_id)
+        prof_uid = lote_rows[0].get("profesional_user_id")
+        prof_info = HistoriaOftalmoService._resolve_profesional_perfil(str(prof_uid)) if prof_uid else {}
+        prof_dict = {
+            "nombre": lote_rows[0].get("profesional_nombre") or prof_info.get("nombre") or "",
+            "matricula": lote_rows[0].get("profesional_matricula") or prof_info.get("matricula") or "",
+        }
+        pdf_bytes = generar_pdf_pedidos_estudios_a5(paciente=paciente, pedidos=lote_rows, profesional=prof_dict)
+        filename = f"orden_estudios_{str(lote_id)[:8]}.pdf"
+        return pdf_bytes, filename, lote_rows, paciente, prof_dict
+
+    @staticmethod
+    def enviar_lote_estudios_whatsapp(
+        lote_id: str,
+        telefono_override: Optional[str] = None,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        import os
+        from app.db import check_patient_24h_window, get_or_create_conversacion, guardar_mensaje, normalize_phone_number
+        from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_estudios_credentials
+        from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
+        from app.services.whatsapp_service import whatsapp_manager
+
+        try:
+            pdf_bytes, pdf_filename, lote_rows, paciente, prof_dict = HistoriaOftalmoService.generar_pdf_lote_estudios(lote_id)
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+        raw_tel = (telefono_override or paciente.get("telefono") or "").strip()
+        tel_norm = normalize_phone_number(raw_tel)
+        if not tel_norm:
+            err = "El paciente no tiene un número de teléfono válido para WhatsApp."
+            supabase.table("pedidos_estudios_oftalmo").update({"whatsapp_status": "error", "whatsapp_error": err}).eq("lote_id", lote_id).execute()
+            return {"success": False, "error": err}
+
+        phone_id, wa_token = get_whatsapp_estudios_credentials()
+        if not phone_id or not wa_token:
+            err = "Credenciales de Meta WhatsApp Cloud API para Línea Estudios no configuradas."
+            supabase.table("pedidos_estudios_oftalmo").update({"whatsapp_status": "error", "whatsapp_error": err}).eq("lote_id", lote_id).execute()
+            return {"success": False, "error": err}
+
+        norm_meta_phone = normalize_to_meta_e164(tel_norm)
+        pac_nombre = (paciente.get("nombre_completo") or paciente.get("nombre") or "Paciente").strip()
+        estudios_nombres = [str(r.get("estudio_nombre") or r.get("titulo") or "Estudio") for r in lote_rows]
+        resumen_est = ", ".join(estudios_nombres)[:120]
+        fecha_txt = str(lote_rows[0].get("fecha") or date.today())[:10]
+        tpl_name = os.getenv("WHATSAPP_ESTUDIOS_TEMPLATE_NAME", "estudios_medicos_entrega_v1")
+
+        ventana_abierta = False
+        try:
+            win = check_patient_24h_window(tel_norm)
+            ventana_abierta = bool(win.get("is_open") if isinstance(win, dict) else win)
+        except Exception:
+            ventana_abierta = False
+
+        async def _send_flow():
+            client = WhatsAppCloudClient(phone_number_id=phone_id, access_token=wa_token, line="estudios")
+            try:
+                media_id = await client.upload_media_bytes(pdf_bytes, pdf_filename, mime_type="application/pdf")
+                if ventana_abierta:
+                    try:
+                        direct_res = await client.send_document_by_id(
+                            to_phone=norm_meta_phone,
+                            media_id=media_id,
+                            filename=pdf_filename,
+                            caption=f"Órdenes de estudios oftalmológicos ({len(lote_rows)}): {resumen_est}"
+                        )
+                        return {"mode": "direct_24h", "wamid": direct_res.get("wamid")}
+                    except Exception as dir_err:
+                        if "131047" not in str(dir_err):
+                            raise
+
+                comps = [
+                    {"type": "header", "parameters": [{"type": "document", "document": {"id": media_id, "filename": pdf_filename}}]},
+                    {
+                        "type": "body",
+                        "parameters": [
+                            {"type": "text", "text": pac_nombre[:60]},
+                            {"type": "text", "text": resumen_est[:120]},
+                            {"type": "text", "text": fecha_txt},
+                        ],
+                    },
+                ]
+                tpl_res = await client.send_template(to_phone=norm_meta_phone, template_name=tpl_name, language_code="es_AR", components=comps)
+                return {"mode": f"template:{tpl_name}", "wamid": tpl_res.get("wamid")}
+            finally:
+                await client.close()
+
+        try:
+            send_out = whatsapp_manager._safe_run_async(_send_flow())
+            wamid = send_out.get("wamid")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            supabase.table("pedidos_estudios_oftalmo").update({
+                "whatsapp_status": "enviado",
+                "whatsapp_enviado_en": now_iso,
+                "whatsapp_telefono": norm_meta_phone,
+                "whatsapp_error": None,
+            }).eq("lote_id", lote_id).execute()
+
+            conv = get_or_create_conversacion(paciente["id"])
+            conv_id = conv.get("id") if isinstance(conv, dict) else conv
+            if conv_id:
+                op_id = (user_payload or {}).get("user_id") or (user_payload or {}).get("id")
+                guardar_mensaje(
+                    conversacion_id=conv_id,
+                    emisor="operador",
+                    contenido=f"📄 [ÓRDENES DE ESTUDIOS ({len(lote_rows)})]\n{resumen_est}\n📎 {pdf_filename}",
+                    whatsapp_message_id=wamid,
+                    metadata_json={
+                        "tipo": "documento",
+                        "lote_id": lote_id,
+                        "provider": "meta_cloud_api",
+                        "line": "estudios",
+                        "wamid": wamid,
+                        "mode": send_out.get("mode"),
+                        "operador_id": op_id,
+                    },
+                )
+            return {"success": True, "wamid": wamid, "telefono": norm_meta_phone, "mode": send_out.get("mode")}
+        except Exception as exc:
+            err_msg = str(exc)[:500]
+            supabase.table("pedidos_estudios_oftalmo").update({
+                "whatsapp_status": "error",
+                "whatsapp_telefono": norm_meta_phone,
+                "whatsapp_error": err_msg,
+            }).eq("lote_id", lote_id).execute()
+            return {"success": False, "error": err_msg, "telefono": norm_meta_phone}
 
 
     @staticmethod

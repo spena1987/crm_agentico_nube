@@ -48,7 +48,8 @@ import {
   RecetaFarmacos, 
   PedidoEstudios,
   HceConfigMap,
-  CuadroKey
+  CuadroKey,
+  EstudiosConfigEfectiva
 } from './historia-clinica/types'
 
 const generateUUID = (): string => {
@@ -113,6 +114,7 @@ export default function ModalHistoriaClinica({
   const [sesionGeclisa, setSesionGeclisa] = useState<SesionGeclisaEstado | null>(null)
   const [modalSesionGeclisaOpen, setModalSesionGeclisaOpen] = useState(false)
   const [hceConfig, setHceConfig] = useState<HceConfigMap>(() => buildFallbackHceConfig())
+  const [estudiosConfig, setEstudiosConfig] = useState<EstudiosConfigEfectiva | null>(null)
 
   const [cargando, setCargando] = useState<boolean>(true)
   const [guardando, setGuardando] = useState<boolean>(false)
@@ -184,13 +186,25 @@ export default function ModalHistoriaClinica({
       }
 
       try {
-        const cfgRes = await fetch(`${BACKEND_URL}/api/oftalmo/config`, {
-          headers: await getAuthHeaders()
-        })
+        const authH = await getAuthHeaders()
+        const [cfgRes, estCfgRes] = await Promise.all([
+          fetch(`${BACKEND_URL}/api/oftalmo/config`, { headers: authH }),
+          fetch(`${BACKEND_URL}/api/oftalmo/estudios-config/efectivos`, { headers: authH })
+        ])
         if (cfgRes.ok) {
           const cfgData = await cfgRes.json()
           if (cfgData?.catalogos) {
             setHceConfig({ ...buildFallbackHceConfig(), ...cfgData.catalogos })
+          }
+        }
+        if (estCfgRes.ok) {
+          const estCfgData = await estCfgRes.json()
+          if (estCfgData?.success) {
+            setEstudiosConfig({
+              estudios_maestro: estCfgData.estudios_maestro || [],
+              packs_efectivos: estCfgData.packs_efectivos || [],
+              origen_packs: estCfgData.origen_packs
+            })
           }
         }
       } catch {
@@ -1060,15 +1074,21 @@ export default function ModalHistoriaClinica({
     }
   }
 
-  const handleAddPedidosEstudios = async (pedidosData: Omit<PedidoEstudios, 'id' | 'paciente_id'>[]) => {
+  const handleAddPedidosEstudios = async (
+    pedidosData: Omit<PedidoEstudios, 'id' | 'paciente_id'>[],
+    opts?: { enviarWhatsapp: boolean; telefonoConfirmado: string }
+  ) => {
     if (!paciente?.id || pedidosData.length === 0) return
     const payloads = pedidosData.map(p => {
       const lista = p.estudios || p.items || []
       return {
         paciente_id: paciente.id,
+        consulta_id: consultaActiva?.id || null,
         fecha: p.fecha || new Date().toISOString().slice(0, 10),
         grupo_preset: p.grupo_preset || '',
         titulo: p.titulo || lista[0] || 'Pedido de estudios',
+        estudio_nombre: p.estudio_nombre || p.titulo || lista[0] || 'Pedido de estudios',
+        texto_estudio: p.texto_estudio || '',
         items: lista,
         estudios: lista,
         ojo: p.ojo || 'AO',
@@ -1081,21 +1101,82 @@ export default function ModalHistoriaClinica({
       const res = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/pedidos-estudios`, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify(payloads)
+        body: JSON.stringify({
+          pedidos: payloads,
+          enviar_whatsapp: Boolean(opts?.enviarWhatsapp),
+          telefono_confirmado: opts?.telefonoConfirmado || null
+        })
       })
-      if (res.ok) {
-        const data = await res.json()
-        const savedList: PedidoEstudios[] = Array.isArray(data.pedidos) ? data.pedidos : (data.pedido ? [data.pedido] : [])
-        if (savedList.length > 0) {
-          setPedidosEstudios(prev => [...savedList, ...prev])
-          return
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        alert(data?.detail || 'No se pudieron emitir las órdenes de estudios.')
+        return
+      }
+      const savedList: PedidoEstudios[] = Array.isArray(data.pedidos) ? data.pedidos : (data.pedido ? [data.pedido] : [])
+      if (savedList.length > 0) {
+        setPedidosEstudios(prev => [...savedList, ...prev])
+      }
+      if (opts?.enviarWhatsapp && data.whatsapp) {
+        if (data.whatsapp.success) {
+          alert(`Órdenes emitidas (${savedList.length}) y enviadas en PDF por WhatsApp.`)
+        } else {
+          alert(`Órdenes guardadas (${savedList.length}), pero falló el envío por WhatsApp: ${data.whatsapp.error || 'Error desconocido'}`)
         }
       }
-    } catch (e) {
-      console.warn('Error guardando lote de pedidos en backend, usando fallback individual:', e)
+    } catch (e: any) {
+      alert(`Error de red al emitir órdenes de estudios: ${e?.message || e}`)
     }
-    for (const p of payloads) {
-      await handleAddPedidoEstudios(p)
+  }
+
+  const handleImprimirLotePdf = async (loteId: string) => {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/pedidos-estudios/lote/${loteId}/pdf`, {
+        headers: await getAuthHeaders()
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        alert(err?.detail || 'No se pudo generar el PDF multipágina.')
+        return
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      window.open(url, '_blank', 'noopener,noreferrer')
+      setTimeout(() => URL.revokeObjectURL(url), 60000)
+    } catch (e: any) {
+      alert(`Error generando PDF: ${e?.message || e}`)
+    }
+  }
+
+  const handleReenviarLoteWhatsapp = async (loteId: string, telefono: string) => {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/pedidos-estudios/lote/${loteId}/reenviar-whatsapp`, {
+        method: 'POST',
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ telefono_confirmado: telefono })
+      })
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        setPedidosEstudios(prev =>
+          prev.map(p =>
+            (p.lote_id === loteId || p.id === loteId)
+              ? { ...p, whatsapp_status: 'enviado', whatsapp_telefono: data.telefono, whatsapp_error: null }
+              : p
+          )
+        )
+        alert('PDF multipágina A5 enviado por WhatsApp con éxito.')
+      } else {
+        const errMsg = data?.error || data?.detail || 'No se pudo enviar por WhatsApp.'
+        setPedidosEstudios(prev =>
+          prev.map(p =>
+            (p.lote_id === loteId || p.id === loteId)
+              ? { ...p, whatsapp_status: 'error', whatsapp_error: errMsg }
+              : p
+          )
+        )
+        alert(`Error al enviar por WhatsApp: ${errMsg}`)
+      }
+    } catch (e: any) {
+      alert(`Error de red al enviar por WhatsApp: ${e?.message || e}`)
     }
   }
 
@@ -1407,10 +1488,13 @@ export default function ModalHistoriaClinica({
                   pedidos={pedidosEstudios}
                   consultas={consultas}
                   hceConfig={hceConfig}
+                  estudiosConfig={estudiosConfig}
                   onAddPedido={handleAddPedidoEstudios}
                   onAddPedidos={handleAddPedidosEstudios}
                   onDeletePedido={handleDeletePedidoEstudios}
                   onImprimirPedido={pedido => handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedido })}
+                  onImprimirLotePdf={handleImprimirLotePdf}
+                  onReenviarLoteWhatsapp={handleReenviarLoteWhatsapp}
                 />
               )}
 

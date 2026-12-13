@@ -342,6 +342,34 @@ export interface RecetaFarmacos {
   created_at?: string
 }
 
+export interface EstudioMaestroItem {
+  id: string
+  nombre: string
+  texto_default: string
+  orden: number
+  activo: boolean
+  updated_at?: string | null
+}
+
+export interface EstudioPackItem {
+  id: string
+  prestador_usuario_id?: string | null
+  nombre: string
+  diagnostico_default: string
+  observaciones_default: string
+  estudios_ids: string[]
+  estudios?: EstudioMaestroItem[]
+  orden: number
+  activo: boolean
+  updated_at?: string | null
+}
+
+export interface EstudiosConfigEfectiva {
+  estudios_maestro: EstudioMaestroItem[]
+  packs_efectivos: EstudioPackItem[]
+  origen_packs?: 'propios' | 'propios_vacio' | 'titular' | 'generales'
+}
+
 export interface PedidoEstudio {
   id: string
   paciente_id: string
@@ -355,6 +383,14 @@ export interface PedidoEstudio {
   ojo?: string
   diagnostico?: string
   observaciones?: string
+  estudio_nombre?: string
+  texto_estudio?: string
+  profesional_nombre?: string
+  profesional_matricula?: string
+  whatsapp_status?: string | null
+  whatsapp_enviado_en?: string | null
+  whatsapp_telefono?: string | null
+  whatsapp_error?: string | null
   created_at?: string
 }
 

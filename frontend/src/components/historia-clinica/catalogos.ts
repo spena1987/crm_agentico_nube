@@ -613,6 +613,13 @@ function parseRxNum(v: unknown): number {
   return Number.isFinite(n) ? n : 0
 }
 
+export function formatOjoLabel(ojo?: string | null): string {
+  const code = String(ojo || 'AO').trim().toUpperCase()
+  if (code === 'OD') return 'Ojo derecho'
+  if (code === 'OI') return 'Ojo izquierdo'
+  return 'Ambos ojos'
+}
+
 export function calcDiagnosticoReceta(
   od?: OjoRxInput | null,
   oi?: OjoRxInput | null,

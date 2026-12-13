@@ -755,3 +755,213 @@ def generar_pdf_indicacion_medica(
         "emision_id": emision_id,
         "total_paginas": total_ind
     }
+
+
+def _format_ojo_completo(ojo: Any) -> str:
+    code = str(ojo or "AO").strip().upper()
+    if code == "OD":
+        return "Ojo derecho"
+    if code == "OI":
+        return "Ojo izquierdo"
+    return "Ambos ojos"
+
+
+def _xml_escape(text: Any) -> str:
+    s = str(text or "")
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def generar_pdf_pedidos_estudios_a5(
+    paciente: Dict[str, Any],
+    pedidos: List[Dict[str, Any]],
+    profesional: Optional[Dict[str, Any]] = None,
+) -> bytes:
+    """
+    Genera 1 PDF multipágina en A5 apaisada (595.28 x 420.94 pt) con 1 orden de estudio por página
+    y encabezado/pie fijados mediante callbacks onPage para optimizar el espacio vertical.
+    """
+    if not pedidos:
+        pedidos = [{}]
+
+    page_size = (595.2756, 420.9449)
+    margin_left = 22
+    margin_right = 22
+    content_width = page_size[0] - (margin_left + margin_right)
+
+    settings = load_settings()
+    logo_path = obtener_o_cachear_logo_local(settings.get("logo_url") or "")
+
+    prof = profesional or {}
+    prof_nombre = (prof.get("nombre") or pedidos[0].get("profesional_nombre") or "").strip()
+    prof_mat = (prof.get("matricula") or pedidos[0].get("profesional_matricula") or "").strip()
+    firma_url = prof.get("firma_url") or ""
+    firma_path = obtener_o_cachear_firma_local(firma_url) if firma_url else None
+
+    pac_nombre = (paciente.get("nombre_completo") or paciente.get("nombre") or "Paciente").strip()
+    pac_dni = formatear_dni(paciente.get("dni"))
+    hc_num = str(paciente.get("nro_hc") or (f"#{paciente['geclisa_ficha_id']}" if paciente.get("geclisa_ficha_id") else "—"))
+    obra_social = (paciente.get("obra_social") or "Particular").strip()
+    plan_cob = (paciente.get("plan_cobertura") or "—").strip()
+    nro_afiliado = (paciente.get("nro_afiliado") or "—").strip()
+
+    raw_fecha = pedidos[0].get("fecha") or datetime.now().strftime("%Y-%m-%d")
+    try:
+        fecha_str = datetime.strptime(str(raw_fecha)[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+    except Exception:
+        fecha_str = str(raw_fecha)
+
+    styles = getSampleStyleSheet()
+    c_primario = colors.HexColor("#0E7C86")
+    c_texto = colors.HexColor("#16323F")
+
+    lbl_style = ParagraphStyle(
+        "EstLbl", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8, leading=10.5, textColor=c_texto
+    )
+    val_style = ParagraphStyle(
+        "EstVal", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, leading=11.5, textColor=c_texto
+    )
+    study_title_style = ParagraphStyle(
+        "EstTitle", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=c_primario, spaceBefore=2, spaceAfter=4
+    )
+    section_banner = ParagraphStyle(
+        "EstBanner", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=11, textColor=colors.HexColor("#334155"), alignment=1, spaceAfter=4
+    )
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=page_size,
+        leftMargin=margin_left,
+        rightMargin=margin_right,
+        topMargin=54,
+        bottomMargin=50,
+    )
+
+    story: List[Any] = []
+    total_pages = len(pedidos)
+
+    for idx, ped in enumerate(pedidos):
+        est_list = ped.get("estudios") or ped.get("items") or []
+        estudio_nombre = (ped.get("estudio_nombre") or (est_list[0] if est_list else "") or ped.get("titulo") or "Estudio oftalmológico").strip()
+        ojo_str = _format_ojo_completo(ped.get("ojo"))
+        dx_str = (ped.get("diagnostico") or "").strip() or "Evaluación oftalmológica"
+        texto_est = (ped.get("texto_estudio") or "").strip()
+        obs_str = (ped.get("observaciones") or "").strip()
+
+        # Tarjeta filiatoria compacta en 2 filas
+        pac_table = Table(
+            [
+                [
+                    Paragraph(f"<b>Paciente:</b> {_xml_escape(pac_nombre)}", lbl_style),
+                    Paragraph(f"<b>DNI:</b> {_xml_escape(pac_dni)}", lbl_style),
+                    Paragraph(f"<b>Historia Clínica:</b> {_xml_escape(hc_num)}", lbl_style),
+                ],
+                [
+                    Paragraph(f"<b>Obra Social:</b> {_xml_escape(obra_social)}", val_style),
+                    Paragraph(f"<b>Plan:</b> {_xml_escape(plan_cob)}", val_style),
+                    Paragraph(f"<b>Nro Afiliado:</b> {_xml_escape(nro_afiliado)}", val_style),
+                ],
+            ],
+            colWidths=[content_width * 0.44, content_width * 0.26, content_width * 0.30],
+        )
+        pac_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+            ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+            ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#E2E8F0")),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        story.append(pac_table)
+        story.append(Spacer(1, 7))
+        story.append(Paragraph("SOLICITUD DE PRÁCTICAS Y ESTUDIOS COMPLEMENTARIOS", section_banner))
+        story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceAfter=6))
+
+        body_rows: List[List[Any]] = [
+            [Paragraph(f"<b>Estudio solicitado:</b>", lbl_style), Paragraph(f"<b>{_xml_escape(estudio_nombre)}</b>", study_title_style)],
+            [Paragraph("<b>Ojo:</b>", lbl_style), Paragraph(_xml_escape(ojo_str), val_style)],
+            [Paragraph("<b>Diagnóstico:</b>", lbl_style), Paragraph(_xml_escape(dx_str), val_style)],
+        ]
+        if texto_est:
+            body_rows.append([Paragraph("<b>Detalle / Justificación:</b>", lbl_style), Paragraph(_xml_escape(texto_est).replace("\n", "<br/>"), val_style)])
+        if obs_str:
+            body_rows.append([Paragraph("<b>Observaciones:</b>", lbl_style), Paragraph(_xml_escape(obs_str).replace("\n", "<br/>"), val_style)])
+
+        body_table = Table(body_rows, colWidths=[content_width * 0.24, content_width * 0.76])
+        body_table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#94A3B8")),
+            ("LINEBELOW", (0, 0), (-1, -2), 0.3, colors.HexColor("#E2E8F0")),
+        ]))
+        story.append(body_table)
+
+        if idx < total_pages - 1:
+            story.append(PageBreak())
+
+    def _draw_header_and_footer(canvas, doc_obj):
+        canvas.saveState()
+        w, h = page_size
+        # Encabezado fijo en 1 banda
+        y_top = h - 16
+        if logo_path and os.path.exists(logo_path):
+            try:
+                canvas.drawImage(logo_path, margin_left, y_top - 26, width=115, height=26, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                canvas.setFont("Helvetica-Bold", 11)
+                canvas.setFillColor(c_primario)
+                canvas.drawString(margin_left, y_top - 16, "CENTROVISIÓN")
+        else:
+            canvas.setFont("Helvetica-Bold", 11)
+            canvas.setFillColor(c_primario)
+            canvas.drawString(margin_left, y_top - 16, "CENTROVISIÓN")
+
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#334155"))
+        canvas.drawRightString(w - margin_right, y_top - 10, f"Fecha: {fecha_str}")
+        canvas.drawRightString(w - margin_right, y_top - 21, f"HC: {hc_num}")
+        canvas.setStrokeColor(colors.HexColor("#0F172A"))
+        canvas.setLineWidth(1.0)
+        canvas.line(margin_left, y_top - 32, w - margin_right, y_top - 32)
+
+        # Pie compacto + firma a la derecha en misma banda
+        y_foot_line = 42
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.setLineWidth(0.6)
+        canvas.line(margin_left, y_foot_line, w - margin_right, y_foot_line)
+
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+        canvas.drawString(margin_left, 16, "Resumen informativo — no reemplaza copia certificada de HCE")
+        if total_pages > 1:
+            canvas.drawString(margin_left, 26, f"Orden {canvas.getPageNumber()} de {total_pages}")
+
+        # Firma derecha
+        sig_x_center = w - margin_right - 90
+        if firma_path and os.path.exists(firma_path):
+            try:
+                canvas.drawImage(firma_path, sig_x_center - 45, 22, width=90, height=26, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                pass
+        canvas.setStrokeColor(colors.HexColor("#334155"))
+        canvas.setLineWidth(0.5)
+        canvas.line(w - margin_right - 180, 22, w - margin_right, 22)
+        canvas.setFont("Helvetica-Bold", 7.5)
+        canvas.setFillColor(c_texto)
+        canvas.drawCentredString(sig_x_center, 13, prof_nombre or "Firma y Sello Médico")
+        if prof_mat:
+            canvas.setFont("Helvetica", 7)
+            canvas.setFillColor(colors.HexColor("#475569"))
+            canvas.drawCentredString(sig_x_center, 5, f"M.P. {prof_mat}")
+
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=_draw_header_and_footer, onLaterPages=_draw_header_and_footer)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes

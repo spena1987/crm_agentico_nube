@@ -11185,22 +11185,144 @@ def delete_receta_farmacos_endpoint(receta_id: str):
 
 @app.post("/api/oftalmo/{paciente_id}/pedidos-estudios")
 @app.post("/api/oftalmo/pedidos-estudios/{paciente_id}")
-def save_pedidos_estudios_endpoint(paciente_id: str, payload: Union[List[Dict[str, Any]], Dict[str, Any]] = Body(...)):
-    """Guarda una o varias solicitudes de estudios complementarios."""
+def save_pedidos_estudios_endpoint(
+    paciente_id: str,
+    payload: Union[List[Dict[str, Any]], Dict[str, Any]] = Body(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Guarda una o varias solicitudes de estudios complementarios y opcionalmente envía PDF A5 por WhatsApp."""
     try:
-        return HistoriaOftalmoService.save_pedidos_estudios(paciente_id, payload)
+        return HistoriaOftalmoService.save_pedidos_estudios(paciente_id, payload, user_payload=current_user)
     except Exception as e:
         logger.error(f"Error guardando pedidos de estudios para {paciente_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.delete("/api/oftalmo/pedidos-estudios/{lote_o_id}")
-def delete_pedidos_estudios_endpoint(lote_o_id: str):
+def delete_pedidos_estudios_endpoint(
+    lote_o_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
     """Elimina pedidos de estudios por ID o por lote agrupado."""
     try:
         return HistoriaOftalmoService.delete_pedidos_estudios(lote_o_id)
     except Exception as e:
         logger.error(f"Error eliminando pedidos de estudios {lote_o_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/oftalmo/pedidos-estudios/lote/{lote_id}/pdf")
+def get_pedidos_estudios_lote_pdf_endpoint(
+    lote_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Genera y retorna el PDF multipágina A5 apaisada para un lote de pedidos de estudios."""
+    try:
+        pdf_bytes, filename, _, _, _ = HistoriaOftalmoService.generar_pdf_lote_estudios(lote_id)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error generando PDF lote {lote_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/oftalmo/pedidos-estudios/lote/{lote_id}/reenviar-whatsapp")
+def reenviar_pedidos_estudios_whatsapp_endpoint(
+    lote_id: str,
+    payload: Dict[str, Any] = Body(default={}),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Reenvía el PDF multipágina A5 de un lote de pedidos de estudios por WhatsApp."""
+    try:
+        telefono = payload.get("telefono_confirmado") or payload.get("telefono")
+        return HistoriaOftalmoService.enviar_lote_estudios_whatsapp(
+            lote_id=lote_id,
+            telefono_override=telefono,
+            user_payload=current_user,
+        )
+    except Exception as e:
+        logger.error(f"Error reenviando WhatsApp lote {lote_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/oftalmo/estudios-config/efectivos")
+def get_estudios_config_efectivos_endpoint(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Retorna el catálogo maestro activo y los packs efectivos para el prestador logueado."""
+    try:
+        uid = current_user.get("user_id") or current_user.get("id")
+        return HistoriaOftalmoService.get_estudios_config_efectivos(str(uid) if uid else None)
+    except Exception as e:
+        logger.error(f"Error obteniendo configuración efectiva de estudios: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _require_strict_admin(current_user: Dict[str, Any]) -> str:
+    uid = str(current_user.get("user_id") or current_user.get("id") or "")
+    if not HistoriaOftalmoService._is_strict_admin(uid):
+        raise HTTPException(status_code=403, detail="Solo los administradores pueden configurar el catálogo y packs de estudios.")
+    return uid
+
+
+@app.get("/api/oftalmo/estudios-config/admin")
+def get_estudios_config_admin_endpoint(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Retorna todo el catálogo maestro, packs por prestador y perfiles médicos (solo admin)."""
+    _require_strict_admin(current_user)
+    try:
+        return HistoriaOftalmoService.get_estudios_config_admin()
+    except Exception as e:
+        logger.error(f"Error obteniendo configuración admin de estudios: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/oftalmo/estudios-config/maestro")
+def save_estudios_maestro_endpoint(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Guarda el catálogo maestro de estudios (solo admin)."""
+    uid = _require_strict_admin(current_user)
+    try:
+        items = payload.get("items") or []
+        return HistoriaOftalmoService.save_estudios_maestro(
+            items=items,
+            expected_updated_at=payload.get("expected_updated_at"),
+            user_id=uid,
+        )
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error guardando catálogo maestro de estudios: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/oftalmo/estudios-config/packs")
+def save_estudios_packs_endpoint(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Guarda los packs de estudios para la clínica o un prestador médico específico (solo admin)."""
+    uid = _require_strict_admin(current_user)
+    try:
+        return HistoriaOftalmoService.save_estudios_packs(
+            prestador_usuario_id=payload.get("prestador_usuario_id") or None,
+            packs=payload.get("packs") or [],
+            hereda_packs_titular=payload.get("hereda_packs_titular"),
+            expected_updated_at=payload.get("expected_updated_at"),
+            user_id=uid,
+        )
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error guardando packs de estudios: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
