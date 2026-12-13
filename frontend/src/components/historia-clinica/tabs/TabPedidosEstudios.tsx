@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { ConsultaOftalmo, EstudiosConfigEfectiva, HceConfigMap, PedidoEstudios, PacienteData } from '../types'
 import { PRESETS, ESTUDIOS, formatOjoLabel } from '../catalogos'
-import { Printer, Trash2, ClipboardList, Send, CheckCircle2, AlertTriangle } from 'lucide-react'
+import { Printer, Trash2, ClipboardList, Send, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react'
 
 interface TabPedidosEstudiosProps {
   paciente: PacienteData
@@ -20,6 +20,7 @@ interface TabPedidosEstudiosProps {
   onImprimirPedido: (pedido: PedidoEstudios) => void
   onImprimirLotePdf?: (loteId: string) => Promise<void>
   onReenviarLoteWhatsapp?: (loteId: string, telefono: string) => Promise<void>
+  onSincronizarLoteGeclisa?: (loteId: string) => Promise<void>
 }
 
 function getUltimaRxManifiesta(consultas: ConsultaOftalmo[]): { texto: string; fecha: string } | null {
@@ -57,7 +58,8 @@ export default function TabPedidosEstudios({
   onDeletePedido,
   onImprimirPedido,
   onImprimirLotePdf,
-  onReenviarLoteWhatsapp
+  onReenviarLoteWhatsapp,
+  onSincronizarLoteGeclisa
 }: TabPedidosEstudiosProps) {
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10))
   const [diagnostico, setDiagnostico] = useState('')
@@ -72,6 +74,7 @@ export default function TabPedidosEstudios({
   const [telefonoConfirmado, setTelefonoConfirmado] = useState(paciente?.telefono || '')
   const [guardando, setGuardando] = useState(false)
   const [reenviandoLote, setReenviandoLote] = useState<string | null>(null)
+  const [sincronizandoGeclisaLote, setSincronizandoGeclisaLote] = useState<string | null>(null)
 
   useEffect(() => {
     setTelefonoConfirmado(paciente?.telefono || '')
@@ -423,6 +426,8 @@ export default function TabPedidosEstudios({
           <div className="space-y-2.5">
             {lotesAgrupados.map(({ loteId, items, first }) => {
               const waStatus = first.whatsapp_status
+              const todosEnGeclisa = items.every(it => Boolean(it.geclisa_im_id))
+              const geclisaErrorMsg = items.find(it => it.geclisa_error)?.geclisa_error
               return (
                 <div
                   key={loteId}
@@ -439,6 +444,20 @@ export default function TabPedidosEstudios({
                       {first.diagnostico && (
                         <span className="text-[#0e7c86] font-semibold">({first.diagnostico})</span>
                       )}
+                      {todosEnGeclisa ? (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#e6f5ec] text-[#1a7f4b] border border-[#b8e5cb] inline-flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" />
+                          Geclisa ({items.length === 1 ? `#${first.geclisa_im_id}` : `${items.length}/${items.length}`})
+                        </span>
+                      ) : geclisaErrorMsg ? (
+                        <span
+                          className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-300 inline-flex items-center gap-1"
+                          title={geclisaErrorMsg}
+                        >
+                          <AlertTriangle className="w-3 h-3" />
+                          Geclisa pendiente
+                        </span>
+                      ) : null}
                       {waStatus === 'enviado' && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1">
                           <CheckCircle2 className="w-3 h-3" />
@@ -474,6 +493,25 @@ export default function TabPedidosEstudios({
                         >
                           <Printer className="w-3.5 h-3.5" />
                           Imprimir
+                        </button>
+                      )}
+
+                      {!todosEnGeclisa && onSincronizarLoteGeclisa && (
+                        <button
+                          type="button"
+                          disabled={sincronizandoGeclisaLote === loteId}
+                          onClick={async () => {
+                            setSincronizandoGeclisaLote(loteId)
+                            try {
+                              await onSincronizarLoteGeclisa(loteId)
+                            } finally {
+                              setSincronizandoGeclisaLote(null)
+                            }
+                          }}
+                          className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-800 border border-amber-300 rounded text-xs font-bold flex items-center gap-1"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${sincronizandoGeclisaLote === loteId ? 'animate-spin' : ''}`} />
+                          {sincronizandoGeclisaLote === loteId ? 'Sincronizando...' : 'Reintentar Geclisa'}
                         </button>
                       )}
 

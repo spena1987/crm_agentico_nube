@@ -224,3 +224,43 @@ def test_enviar_lote_estudios_whatsapp_import_and_template_fallback(monkeypatch)
     assert res["mode"] == "template:comunicacion_asistencial_paciente_v1"
     assert called_templates[0][0] == "entrega_estudio_oftalmologico_pdf"
     assert called_templates[1][0] == "comunicacion_asistencial_paciente_v1"
+
+
+def test_sincronizar_lote_estudios_geclisa_crea_uno_por_estudio(monkeypatch):
+    from app.services import geclisa_client as gc_mod
+
+    rows = [
+        {"id": "r1", "lote_id": "lote-g1", "paciente_id": "pac-1", "estudio_nombre": "OCT", "ojo": "AO", "diagnostico": "Glaucoma", "texto_estudio": "Detalle OCT", "observaciones": "Obs 1", "geclisa_im_id": None},
+        {"id": "r2", "lote_id": "lote-g1", "paciente_id": "pac-1", "estudio_nombre": "CVC", "ojo": "OD", "diagnostico": "Glaucoma", "texto_estudio": "", "observaciones": "", "geclisa_im_id": 999},
+    ]
+    monkeypatch.setattr(
+        svc_mod.HistoriaOftalmoService,
+        "_fetch_lote_y_paciente",
+        staticmethod(lambda lid: (rows, {"id": "pac-1", "geclisa_ficha_id": 242646, "obra_social": "SWISS MEDICAL"})),
+    )
+    monkeypatch.setattr(
+        svc_mod.HistoriaOftalmoService,
+        "_resolve_profesional_perfil",
+        staticmethod(lambda uid: {"nombre": "Dra. Camila", "geclisa_pre_id": 77}),
+    )
+    monkeypatch.setattr(svc_mod, "supabase", _FakeSupabase({"pedidos_estudios_oftalmo": rows}))
+    _FakeQuery.update = lambda self, *_a, **_kw: self
+
+    calls = []
+
+    def _fake_emitir(**kwargs):
+        calls.append(kwargs)
+        return {"success": True, "im_id": 5001}
+
+    monkeypatch.setattr(gc_mod.geclisa_client, "emitir_indicacion_medica_geclisa", _fake_emitir)
+
+    res = svc_mod.HistoriaOftalmoService.sincronizar_lote_estudios_geclisa("lote-g1", user_payload={"user_id": "u1"})
+    assert res["success"] is True
+    # r2 already had geclisa_im_id=999 so only r1 is emitted (idempotent)
+    assert len(calls) == 1
+    assert calls[0]["ficha_id"] == 242646
+    assert calls[0]["pre_id"] == 77
+    assert "SOLICITUD DE ESTUDIO: OCT" in calls[0]["texto_indicacion"]
+    assert "Ojo: Ambos ojos" in calls[0]["texto_indicacion"]
+    assert res["rows"][0]["geclisa_im_id"] == 5001
+    assert res["rows"][1]["geclisa_im_id"] == 999

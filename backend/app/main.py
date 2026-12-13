@@ -11250,6 +11250,22 @@ def reenviar_pedidos_estudios_whatsapp_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/oftalmo/pedidos-estudios/lote/{lote_id}/sincronizar-geclisa")
+def sincronizar_pedidos_estudios_geclisa_endpoint(
+    lote_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Sincroniza o reintenta la inserción de cada estudio del lote en Indicaciones Médicas de Geclisa."""
+    try:
+        return HistoriaOftalmoService.sincronizar_lote_estudios_geclisa(
+            lote_id=lote_id,
+            user_payload=current_user,
+        )
+    except Exception as e:
+        logger.error(f"Error sincronizando lote {lote_id} con Geclisa: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/api/oftalmo/estudios-config/efectivos")
 def get_estudios_config_efectivos_endpoint(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Retorna el catálogo maestro activo y los packs efectivos para el prestador logueado."""

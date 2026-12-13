@@ -1405,6 +1405,21 @@ class HistoriaOftalmoService:
                 saved.append(item)
 
         effective_lote = (saved[0].get("lote_id") if saved else None) or lote_id
+        geclisa_res = None
+        if saved:
+            geclisa_res = HistoriaOftalmoService.sincronizar_lote_estudios_geclisa(
+                lote_id=str(effective_lote),
+                user_payload=user_payload,
+            )
+            by_id = {str(r.get("id")): r for r in (geclisa_res.get("rows") or []) if r.get("id")}
+            for row in saved:
+                upd = by_id.get(str(row.get("id")))
+                if upd:
+                    row["geclisa_im_id"] = upd.get("geclisa_im_id")
+                    row["geclisa_sync_status"] = upd.get("geclisa_sync_status")
+                    row["geclisa_sincronizado_en"] = upd.get("geclisa_sincronizado_en")
+                    row["geclisa_error"] = upd.get("geclisa_error")
+
         wa_result = None
         if enviar_whatsapp and saved:
             wa_result = HistoriaOftalmoService.enviar_lote_estudios_whatsapp(
@@ -1421,7 +1436,14 @@ class HistoriaOftalmoService:
                     row["whatsapp_status"] = "error"
                     row["whatsapp_error"] = wa_result.get("error")
 
-        return {"success": True, "lote_id": effective_lote, "pedidos": saved, "pedido": saved[0] if saved else None, "whatsapp": wa_result}
+        return {
+            "success": True,
+            "lote_id": effective_lote,
+            "pedidos": saved,
+            "pedido": saved[0] if saved else None,
+            "whatsapp": wa_result,
+            "geclisa": geclisa_res,
+        }
 
     @staticmethod
     def _fetch_lote_y_paciente(lote_id: str) -> tuple:
@@ -1589,7 +1611,142 @@ class HistoriaOftalmoService:
 
 
     @staticmethod
+    def sincronizar_lote_estudios_geclisa(
+        lote_id: str,
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Inserta 1 Indicación Médica en Geclisa (POST /api/IndicacionesMedicas) por cada estudio del lote
+        que aún no tenga geclisa_im_id. Usa sesión personal del médico si está activa o token de servicio.
+        """
+        from app.services.geclisa_client import geclisa_client
+
+        try:
+            lote_rows, paciente = HistoriaOftalmoService._fetch_lote_y_paciente(lote_id)
+        except Exception as e:
+            return {"success": False, "error": str(e), "rows": []}
+
+        ficha_id = paciente.get("geclisa_ficha_id")
+        if not ficha_id:
+            err = "El paciente no tiene geclisa_ficha_id vinculado."
+            supabase.table("pedidos_estudios_oftalmo").update({
+                "geclisa_sync_status": "error",
+                "geclisa_error": err,
+            }).eq("lote_id", lote_id).is_("geclisa_im_id", "null").execute()
+            return {"success": False, "error": err, "rows": []}
+
+        prof_uid = (
+            (user_payload or {}).get("user_id")
+            or (user_payload or {}).get("id")
+            or lote_rows[0].get("profesional_user_id")
+        )
+        prof_info = HistoriaOftalmoService._resolve_profesional_perfil(str(prof_uid)) if prof_uid else {}
+        pre_id = prof_info.get("geclisa_pre_id") or (user_payload or {}).get("me_id")
+        if not pre_id:
+            err = "El profesional no tiene geclisa_pre_id configurado en su perfil ni en su titular."
+            supabase.table("pedidos_estudios_oftalmo").update({
+                "geclisa_sync_status": "error",
+                "geclisa_error": err,
+            }).eq("lote_id", lote_id).is_("geclisa_im_id", "null").execute()
+            return {"success": False, "error": err, "rows": []}
+
+        token_override: Optional[str] = None
+        if prof_uid:
+            try:
+                from app.services.geclisa_auth_service import geclisa_physician_session_manager
+                sess_tok = geclisa_physician_session_manager.get_active_token(str(prof_uid))
+                if sess_tok:
+                    token_override = sess_tok
+            except Exception:
+                token_override = None
+
+        ojo_map = {"AO": "Ambos ojos", "OD": "Ojo derecho", "OI": "Ojo izquierdo"}
+        usu_alta = prof_info.get("nombre") or (user_payload or {}).get("nombre") or "crm_medico"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        updated_rows: List[Dict[str, Any]] = []
+        errors: List[str] = []
+
+        for row in lote_rows:
+            if row.get("geclisa_im_id"):
+                updated_rows.append(row)
+                continue
+
+            est_nombre = str(row.get("estudio_nombre") or row.get("titulo") or "Estudio oftalmológico").strip()
+            ojo_txt = ojo_map.get(str(row.get("ojo") or "AO").upper(), "Ambos ojos")
+            dx_txt = str(row.get("diagnostico") or "").strip()
+            det_txt = str(row.get("texto_estudio") or "").strip()
+            obs_txt = str(row.get("observaciones") or "").strip()
+
+            lines = [f"SOLICITUD DE ESTUDIO: {est_nombre}", f"Ojo: {ojo_txt}"]
+            if dx_txt:
+                lines.append(f"Diagnóstico: {dx_txt}")
+            if det_txt:
+                lines.append(f"Detalle: {det_txt}")
+            if obs_txt:
+                lines.append(f"Observaciones: {obs_txt}")
+            texto_indicacion = "\n".join(lines)
+
+            try:
+                res = geclisa_client.emitir_indicacion_medica_geclisa(
+                    ficha_id=int(ficha_id),
+                    pre_id=int(pre_id),
+                    texto_indicacion=texto_indicacion,
+                    es_internado=False,
+                    usu_alta=str(usu_alta)[:40],
+                    os_plan=str(paciente.get("obra_social") or ""),
+                    nro_afiliado=str(paciente.get("nro_afiliado") or ""),
+                    token_override=token_override,
+                    allow_retry=True,
+                )
+            except Exception as ex:
+                res = {"success": False, "error": str(ex)}
+
+            row_id = row.get("id")
+            if res.get("success") and res.get("im_id"):
+                im_id = int(res["im_id"])
+                patch = {
+                    "geclisa_im_id": im_id,
+                    "geclisa_sync_status": "sincronizado",
+                    "geclisa_sincronizado_en": now_iso,
+                    "geclisa_error": None,
+                }
+                if row_id:
+                    supabase.table("pedidos_estudios_oftalmo").update(patch).eq("id", row_id).execute()
+                updated_rows.append({**row, **patch})
+            else:
+                err_msg = str(res.get("error") or "Geclisa rechazó el guardado de la indicación.")[:500]
+                errors.append(f"{est_nombre}: {err_msg}")
+                patch = {
+                    "geclisa_sync_status": "error",
+                    "geclisa_error": err_msg,
+                }
+                if row_id:
+                    supabase.table("pedidos_estudios_oftalmo").update(patch).eq("id", row_id).execute()
+                updated_rows.append({**row, **patch})
+
+        return {
+            "success": len(errors) == 0,
+            "error": " | ".join(errors) if errors else None,
+            "rows": updated_rows,
+        }
+
+    @staticmethod
     def delete_pedidos_estudios(lote_o_id: str) -> Dict[str, Any]:
+        try:
+            existing = supabase.table("pedidos_estudios_oftalmo").select("id, geclisa_im_id").or_(f"id.eq.{lote_o_id},lote_id.eq.{lote_o_id}").execute().data or []
+            im_ids = [int(r["geclisa_im_id"]) for r in existing if r.get("geclisa_im_id")]
+            if im_ids:
+                from app.services.geclisa_client import geclisa_client
+                svc_token = geclisa_client._get_headers().get("Authorization", "").replace("Bearer ", "").strip()
+                for im_id in im_ids:
+                    try:
+                        if svc_token:
+                            geclisa_client.anular_indicacion(im_id, token=svc_token)
+                    except Exception as ex_anular:
+                        logger.warning(f"No se pudo anular indicación Geclisa im_id={im_id} al borrar pedido: {ex_anular}")
+        except Exception as ex_fetch:
+            logger.warning(f"Aviso verificando geclisa_im_id antes de borrar {lote_o_id}: {ex_fetch}")
+
         supabase.table("pedidos_estudios_oftalmo").delete().or_(f"id.eq.{lote_o_id},lote_id.eq.{lote_o_id}").execute()
         return {"success": True, "deleted": lote_o_id}
 

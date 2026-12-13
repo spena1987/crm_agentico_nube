@@ -1117,11 +1117,16 @@ export default function ModalHistoriaClinica({
         setPedidosEstudios(prev => [...savedList, ...prev])
       }
       if (opts?.enviarWhatsapp && data.whatsapp) {
+        const geclisaNota = data.geclisa && !data.geclisa.success
+          ? `\nGeclisa pendiente: ${data.geclisa.error || 'Error al registrar en Indicaciones Médicas'}`
+          : ''
         if (data.whatsapp.success) {
-          alert(`Órdenes emitidas (${savedList.length}) y enviadas en PDF por WhatsApp.`)
+          alert(`Órdenes emitidas (${savedList.length}) y enviadas en PDF por WhatsApp.${geclisaNota}`)
         } else {
-          alert(`Órdenes guardadas (${savedList.length}), pero falló el envío por WhatsApp: ${data.whatsapp.error || 'Error desconocido'}`)
+          alert(`Órdenes guardadas (${savedList.length}), pero falló el envío por WhatsApp: ${data.whatsapp.error || 'Error desconocido'}${geclisaNota}`)
         }
+      } else if (data.geclisa && !data.geclisa.success) {
+        alert(`Órdenes guardadas (${savedList.length}), pero falló el registro en Geclisa: ${data.geclisa.error || 'Error desconocido'}`)
       }
     } catch (e: any) {
       alert(`Error de red al emitir órdenes de estudios: ${e?.message || e}`)
@@ -1177,6 +1182,28 @@ export default function ModalHistoriaClinica({
       }
     } catch (e: any) {
       alert(`Error de red al enviar por WhatsApp: ${e?.message || e}`)
+    }
+  }
+
+  const handleSincronizarLoteGeclisa = async (loteId: string) => {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/pedidos-estudios/lote/${loteId}/sincronizar-geclisa`, {
+        method: 'POST',
+        headers: await getAuthHeaders()
+      })
+      const data = await res.json().catch(() => ({}))
+      const updatedRows: PedidoEstudios[] = Array.isArray(data.rows) ? data.rows : []
+      if (updatedRows.length > 0) {
+        const byId = new Map(updatedRows.map(r => [r.id, r]))
+        setPedidosEstudios(prev => prev.map(p => byId.get(p.id) || p))
+      }
+      if (res.ok && data.success) {
+        alert('Órdenes sincronizadas en Indicaciones Médicas de Geclisa con éxito.')
+      } else {
+        alert(`No se pudo sincronizar con Geclisa: ${data?.error || data?.detail || 'Error desconocido'}`)
+      }
+    } catch (e: any) {
+      alert(`Error de red al sincronizar con Geclisa: ${e?.message || e}`)
     }
   }
 
@@ -1495,6 +1522,7 @@ export default function ModalHistoriaClinica({
                   onImprimirPedido={pedido => handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedido })}
                   onImprimirLotePdf={handleImprimirLotePdf}
                   onReenviarLoteWhatsapp={handleReenviarLoteWhatsapp}
+                  onSincronizarLoteGeclisa={handleSincronizarLoteGeclisa}
                 />
               )}
 

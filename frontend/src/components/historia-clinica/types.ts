@@ -391,6 +391,10 @@ export interface PedidoEstudio {
   whatsapp_enviado_en?: string | null
   whatsapp_telefono?: string | null
   whatsapp_error?: string | null
+  geclisa_im_id?: number | null
+  geclisa_sync_status?: string | null
+  geclisa_sincronizado_en?: string | null
+  geclisa_error?: string | null
   created_at?: string
 }
 
