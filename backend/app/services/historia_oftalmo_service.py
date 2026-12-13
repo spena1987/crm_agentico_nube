@@ -1108,6 +1108,12 @@ class HistoriaOftalmoService:
 
     @staticmethod
     def delete_receta_anteojos(receta_id: str) -> Dict[str, Any]:
+        chk = supabase.table("recetas_anteojos_oftalmo").select("prescripcion_id").eq("id", receta_id).limit(1).execute()
+        if chk.data and chk.data[0].get("prescripcion_id"):
+            return {
+                "success": False,
+                "error": "Esta receta ya fue emitida en Geclisa/QBI2 y no puede eliminarse físicamente; utilizá Anular en Geclisa.",
+            }
         supabase.table("recetas_anteojos_oftalmo").delete().eq("id", receta_id).execute()
         return {"success": True, "deleted_id": receta_id}
 

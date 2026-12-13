@@ -297,6 +297,7 @@ export interface RecetaAnteojos {
   id: string
   paciente_id: string
   consulta_id?: string | null
+  prescripcion_id?: string | null
   fecha: string
   tipo_lente?: string
   tipo_cristal?: string

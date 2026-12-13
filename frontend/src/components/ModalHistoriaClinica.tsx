@@ -1459,6 +1459,17 @@ export default function ModalHistoriaClinica({
                   paciente={pacienteData}
                   recetas={recetasAnteojos}
                   consultaActiva={consultaActiva}
+                  prescripciones={prescripciones}
+                  sesionGeclisa={sesionGeclisa}
+                  onSolicitarLoginGeclisa={() => setModalSesionGeclisaOpen(true)}
+                  onRefreshPrescripciones={() => {
+                    if (paciente?.id) {
+                      prescripcionesApi.listar({ paciente_id: paciente.id, include_legacy: true }).then((r) => {
+                        setPrescripciones(r.prescripciones || [])
+                        setLegacyIndicaciones(r.legacy_indicaciones || [])
+                      }).catch(() => {})
+                    }
+                  }}
                   onAddReceta={handleAddRecetaAnteojos}
                   onDeleteReceta={handleDeleteRecetaAnteojos}
                   onImprimirReceta={receta => handleImprimir({ tipo: 'receta_anteojos', recetaAnteojos: receta })}

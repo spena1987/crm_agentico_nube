@@ -72,6 +72,28 @@ class BorradorUpdateRequest(BaseModel):
     idempotency_key: Optional[str] = None
 
 
+class OjoOpticoInput(BaseModel):
+    esf: Optional[str] = None
+    cil: Optional[str] = None
+    eje: Optional[str] = None
+    dnp: Optional[str] = None
+
+
+class SeccionOpticaInput(BaseModel):
+    od: OjoOpticoInput = Field(default_factory=OjoOpticoInput)
+    oi: OjoOpticoInput = Field(default_factory=OjoOpticoInput)
+
+
+class DatosOpticosInput(BaseModel):
+    fecha: Optional[str] = None
+    lejos: SeccionOpticaInput = Field(default_factory=SeccionOpticaInput)
+    cerca: Optional[SeccionOpticaInput] = None
+    tipo_cristal: Optional[str] = None
+    diagnostico: Optional[str] = None
+    diagnostico_auto: Optional[str] = None
+    observaciones: Optional[str] = None
+
+
 class EmitirDirectoRequest(BaseModel):
     tipo: str
     origen: str = "historia_clinica"
@@ -92,6 +114,8 @@ class EmitirDirectoRequest(BaseModel):
     esp_id: Optional[int] = None
     detalle_medicamentos: List[Dict[str, Any]] = Field(default_factory=list)
     texto_indicacion: Optional[str] = None
+    datos_opticos: Optional[DatosOpticosInput] = None
+    origen_receta_oftalmo_id: Optional[str] = None
     enviar_whatsapp: bool = True
     telefono_confirmado: Optional[str] = None
 

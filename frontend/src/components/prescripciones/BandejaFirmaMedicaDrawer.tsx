@@ -43,6 +43,7 @@ const TIPO_LABELS: Record<TipoPrescripcion, string> = {
   receta: 'Receta',
   indicacion: 'Indicación',
   certificado: 'Certificado',
+  receta_anteojos: 'Anteojos',
 }
 
 const ORIGEN_LABELS: Record<OrigenPrescripcion, string> = {

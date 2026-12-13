@@ -1,6 +1,29 @@
 import { apiFetch, getAuthHeaders, BACKEND_URL } from './api'
 
-export type TipoPrescripcion = 'receta' | 'indicacion' | 'certificado'
+export type TipoPrescripcion = 'receta' | 'indicacion' | 'certificado' | 'receta_anteojos'
+
+export interface OjoOptico {
+  esf?: string
+  cil?: string
+  eje?: string
+  dnp?: string
+}
+
+export interface DatosOpticos {
+  fecha?: string
+  lejos: {
+    od: OjoOptico
+    oi: OjoOptico
+  }
+  cerca?: {
+    od: OjoOptico
+    oi: OjoOptico
+  } | null
+  tipo_cristal?: string
+  diagnostico?: string | null
+  diagnostico_auto?: string | null
+  observaciones?: string | null
+}
 export type OrigenPrescripcion = 'historia_clinica' | 'asesoramiento' | 'quirofano'
 export type EstadoPrescripcion =
   | 'borrador_pendiente'
@@ -108,6 +131,7 @@ export interface PrescripcionElectronica {
   esp_id?: number | null
   detalle_medicamentos_json: RecetaMedicamentoPayloadItem[]
   texto_indicacion?: string | null
+  datos_opticos_json?: DatosOpticos | null
   link_electronico?: string | null
   links_electronicos_json?: string[]
   pdf_storage_path?: string | null

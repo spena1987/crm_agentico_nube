@@ -415,8 +415,15 @@ def get_prescripciones_config() -> Dict[str, Any]:
     else:
         enabled = bool(p_cfg.get("electronicas_enabled", True))
 
+    env_pim = (os.getenv("GECLISA_PIM_ID_ANTEOJOS") or "").strip()
+    try:
+        pim_id_anteojos = int(env_pim) if env_pim else int(p_cfg.get("geclisa_pim_id_anteojos", 55))
+    except (TypeError, ValueError):
+        pim_id_anteojos = 55
+
     return {
         "electronicas_enabled": enabled,
+        "geclisa_pim_id_anteojos": pim_id_anteojos,
         "wa_template_valida": (os.getenv("WA_TEMPLATE_PRESCRIPCION_VALIDA") or p_cfg.get("wa_template_valida") or "prescripcion_electronica_entrega_v1").strip(),
         "wa_template_fallback": (os.getenv("WA_TEMPLATE_PRESCRIPCION_FALLBACK") or p_cfg.get("wa_template_fallback") or "prescripcion_fallback_local_v1").strip(),
         "wa_template_anulacion": (os.getenv("WA_TEMPLATE_PRESCRIPCION_ANULACION") or p_cfg.get("wa_template_anulacion") or "prescripcion_anulacion_aviso_v1").strip(),

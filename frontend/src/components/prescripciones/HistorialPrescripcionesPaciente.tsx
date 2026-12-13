@@ -14,15 +14,22 @@ import {
   Send,
   XCircle,
 } from 'lucide-react'
-import { prescripcionesApi, PrescripcionElectronica } from '@/lib/prescripcionesApi'
+import { prescripcionesApi, PrescripcionElectronica, TipoPrescripcion } from '@/lib/prescripcionesApi'
 
 interface HistorialPrescripcionesPacienteProps {
   prescripciones: PrescripcionElectronica[]
   legacyIndicaciones?: any[]
   legacyRecetas?: any[]
-  soloTipos?: Array<'receta' | 'indicacion' | 'certificado'>
+  soloTipos?: TipoPrescripcion[]
   onUpdated: () => void
   onSolicitarLoginGeclisa: () => void
+}
+
+const TIPO_LABEL: Record<TipoPrescripcion, string> = {
+  receta: 'Receta',
+  indicacion: 'Indicación',
+  certificado: 'Certificado',
+  receta_anteojos: 'Anteojos',
 }
 
 const ESTADO_BADGE: Record<string, { label: string; cls: string }> = {
@@ -155,7 +162,7 @@ export default function HistorialPrescripcionesPaciente({
               <div key={p.id} className="rounded-xl border border-slate-200 bg-white p-3 shadow-2xs space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold uppercase text-slate-800">{p.tipo}</span>
+                    <span className="text-xs font-bold uppercase text-slate-800">{TIPO_LABEL[p.tipo] || p.tipo}</span>
                     <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.cls}`}>
                       {badge.label}
                     </span>

@@ -1,14 +1,25 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { RecetaAnteojos, ConsultaOftalmo, PacienteData } from '../types'
 import { calcDiagnosticoReceta } from '../catalogos'
-import { Printer, Copy, Plus, Trash2 } from 'lucide-react'
+import { Printer, Copy, Trash2, KeyRound, CheckCircle2, AlertTriangle, Send } from 'lucide-react'
+import {
+  prescripcionesApi,
+  PrescripcionElectronica,
+  SesionGeclisaEstado,
+  newIdempotencyKey,
+} from '@/lib/prescripcionesApi'
+import HistorialPrescripcionesPaciente from '@/components/prescripciones/HistorialPrescripcionesPaciente'
 
 interface TabRecetasAnteojosProps {
   paciente: PacienteData
   recetas: RecetaAnteojos[]
   consultaActiva?: ConsultaOftalmo
+  prescripciones?: PrescripcionElectronica[]
+  sesionGeclisa?: SesionGeclisaEstado | null
+  onSolicitarLoginGeclisa?: () => void
+  onRefreshPrescripciones?: () => void
   onAddReceta: (receta: Omit<RecetaAnteojos, 'id' | 'paciente_id'>) => Promise<void>
   onDeleteReceta: (id: string) => Promise<void>
   onImprimirReceta: (receta: RecetaAnteojos) => void
@@ -18,7 +29,10 @@ export default function TabRecetasAnteojos({
   paciente,
   recetas,
   consultaActiva,
-  onAddReceta,
+  prescripciones = [],
+  sesionGeclisa = null,
+  onSolicitarLoginGeclisa,
+  onRefreshPrescripciones,
   onDeleteReceta,
   onImprimirReceta
 }: TabRecetasAnteojosProps) {
@@ -29,7 +43,15 @@ export default function TabRecetasAnteojos({
   const [cercaOi, setCercaOi] = useState({ esf: '', cil: '', eje: '', dnp: '' })
   const [tipoCristal, setTipoCristal] = useState('Monofocales')
   const [observaciones, setObservaciones] = useState('Filtro antirreflejo + protección Blue Light')
+  const [enviarWhatsapp, setEnviarWhatsapp] = useState(true)
+  const [telefonoConfirmado, setTelefonoConfirmado] = useState(paciente?.telefono || '')
   const [guardando, setGuardando] = useState(false)
+  const [idemKey, setIdemKey] = useState<string>(() => newIdempotencyKey())
+  const [estadoMsg, setEstadoMsg] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null)
+
+  useEffect(() => {
+    setTelefonoConfirmado(paciente?.telefono || '')
+  }, [paciente?.id, paciente?.telefono])
 
   // Copiar de la consulta activa
   const copiarRefraccion = () => {
@@ -66,7 +88,10 @@ export default function TabRecetasAnteojos({
     }
   }
 
-  const sortedRecetas = [...recetas].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
+  const legacyRecetas = [...recetas]
+    .filter((r) => !r.prescripcion_id)
+    .sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
+  const sortedRecetas = legacyRecetas
   const dxAuto = calcDiagnosticoReceta(lejosOd, lejosOi, cercaOd, cercaOi)
 
   const copiarRecetaAnterior = () => {
@@ -95,16 +120,71 @@ export default function TabRecetasAnteojos({
     if (prev.observaciones) setObservaciones(prev.observaciones)
   }
 
+  const tieneCerca = Boolean(
+    cercaOd.esf || cercaOd.cil || cercaOd.eje || cercaOd.dnp ||
+    cercaOi.esf || cercaOi.cil || cercaOi.eje || cercaOi.dnp
+  )
+
   const handleGuardar = async () => {
+    if (!sesionGeclisa?.activa) {
+      setEstadoMsg({ type: 'warn', text: 'Activá tu sesión personal de Geclisa para emitir y firmar la receta.' })
+      onSolicitarLoginGeclisa?.()
+      return
+    }
     setGuardando(true)
+    setEstadoMsg(null)
     try {
-      await onAddReceta({
-        fecha,
-        lejos: { od: lejosOd, oi: lejosOi },
-        cerca: { od: cercaOd, oi: cercaOi },
-        tipo_cristal: tipoCristal,
-        observaciones
+      const res = await prescripcionesApi.emitirDirecto({
+        tipo: 'receta_anteojos',
+        origen: 'historia_clinica',
+        paciente_id: paciente.id,
+        consulta_id: consultaActiva?.id || undefined,
+        idempotency_key: idemKey,
+        datos_opticos: {
+          fecha,
+          lejos: { od: lejosOd, oi: lejosOi },
+          cerca: tieneCerca ? { od: cercaOd, oi: cercaOi } : null,
+          tipo_cristal: tipoCristal,
+          diagnostico_auto: dxAuto || null,
+          observaciones,
+        },
+        enviar_whatsapp: enviarWhatsapp,
+        telefono_confirmado: telefonoConfirmado || undefined,
       })
+
+      setIdemKey(newIdempotencyKey())
+      onRefreshPrescripciones?.()
+
+      const p = res.prescripcion
+      if (p.estado === 'emitida_fallback_local') {
+        setEstadoMsg({
+          type: 'warn',
+          text: `Receta guardada en Geclisa en contingencia local (sin firma QBI2): ${p.fallback_motivo || 'Reintentar desde el historial.'}`,
+        })
+      } else if (res.whatsapp && res.whatsapp.success === false) {
+        setEstadoMsg({
+          type: 'warn',
+          text: `Receta firmada electrónicamente (QBI2), pero falló el envío por WhatsApp: ${res.whatsapp.error || 'Error de envío'}.`,
+        })
+      } else {
+        setEstadoMsg({
+          type: 'ok',
+          text: enviarWhatsapp
+            ? 'Receta firmada electrónicamente en QBI2 y enviada por WhatsApp con PDF A5.'
+            : 'Receta firmada electrónicamente en QBI2 y PDF A5 generado.',
+        })
+      }
+
+      try {
+        await prescripcionesApi.abrirPdf(p.id)
+      } catch {
+        // El usuario puede abrir el PDF desde el historial si el navegador bloqueó el popup
+      }
+    } catch (err: any) {
+      if (err?.status === 401) {
+        onSolicitarLoginGeclisa?.()
+      }
+      setEstadoMsg({ type: 'err', text: err?.message || 'Error al emitir receta de anteojos.' })
     } finally {
       setGuardando(false)
     }
@@ -114,10 +194,25 @@ export default function TabRecetasAnteojos({
     <div className="space-y-4 text-[#16323f]">
       {/* Editor de Receta */}
       <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs space-y-3">
-        <div className="flex items-center justify-between pb-1.5 border-b border-[#eef3f6]">
-          <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
-            Nueva Prescripción Óptica
-          </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[#eef3f6]">
+          <div className="flex items-center gap-2">
+            <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
+              Nueva Prescripción Óptica (QBI2 + A5)
+            </h2>
+            {sesionGeclisa?.activa ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                <CheckCircle2 className="w-3 h-3" /> Geclisa: {sesionGeclisa.geclisa_username}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onSolicitarLoginGeclisa?.()}
+                className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+              >
+                <KeyRound className="w-3 h-3" /> Activar Sesión Geclisa
+              </button>
+            )}
+          </div>
           <div className="flex flex-wrap items-center gap-2">
             {sortedRecetas.length > 0 && (
               <button
@@ -348,15 +443,38 @@ export default function TabRecetasAnteojos({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#eef3f6]">
-          <div className="text-[11px] text-[#597182]">
-            {dxAuto ? (
-              <span>
-                Diagnóstico sugerido: <strong className="text-[#0e7c86]">{dxAuto}</strong>
-              </span>
-            ) : (
-              <span className="italic">Completá Esf/Cil/Add para calcular diagnóstico automático</span>
-            )}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#eef3f6]">
+          <div className="space-y-1">
+            <div className="text-[11px] text-[#597182]">
+              {dxAuto ? (
+                <span>
+                  Diagnóstico sugerido: <strong className="text-[#0e7c86]">{dxAuto}</strong>
+                </span>
+              ) : (
+                <span className="italic">Completá Esf/Cil/Add para calcular diagnóstico automático</span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <label className="inline-flex items-center gap-1.5 font-semibold text-[#16323f] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enviarWhatsapp}
+                  onChange={e => setEnviarWhatsapp(e.target.checked)}
+                  className="rounded border-[#cbd5e1] text-[#0e7c86] focus:ring-[#0e7c86]"
+                />
+                <Send className="w-3 h-3 text-[#0e7c86]" />
+                Enviar por WhatsApp al emitir
+              </label>
+              {enviarWhatsapp && (
+                <input
+                  type="text"
+                  value={telefonoConfirmado}
+                  onChange={e => setTelefonoConfirmado(e.target.value)}
+                  placeholder="Teléfono WhatsApp"
+                  className="border border-[#dde6ec] rounded px-2 py-0.5 text-[11px] w-40 font-mono"
+                />
+              )}
+            </div>
           </div>
           <button
             type="button"
@@ -364,22 +482,45 @@ export default function TabRecetasAnteojos({
             onClick={handleGuardar}
             className="px-4 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold transition-colors disabled:opacity-50"
           >
-            {guardando ? 'Guardando...' : 'Guardar e Imprimir Receta'}
+            {guardando ? 'Emitiendo en Geclisa/QBI2...' : 'Emitir, Firmar QBI2 e Imprimir A5'}
           </button>
         </div>
+
+        {estadoMsg && (
+          <div
+            className={`rounded-md px-3 py-2 text-[11px] flex items-center gap-2 border ${
+              estadoMsg.type === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : estadoMsg.type === 'warn'
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            {estadoMsg.type === 'ok' ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertTriangle className="w-4 h-4 shrink-0" />}
+            <span>{estadoMsg.text}</span>
+          </div>
+        )}
       </div>
 
-      {/* Historial de Recetas en columnas fijas (Esf / Cil / Eje) */}
-      <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs">
-        <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider pb-1 mb-3 border-b border-[#eef3f6]">
-          Recetas de Anteojos Emitidas ({sortedRecetas.length})
+      {/* Historial Electrónico (Geclisa / QBI2 / WhatsApp) */}
+      <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs space-y-2">
+        <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider pb-1 border-b border-[#eef3f6]">
+          Recetas Electrónicas Emitidas (Geclisa / QBI2)
         </h2>
+        <HistorialPrescripcionesPaciente
+          prescripciones={prescripciones}
+          soloTipos={['receta_anteojos']}
+          onUpdated={() => onRefreshPrescripciones?.()}
+          onSolicitarLoginGeclisa={() => onSolicitarLoginGeclisa?.()}
+        />
+      </div>
 
-        {sortedRecetas.length === 0 ? (
-          <div className="py-6 text-center text-xs text-[#728a99] italic">
-            No hay recetas registradas para este paciente.
-          </div>
-        ) : (
+      {/* Historial Legado (solo recetas previas sin prescripcion_id) */}
+      {sortedRecetas.length > 0 && (
+        <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs">
+          <h2 className="text-xs font-black uppercase text-[#597182] tracking-wider pb-1 mb-3 border-b border-[#eef3f6]">
+            Recetas Históricas Locales ({sortedRecetas.length})
+          </h2>
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-xs">
               <thead>
@@ -456,8 +597,8 @@ export default function TabRecetasAnteojos({
               </tbody>
             </table>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   )
 }

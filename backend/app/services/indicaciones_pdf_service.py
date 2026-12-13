@@ -4,7 +4,7 @@ import uuid
 import io
 import logging
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 from reportlab.lib.pagesizes import letter, A4
 from reportlab.platypus import (
@@ -940,6 +940,438 @@ def generar_pdf_pedidos_estudios_a5(
         canvas.drawString(margin_left, 16, "Resumen informativo — no reemplaza copia certificada de HCE")
         if total_pages > 1:
             canvas.drawString(margin_left, 26, f"Orden {canvas.getPageNumber()} de {total_pages}")
+
+        # Firma derecha
+        sig_x_center = w - margin_right - 90
+        if firma_path and os.path.exists(firma_path):
+            try:
+                canvas.drawImage(firma_path, sig_x_center - 45, 22, width=90, height=26, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                pass
+        canvas.setStrokeColor(colors.HexColor("#334155"))
+        canvas.setLineWidth(0.5)
+        canvas.line(w - margin_right - 180, 22, w - margin_right, 22)
+        canvas.setFont("Helvetica-Bold", 7.5)
+        canvas.setFillColor(c_texto)
+        canvas.drawCentredString(sig_x_center, 13, prof_nombre or "Firma y Sello Médico")
+        if prof_mat:
+            canvas.setFont("Helvetica", 7)
+            canvas.setFillColor(colors.HexColor("#475569"))
+            canvas.drawCentredString(sig_x_center, 5, f"M.P. {prof_mat}")
+
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=_draw_header_and_footer, onLaterPages=_draw_header_and_footer)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes
+
+
+def _norm_opt_val(val: Any) -> str:
+    s = str(val).strip() if val is not None else ""
+    if s in ("", "None", "null"):
+        return ""
+    return s
+
+
+def _norm_ojo_optico(ojo: Any) -> Dict[str, str]:
+    d = ojo if isinstance(ojo, dict) else {}
+    return {
+        "esf": _norm_opt_val(d.get("esf")),
+        "cil": _norm_opt_val(d.get("cil")),
+        "eje": _norm_opt_val(d.get("eje")),
+        "dnp": _norm_opt_val(d.get("dnp")),
+    }
+
+
+def _ojo_tiene_valores(ojo: Dict[str, str]) -> bool:
+    return any(bool(ojo.get(k)) for k in ("esf", "cil", "eje", "dnp"))
+
+
+def normalizar_datos_opticos(datos_opticos: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Normaliza la estructura óptica de una receta de anteojos para compartir
+    exactamente los mismos valores entre Geclisa/QBI2 y el PDF A5 Centrovisión.
+    """
+    raw = datos_opticos if isinstance(datos_opticos, dict) else {}
+    lejos_raw = raw.get("lejos") if isinstance(raw.get("lejos"), dict) else {}
+    cerca_raw = raw.get("cerca") if isinstance(raw.get("cerca"), dict) else None
+
+    lejos = {
+        "od": _norm_ojo_optico(lejos_raw.get("od")),
+        "oi": _norm_ojo_optico(lejos_raw.get("oi")),
+    }
+    cerca = None
+    if cerca_raw is not None:
+        cerca_od = _norm_ojo_optico(cerca_raw.get("od"))
+        cerca_oi = _norm_ojo_optico(cerca_raw.get("oi"))
+        if _ojo_tiene_valores(cerca_od) or _ojo_tiene_valores(cerca_oi):
+            cerca = {"od": cerca_od, "oi": cerca_oi}
+
+    dx_manual = _norm_opt_val(raw.get("diagnostico"))
+    dx_auto = _norm_opt_val(raw.get("diagnostico_auto"))
+    diagnostico = dx_manual or dx_auto or "Ametropía"
+
+    return {
+        "fecha": _norm_opt_val(raw.get("fecha")) or datetime.now().strftime("%Y-%m-%d"),
+        "lejos": lejos,
+        "cerca": cerca,
+        "tipo_cristal": _norm_opt_val(raw.get("tipo_cristal")),
+        "diagnostico": diagnostico,
+        "observaciones": _norm_opt_val(raw.get("observaciones")),
+    }
+
+
+def _fmt_ojo_texto(label: str, ojo: Dict[str, str]) -> str:
+    esf = ojo["esf"] or "Neutro"
+    cil = ojo["cil"]
+    eje = ojo["eje"]
+    dnp = ojo["dnp"]
+    partes = [f"Esf {esf}"]
+    if cil:
+        partes.append(f"Cil {cil}" + (f" x {eje}°" if eje else ""))
+    elif eje:
+        partes.append(f"Eje {eje}°")
+    if dnp:
+        partes.append(f"DNP {dnp}")
+    return f"  {label}: " + " | ".join(partes)
+
+
+def formatear_texto_receta_anteojos(
+    datos_opticos: Optional[Dict[str, Any]],
+    max_chars: int = 1800,
+) -> str:
+    """
+    Construye el texto canónico de prescripción óptica para Geclisa IndicacionesMedicas / QBI2,
+    truncando observaciones si supera max_chars.
+    """
+    norm = normalizar_datos_opticos(datos_opticos)
+    lineas = [
+        "PRESCRIPCIÓN ÓPTICA DE ANTEOJOS",
+        f"Diagnóstico: {norm['diagnostico']}",
+        "Visión de Lejos:",
+        _fmt_ojo_texto("OD", norm["lejos"]["od"]),
+        _fmt_ojo_texto("OI", norm["lejos"]["oi"]),
+    ]
+    if norm["cerca"]:
+        lineas.append("Visión de Cerca:")
+        lineas.append(_fmt_ojo_texto("OD", norm["cerca"]["od"]))
+        lineas.append(_fmt_ojo_texto("OI", norm["cerca"]["oi"]))
+    if norm["tipo_cristal"]:
+        lineas.append(f"Tipo de cristales: {norm['tipo_cristal']}")
+    lineas.append("Nota óptica: Medir centros")
+
+    base_txt = "\n".join(lineas)
+    obs = norm["observaciones"]
+    if obs:
+        prefix = "\nIndicaciones ópticas: "
+        disponible = max_chars - len(base_txt) - len(prefix)
+        if disponible > 20:
+            if len(obs) > disponible:
+                obs = obs[: max(0, disponible - 3)].rstrip() + "..."
+            return base_txt + prefix + obs
+    return base_txt[:max_chars]
+
+
+def _construir_tarjeta_paciente_a5(
+    paciente: Dict[str, Any],
+    content_width: float,
+    lbl_style: ParagraphStyle,
+    val_style: ParagraphStyle,
+) -> Tuple[Table, str]:
+    pac_nombre = (paciente.get("nombre_completo") or paciente.get("nombre") or "Paciente").strip()
+    pac_dni = formatear_dni(paciente.get("dni"))
+    hc_num = str(
+        paciente.get("nro_hc")
+        or (f"#{paciente['geclisa_ficha_id']}" if paciente.get("geclisa_ficha_id") else "—")
+    )
+    obra_social = (paciente.get("obra_social") or "").strip() or "—"
+    plan_cob = (paciente.get("plan_cobertura") or "").strip() or "—"
+    nro_afiliado = (paciente.get("nro_afiliado") or "").strip() or "—"
+
+    pac_table = Table(
+        [
+            [
+                Paragraph(f"<b>Paciente:</b> {_xml_escape(pac_nombre)}", lbl_style),
+                Paragraph(f"<b>DNI:</b> {_xml_escape(pac_dni)}", lbl_style),
+                Paragraph(f"<b>Historia Clínica:</b> {_xml_escape(hc_num)}", lbl_style),
+            ],
+            [
+                Paragraph(f"<b>Obra Social:</b> {_xml_escape(obra_social)}", val_style),
+                Paragraph(f"<b>Plan:</b> {_xml_escape(plan_cob)}", val_style),
+                Paragraph(f"<b>Nro Afiliado:</b> {_xml_escape(nro_afiliado)}", val_style),
+            ],
+        ],
+        colWidths=[content_width * 0.44, content_width * 0.26, content_width * 0.30],
+    )
+    pac_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+        ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#E2E8F0")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    return pac_table, hc_num
+
+
+def _build_tabla_optica_a5(
+    titulo: str,
+    seccion: Dict[str, Dict[str, str]],
+    table_width: float,
+    lbl_style: ParagraphStyle,
+    val_style: ParagraphStyle,
+    c_primario: Any,
+) -> Table:
+    hdr_style = ParagraphStyle(
+        "OptHdr", parent=lbl_style, fontSize=7.5, leading=9.5, textColor=colors.white, alignment=1
+    )
+    cell_style = ParagraphStyle(
+        "OptCell", parent=val_style, fontSize=8, leading=10, alignment=1
+    )
+    eye_style = ParagraphStyle(
+        "OptEye", parent=lbl_style, fontSize=8, leading=10, alignment=1, textColor=c_primario
+    )
+
+    rows = [
+        [Paragraph(f"<b>{_xml_escape(titulo)}</b>", ParagraphStyle("OptTit", parent=lbl_style, fontSize=8, textColor=colors.white)), "", "", "", ""],
+        [
+            Paragraph("<b>Ojo</b>", hdr_style),
+            Paragraph("<b>Esfera</b>", hdr_style),
+            Paragraph("<b>Cilindro</b>", hdr_style),
+            Paragraph("<b>Eje</b>", hdr_style),
+            Paragraph("<b>DNP</b>", hdr_style),
+        ],
+    ]
+    for ojo_lbl, ojo_key in (("OD", "od"), ("OI", "oi")):
+        ojo = seccion[ojo_key]
+        eje_fmt = f"{ojo['eje']}°" if ojo["eje"] else "—"
+        rows.append([
+            Paragraph(f"<b>{ojo_lbl}</b>", eye_style),
+            Paragraph(_xml_escape(ojo["esf"] or "—"), cell_style),
+            Paragraph(_xml_escape(ojo["cil"] or "—"), cell_style),
+            Paragraph(_xml_escape(eje_fmt), cell_style),
+            Paragraph(_xml_escape(ojo["dnp"] or "—"), cell_style),
+        ])
+
+    col_widths = [
+        table_width * 0.14,
+        table_width * 0.24,
+        table_width * 0.24,
+        table_width * 0.18,
+        table_width * 0.20,
+    ]
+    tbl = Table(rows, colWidths=col_widths)
+    tbl.setStyle(TableStyle([
+        ("SPAN", (0, 0), (-1, 0)),
+        ("BACKGROUND", (0, 0), (-1, 0), c_primario),
+        ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#1E3A5F")),
+        ("BOX", (0, 0), (-1, -1), 0.7, colors.HexColor("#94A3B8")),
+        ("INNERGRID", (0, 1), (-1, -1), 0.35, colors.HexColor("#CBD5E1")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    return tbl
+
+
+def _generar_qr_image_reader(url: str) -> Optional[Any]:
+    try:
+        import qrcode
+        from reportlab.lib.utils import ImageReader
+
+        qr = qrcode.QRCode(version=1, box_size=4, border=1)
+        qr.add_data(url)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        qr_buf = io.BytesIO()
+        img.save(qr_buf, format="PNG")
+        qr_buf.seek(0)
+        return ImageReader(qr_buf)
+    except Exception as e:
+        logger.warning(f"No se pudo generar QR de receta de anteojos: {e}")
+        return None
+
+
+def generar_pdf_receta_anteojos_a5(
+    paciente: Dict[str, Any],
+    datos_opticos: Optional[Dict[str, Any]],
+    profesional: Optional[Dict[str, Any]] = None,
+    link_electronico: Optional[str] = None,
+    es_fallback_local: bool = False,
+    fallback_motivo: Optional[str] = None,
+) -> bytes:
+    """
+    Genera PDF A5 apaisada (595.28 x 420.94 pt) con diseño Centrovisión para Recetas de Anteojos:
+    tablas ópticas Lejos/Cerca, Diagnóstico, 'Medir centros', firma médica y QR/link QBI2
+    (o banner único de contingencia local cuando es_fallback_local=True).
+    """
+    norm = normalizar_datos_opticos(datos_opticos)
+    page_size = (595.2756, 420.9449)
+    margin_left = 22
+    margin_right = 22
+    content_width = page_size[0] - (margin_left + margin_right)
+
+    settings = load_settings()
+    logo_path = obtener_o_cachear_logo_local(settings.get("logo_url") or "")
+
+    prof = profesional or {}
+    prof_nombre = (prof.get("nombre") or prof.get("nombre_apellido") or "").strip()
+    prof_mat = (prof.get("matricula") or "").strip()
+    firma_url = prof.get("firma_url") or ""
+    firma_path = obtener_o_cachear_firma_local(firma_url) if firma_url else None
+
+    try:
+        fecha_str = datetime.strptime(str(norm["fecha"])[:10], "%Y-%m-%d").strftime("%d/%m/%Y")
+    except Exception:
+        fecha_str = str(norm["fecha"])
+
+    styles = getSampleStyleSheet()
+    c_primario = colors.HexColor("#0E7C86")
+    c_texto = colors.HexColor("#16323F")
+
+    lbl_style = ParagraphStyle(
+        "RxOptLbl", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8, leading=10.5, textColor=c_texto
+    )
+    val_style = ParagraphStyle(
+        "RxOptVal", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=10.5, textColor=c_texto
+    )
+    section_banner = ParagraphStyle(
+        "RxOptBanner", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=11, textColor=colors.HexColor("#334155"), alignment=1, spaceAfter=3
+    )
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=page_size,
+        leftMargin=margin_left,
+        rightMargin=margin_right,
+        topMargin=52,
+        bottomMargin=60,
+    )
+
+    story: List[Any] = []
+    pac_table, hc_num = _construir_tarjeta_paciente_a5(paciente, content_width, lbl_style, val_style)
+    story.append(pac_table)
+    story.append(Spacer(1, 5))
+    story.append(Paragraph("PRESCRIPCIÓN ÓPTICA DE ANTEOJOS", section_banner))
+    story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceAfter=5))
+
+    if norm["cerca"]:
+        half_w = (content_width - 8) / 2.0
+        tbl_lejos = _build_tabla_optica_a5("VISIÓN DE LEJOS", norm["lejos"], half_w, lbl_style, val_style, c_primario)
+        tbl_cerca = _build_tabla_optica_a5("VISIÓN DE CERCA", norm["cerca"], half_w, lbl_style, val_style, c_primario)
+        grid_opt = Table([[tbl_lejos, "", tbl_cerca]], colWidths=[half_w, 8, half_w])
+        grid_opt.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        story.append(grid_opt)
+    else:
+        story.append(_build_tabla_optica_a5("VISIÓN DE LEJOS", norm["lejos"], content_width, lbl_style, val_style, c_primario))
+
+    story.append(Spacer(1, 6))
+
+    dx_trunc = norm["diagnostico"][:140] + ("..." if len(norm["diagnostico"]) > 140 else "")
+    obs_trunc = norm["observaciones"][:220] + ("..." if len(norm["observaciones"]) > 220 else "")
+    cristal_str = norm["tipo_cristal"] or "Según indicación óptica"
+
+    info_rows: List[List[Any]] = [
+        [Paragraph("<b>Diagnóstico:</b>", lbl_style), Paragraph(_xml_escape(dx_trunc), val_style)],
+        [Paragraph("<b>Tipo de cristales:</b>", lbl_style), Paragraph(f"{_xml_escape(cristal_str)} &nbsp;&nbsp;|&nbsp;&nbsp; <b>Nota óptica:</b> Medir centros", val_style)],
+    ]
+    if obs_trunc:
+        info_rows.append([
+            Paragraph("<b>Indicaciones ópticas:</b>", lbl_style),
+            Paragraph(_xml_escape(obs_trunc).replace("\n", "<br/>"), val_style),
+        ])
+
+    info_tbl = Table(info_rows, colWidths=[content_width * 0.23, content_width * 0.77])
+    info_tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 3),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+        ("LINEBELOW", (0, 0), (-1, -2), 0.3, colors.HexColor("#E2E8F0")),
+    ]))
+    story.append(info_tbl)
+
+    link_clean = (link_electronico or "").strip()
+    qr_reader = _generar_qr_image_reader(link_clean) if link_clean else None
+
+    def _draw_header_and_footer(canvas, doc_obj):
+        canvas.saveState()
+        w, h = page_size
+        y_top = h - 16
+        if logo_path and os.path.exists(logo_path):
+            try:
+                canvas.drawImage(logo_path, margin_left, y_top - 26, width=115, height=26, preserveAspectRatio=True, mask="auto")
+            except Exception:
+                canvas.setFont("Helvetica-Bold", 11)
+                canvas.setFillColor(c_primario)
+                canvas.drawString(margin_left, y_top - 16, "CENTROVISIÓN")
+        else:
+            canvas.setFont("Helvetica-Bold", 11)
+            canvas.setFillColor(c_primario)
+            canvas.drawString(margin_left, y_top - 16, "CENTROVISIÓN")
+
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#334155"))
+        canvas.drawRightString(w - margin_right, y_top - 10, f"Fecha: {fecha_str}")
+        canvas.drawRightString(w - margin_right, y_top - 21, f"HC: {hc_num}")
+        canvas.setStrokeColor(colors.HexColor("#0F172A"))
+        canvas.setLineWidth(1.0)
+        canvas.line(margin_left, y_top - 32, w - margin_right, y_top - 32)
+
+        # Pie izquierdo: QR/link QBI2 o banner único de contingencia local
+        y_foot_line = 52
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.setLineWidth(0.6)
+        canvas.line(margin_left, y_foot_line, w - margin_right, y_foot_line)
+
+        if link_clean:
+            text_x = margin_left
+            if qr_reader is not None:
+                canvas.drawImage(qr_reader, margin_left, 7, width=40, height=40, preserveAspectRatio=True)
+                text_x = margin_left + 46
+            canvas.setFont("Helvetica-Bold", 7)
+            canvas.setFillColor(colors.HexColor("#0F766E"))
+            canvas.drawString(text_x, 36, "Prescripción Electrónica Verificable (Ley 27.553)")
+            short_url = link_clean if len(link_clean) <= 58 else link_clean[:55] + "..."
+            canvas.setFont("Helvetica", 6.5)
+            canvas.setFillColor(colors.HexColor("#1D4ED8"))
+            canvas.drawString(text_x, 25, short_url)
+            canvas.linkURL(link_clean, (text_x, 22, text_x + 230, 34), relative=0)
+            canvas.setFont("Helvetica", 6.5)
+            canvas.setFillColor(colors.HexColor("#64748B"))
+            canvas.drawString(text_x, 14, "Verifique autenticidad escaneando el QR o abriendo el enlace")
+        elif es_fallback_local:
+            canvas.setFillColor(colors.HexColor("#FEF2F2"))
+            canvas.setStrokeColor(colors.HexColor("#DC2626"))
+            canvas.setLineWidth(0.6)
+            canvas.rect(margin_left, 10, 325, 36, fill=1, stroke=1)
+            canvas.setFont("Helvetica-Bold", 7)
+            canvas.setFillColor(colors.HexColor("#991B1B"))
+            canvas.drawString(margin_left + 6, 33, "EMISIÓN DE CONTINGENCIA LOCAL — SIN VALIDEZ ELECTRÓNICA LEY 27.553")
+            motivo_txt = (fallback_motivo or "No pudo firmarse electrónicamente en QBI2.").strip()
+            if len(motivo_txt) > 68:
+                motivo_txt = motivo_txt[:65] + "..."
+            canvas.setFont("Helvetica", 6.5)
+            canvas.setFillColor(colors.HexColor("#7F1D1D"))
+            canvas.drawString(margin_left + 6, 19, motivo_txt)
+        else:
+            canvas.setFont("Helvetica", 7)
+            canvas.setFillColor(colors.HexColor("#64748B"))
+            canvas.drawString(margin_left, 18, "Prescripción óptica emitida por Centrovisión")
 
         # Firma derecha
         sig_x_center = w - margin_right - 90
