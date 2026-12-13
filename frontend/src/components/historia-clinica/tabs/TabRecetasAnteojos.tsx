@@ -194,7 +194,13 @@ export default function TabRecetasAnteojos({
       onRefreshPrescripciones?.()
 
       const p = res.prescripcion
-      if (p.estado === 'emitida_fallback_local') {
+      if (p.estado === 'error_emision') {
+        setEstadoMsg({
+          type: 'warn',
+          text: 'Geclisa guardó la indicación, pero QBI2 demoró en responder. Se reintentará automáticamente en segundo plano y se enviará el WhatsApp validado apenas firme (no se envió un PDF inválido al paciente).',
+        })
+        return
+      } else if (p.estado === 'emitida_fallback_local') {
         setEstadoMsg({
           type: 'warn',
           text: `Receta guardada en Geclisa en contingencia local (sin firma QBI2): ${p.fallback_motivo || 'Reintentar desde el historial.'}`,

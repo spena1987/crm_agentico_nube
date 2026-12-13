@@ -145,6 +145,25 @@ export default function HistorialPrescripcionesPaciente({
     }
   }
 
+  const handleForzarFallback = async (p: PrescripcionElectronica) => {
+    if (!window.confirm('¿Emitir igual como Contingencia Local (sin validez electrónica Ley 27.553) y enviar por WhatsApp?')) return
+    setBusyId(p.id)
+    setMsg(null)
+    try {
+      await prescripcionesApi.forzarFallback(p.id, {
+        expected_version: p.version,
+        enviar_whatsapp: true,
+      })
+      setMsg('Emitida en contingencia local y enviada por WhatsApp.')
+      onUpdated()
+    } catch (err: any) {
+      if (err?.status === 401) onSolicitarLoginGeclisa()
+      setMsg(err?.message || 'Error al emitir en contingencia local.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
   return (
     <div className="space-y-3">
       {msg && (
@@ -230,14 +249,26 @@ export default function HistorialPrescripcionesPaciente({
                       </>
                     )}
                     {p.estado === 'error_emision' && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => handleReintentar(p)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" /> Reintentar / Conciliar
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleReintentar(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" /> Reintentar / Conciliar
+                        </button>
+                        {p.geclisa_im_id && p.tipo !== 'receta' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleForzarFallback(p)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-orange-300 bg-orange-50 px-2.5 py-1 text-xs font-medium text-orange-900 hover:bg-orange-100"
+                          >
+                            <AlertTriangle className="h-3.5 w-3.5" /> Contingencia Local + WA
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

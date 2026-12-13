@@ -307,7 +307,7 @@ export const prescripcionesApi = {
     const res = await apiFetch('/api/prescripciones/emitir', {
       method: 'POST',
       body: JSON.stringify(payload),
-      timeoutMs: 65000,
+      timeoutMs: 80000,
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow(res)
@@ -321,11 +321,28 @@ export const prescripcionesApi = {
       telefono_confirmado?: string
       confirmado_reasignacion?: boolean
     }
-  ): Promise<{ prescripcion: PrescripcionElectronica; whatsapp?: any; idempotent_replay?: boolean }> {
+  ): Promise<{ prescripcion: PrescripcionElectronica; whatsapp?: any; idempotent_replay?: boolean; pendiente_reconciliacion?: boolean }> {
     const res = await apiFetch(`/api/prescripciones/${id}/firmar`, {
       method: 'POST',
       body: JSON.stringify(payload),
-      timeoutMs: 65000,
+      timeoutMs: 80000,
+      retryOnNetworkError: false,
+    })
+    return parseJsonOrThrow(res)
+  },
+
+  async forzarFallback(
+    id: string,
+    payload: {
+      expected_version: number
+      enviar_whatsapp: boolean
+      telefono_confirmado?: string
+    }
+  ): Promise<{ prescripcion: PrescripcionElectronica; whatsapp?: any }> {
+    const res = await apiFetch(`/api/prescripciones/${id}/forzar-fallback`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30000,
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow(res)

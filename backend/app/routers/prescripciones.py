@@ -354,6 +354,21 @@ def firmar_borrador_api(prescripcion_id: str, payload: FirmarBorradorRequest, re
     )
 
 
+@router.post("/{prescripcion_id}/forzar-fallback")
+def forzar_fallback_api(prescripcion_id: str, payload: FirmarBorradorRequest, request: Request):
+    physician = resolve_authenticated_physician(request)
+    return _run_endpoint(
+        "autorizar contingencia local",
+        lambda: svc.forzar_fallback_local(
+            prescripcion_id=prescripcion_id,
+            expected_version=payload.expected_version,
+            enviar_whatsapp=payload.enviar_whatsapp,
+            physician=physician,
+            telefono_confirmado=payload.telefono_confirmado,
+        ),
+    )
+
+
 @router.post("/{prescripcion_id}/anular")
 def anular_prescripcion_api(prescripcion_id: str, payload: AnularPrescripcionRequest, request: Request):
     physician = resolve_authenticated_physician(request)

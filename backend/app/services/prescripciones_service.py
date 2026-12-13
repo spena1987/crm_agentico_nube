@@ -15,6 +15,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -728,9 +730,22 @@ def firmar_borrador(
         except Exception as wa_exc:
             logger.warning(f"Emisión exitosa pero falló envío WhatsApp para {updated_row['id']}: {wa_exc}")
             wa_result = {"success": False, "error": str(wa_exc)}
+    elif updated_row["estado"] == "error_emision" and updated_row.get("geclisa_im_id"):
+        _iniciar_reconciliacion_qbi2_background(
+            prescripcion_id=updated_row["id"],
+            im_id=int(updated_row["geclisa_im_id"]),
+            physician=physician,
+            enviar_whatsapp=enviar_whatsapp,
+            telefono_confirmado=telefono_confirmado,
+        )
 
     _proyectar_estado_quirurgico(updated_row)
-    return {"prescripcion": updated_row, "whatsapp": wa_result, "idempotent_replay": False}
+    return {
+        "prescripcion": updated_row,
+        "whatsapp": wa_result,
+        "idempotent_replay": False,
+        "pendiente_reconciliacion": updated_row["estado"] == "error_emision",
+    }
 
 
 def _ejecutar_emision_core(row: Dict[str, Any], physician: PhysicianContext, token: str) -> Dict[str, Any]:
@@ -928,7 +943,6 @@ def _completar_estado_y_artefactos_receta(
     res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", row["id"]).execute()
     return res_u.data[0]
 
-
 def _emitir_indicacion_o_certificado_geclisa(
     row: Dict[str, Any],
     pac_ctx: Dict[str, Any],
@@ -1008,16 +1022,22 @@ def _emitir_indicacion_o_certificado_geclisa(
             geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
             raise HTTPException(status_code=401, detail="Tu sesión Geclisa venció en el paso electrónico.")
         except requests.exceptions.Timeout:
-            # Verificar si igual impactó en Paso 2 antes de caer a fallback
-            try:
-                raw_link = geclisa_client.obtener_link_prescripcion_indicacion(im_id, token_override=token)
-                link_elec = _extract_link_from_geclisa_resp(raw_link)
-            except Exception:
-                link_elec = None
+            # Polling corto con backoff antes de dejar pendiente de reconciliación
+            link_elec = _reconciliar_qbi2_backoff(im_id, token)
             if link_elec:
                 es_electronica = True
             else:
-                fallback_motivo = "Timeout del validador electrónico externo tras guardar indicación local en Geclisa."
+                timeout_msg = "Timeout del validador electrónico externo (QBI2) tras guardar indicación en Geclisa. Reconciliando en segundo plano."
+                upd_err = {
+                    "estado": "error_emision",
+                    "version": int(row["version"]) + 1,
+                    "firmado_por_medico_id": physician.prestador_id,
+                    "geclisa_im_id": im_id,
+                    "ultimo_error": timeout_msg,
+                    "locked_at": None,
+                }
+                res_err = sb.table("prescripciones_electronicas").update(upd_err).eq("id", row["id"]).execute()
+                return res_err.data[0]
         except Exception as exc:
             fallback_motivo = f"Error externo en emisión electrónica: {exc}"
 
@@ -1060,6 +1080,177 @@ def _emitir_indicacion_o_certificado_geclisa(
     }
     res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", row["id"]).execute()
     return res_u.data[0]
+
+
+def _reconciliar_qbi2_backoff(
+    im_id: int,
+    token: str,
+    delays: Tuple[int, ...] = (3, 5, 8),
+) -> Optional[str]:
+    for delay in delays:
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            raw_link = geclisa_client.obtener_link_prescripcion_indicacion(im_id, token_override=token)
+            link = _extract_link_from_geclisa_resp(raw_link)
+            if link:
+                return link
+        except Exception:
+            pass
+    return None
+
+
+def _iniciar_reconciliacion_qbi2_background(
+    prescripcion_id: str,
+    im_id: int,
+    physician: PhysicianContext,
+    enviar_whatsapp: bool,
+    telefono_confirmado: Optional[str] = None,
+    delays: Tuple[int, ...] = (15, 25, 35, 45, 60, 60),
+) -> None:
+    def _worker():
+        sb = supabase
+        if not sb:
+            return
+        for idx, delay in enumerate(delays):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                cur_res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+                if not cur_res.data:
+                    return
+                cur_row = cur_res.data[0]
+                if cur_row.get("estado") != "error_emision":
+                    return
+
+                tok = geclisa_physician_session_manager.get_active_token(physician.usuario_perfil_id)
+                if not tok:
+                    return
+
+                raw_link = geclisa_client.obtener_link_prescripcion_indicacion(im_id, token_override=tok)
+                link = _extract_link_from_geclisa_resp(raw_link)
+
+                # En el 2do intento, si aún no impactó, reintentar Paso 2 una vez
+                if not link and idx == 1 and cur_row.get("geclisa_pim_id") and physician.id_refeps and physician.sexo:
+                    try:
+                        pac_ctx = _resolver_paciente_y_cobertura(
+                            paciente_id=cur_row["paciente_id"],
+                            ficha_id_override=cur_row.get("geclisa_ficha_id"),
+                            plan_id_override=cur_row.get("plan_id"),
+                        )
+                        dto_p2 = {
+                            "imId": im_id,
+                            "pimId": int(cur_row["geclisa_pim_id"]),
+                            "sexoPaciente": pac_ctx.get("sexo_paciente") or "M",
+                            "sexoPrestador": physician.sexo,
+                            "idRefepsPrestador": physician.id_refeps,
+                        }
+                        res_p2 = geclisa_client.emitir_prescripcion_electronica_indicacion(dto_p2, token=tok)
+                        if res_p2.get("success"):
+                            raw_link = geclisa_client.obtener_link_prescripcion_indicacion(im_id, token_override=tok)
+                            link = _extract_link_from_geclisa_resp(raw_link) or _extract_link_from_geclisa_resp(res_p2.get("data"))
+                    except Exception:
+                        pass
+
+                if link:
+                    updated = _completar_estado_y_artefactos_indicacion_reconciliada(cur_row, im_id, link, physician, tok)
+                    _proyectar_estado_quirurgico(updated)
+                    if enviar_whatsapp:
+                        try:
+                            despachar_prescripcion_whatsapp(
+                                prescripcion_id=prescripcion_id,
+                                telefono_override=telefono_confirmado,
+                                operador_id=physician.usuario_perfil_id,
+                                operador_nombre=physician.nombre_completo,
+                            )
+                        except Exception as wa_exc:
+                            logger.warning(f"Reconciliación QBI2 exitosa para {prescripcion_id}, falló WA: {wa_exc}")
+                    return
+            except Exception as exc:
+                logger.debug(f"Reconciliación QBI2 en segundo plano intento {idx+1} para {prescripcion_id}: {exc}")
+
+    t = threading.Thread(target=_worker, daemon=True, name=f"qbi2-reconcile-{prescripcion_id[:8]}")
+    t.start()
+
+
+def forzar_fallback_local(
+    prescripcion_id: str,
+    expected_version: int,
+    enviar_whatsapp: bool,
+    physician: PhysicianContext,
+    telefono_confirmado: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Permite al médico autorizar explícitamente la emisión como contingencia local (Ley 27.553)
+    cuando QBI2 quedó en timeout/error_emision tras guardar la indicación en Geclisa.
+    """
+    sb = _require_supabase()
+    if not is_valid_uuid(prescripcion_id):
+        raise HTTPException(status_code=422, detail="prescripcion_id inválido.")
+    cur_res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+    if not cur_res.data:
+        raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
+    row = cur_res.data[0]
+    if row["estado"] != "error_emision":
+        raise HTTPException(status_code=409, detail="Solo prescripciones en error/timeout pendiente pueden pasar a contingencia manual.")
+    if row["tipo"] not in TIPOS_INDICACION_MEDICA or not row.get("geclisa_im_id"):
+        raise HTTPException(status_code=409, detail="La prescripción no tiene indicación guardada en Geclisa.")
+    if int(row["version"]) != int(expected_version):
+        raise HTTPException(status_code=409, detail="Conflicto de versión. Recargá el historial.")
+
+    motivo_fb = "Contingencia local autorizada manualmente por el médico tras demora de QBI2."
+    row_for_pdf = dict(row)
+    row_for_pdf["fallback_motivo"] = motivo_fb
+    token_override = geclisa_physician_session_manager.get_active_token(physician.usuario_perfil_id)
+    storage_path = None
+    try:
+        pdf_bytes = _resolver_pdf_indicacion(
+            row_for_pdf,
+            link_electronico=None,
+            es_electronica=False,
+            physician=physician,
+            token_override=token_override,
+        )
+        if pdf_bytes:
+            if row["tipo"] != "receta_anteojos":
+                pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
+            storage_path = _upload_pdf_to_storage(
+                row["id"],
+                pdf_bytes,
+                estado_suffix="emitida_fallback_local" if row["tipo"] == "receta_anteojos" else None,
+            )
+    except Exception as exc:
+        logger.warning(f"Error generando PDF fallback manual para {prescripcion_id}: {exc}")
+
+    upd = {
+        "estado": "emitida_fallback_local",
+        "version": int(row["version"]) + 1,
+        "firmado_por_medico_id": physician.prestador_id,
+        "pdf_storage_path": storage_path,
+        "fallback_motivo": motivo_fb,
+        "ultimo_error": None,
+        "locked_at": None,
+    }
+    res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", prescripcion_id).execute()
+    updated_row = res_u.data[0]
+
+    wa_result = None
+    if enviar_whatsapp:
+        try:
+            wa_result = despachar_prescripcion_whatsapp(
+                prescripcion_id=prescripcion_id,
+                telefono_override=telefono_confirmado,
+                operador_id=physician.usuario_perfil_id,
+                operador_nombre=physician.nombre_completo,
+            )
+            refreshed = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+            if refreshed.data:
+                updated_row = refreshed.data[0]
+        except Exception as wa_exc:
+            wa_result = {"success": False, "error": str(wa_exc)}
+
+    _proyectar_estado_quirurgico(updated_row)
+    return {"prescripcion": updated_row, "whatsapp": wa_result}
 
 
 def _obtener_watermark_receta(ficha_id: int, pre_id: int, token: str) -> Optional[int]:

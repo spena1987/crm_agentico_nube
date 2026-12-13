@@ -214,3 +214,84 @@ def test_crear_borrador_receta_anteojos_rechaza_campos_vacios():
                 creador_id="44444444-4444-4444-4444-444444444444",
             )
         assert exc3.value.status_code == 422
+
+
+def test_reconciliar_qbi2_backoff_recupera_en_segundo_intento():
+    with patch("app.services.prescripciones_service.time.sleep") as mock_sleep, patch.object(
+        ps.geclisa_client,
+        "obtener_link_prescripcion_indicacion",
+        side_effect=[None, {"link": "https://qbi2.example.org/rx/recovered"}],
+    ):
+        link = ps._reconciliar_qbi2_backoff(9001, "tok", delays=(3, 5, 8))
+        assert link == "https://qbi2.example.org/rx/recovered"
+        assert mock_sleep.call_count == 2
+
+
+def test_timeout_qbi2_deja_error_emision_y_forzar_fallback_funciona():
+    import requests as req_lib
+
+    physician = MagicMock()
+    physician.prestador_id = "33333333-3333-3333-3333-333333333333"
+    physician.usuario_perfil_id = "44444444-4444-4444-4444-444444444444"
+    physician.sexo = "M"
+    physician.id_refeps = "REFEPS123"
+    physician.geclisa_pre_id = 10
+    physician.geclisa_username = "doc"
+    physician.nombre_completo = "Dr. Test"
+
+    row = {
+        "id": "11111111-1111-1111-1111-111111111111",
+        "tipo": "receta_anteojos",
+        "estado": "borrador_pendiente",
+        "version": 1,
+        "paciente_id": "22222222-2222-2222-2222-222222222222",
+        "geclisa_im_id": 9001,
+        "geclisa_pim_id": 55,
+    }
+    mock_sb = MagicMock()
+    mock_sb.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock(
+        data=[{**row, "estado": "error_emision", "version": 2}]
+    )
+
+    with patch.object(ps, "supabase", mock_sb), patch.object(
+        ps.geclisa_client,
+        "emitir_prescripcion_electronica_indicacion",
+        side_effect=req_lib.exceptions.Timeout("QBI2 timeout"),
+    ), patch.object(ps, "_reconciliar_qbi2_backoff", return_value=None):
+        res = ps._emitir_indicacion_o_certificado_geclisa(
+            row=row,
+            pac_ctx={"sexo_paciente": "F"},
+            ficha_id=123,
+            esp_id=37,
+            physician=physician,
+            token="tok",
+            cfg={"electronicas_enabled": True},
+        )
+        assert res["estado"] == "error_emision"
+
+    row_err = {**row, "estado": "error_emision", "version": 2}
+    mock_sb_fb = MagicMock()
+    mock_sb_fb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.side_effect = [
+        MagicMock(data=[row_err]),
+        MagicMock(data=[{**row_err, "estado": "emitida_fallback_local", "version": 3}]),
+    ]
+    mock_sb_fb.table.return_value.update.return_value.eq.return_value.execute.return_value = MagicMock(
+        data=[{**row_err, "estado": "emitida_fallback_local", "version": 3}]
+    )
+    with patch.object(ps, "supabase", mock_sb_fb), patch.object(
+        ps, "_resolver_pdf_indicacion", return_value=b"%PDF-1.4"
+    ), patch.object(
+        ps, "_upload_pdf_to_storage", return_value="recetas-anteojos/111_emitida_fallback_local.pdf"
+    ), patch.object(
+        ps, "despachar_prescripcion_whatsapp", return_value={"success": True, "wamid": "wamid.1"}
+    ) as mock_wa, patch.object(
+        ps.geclisa_physician_session_manager, "get_active_token", return_value="tok"
+    ):
+        fb_res = ps.forzar_fallback_local(
+            prescripcion_id=row["id"],
+            expected_version=2,
+            enviar_whatsapp=True,
+            physician=physician,
+        )
+        assert fb_res["prescripcion"]["estado"] == "emitida_fallback_local"
+        mock_wa.assert_called_once()

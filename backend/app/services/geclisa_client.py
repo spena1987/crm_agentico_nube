@@ -2647,7 +2647,7 @@ class GeclisaClient:
     def crear_receta(self, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
         url = f"{self.base_url}/api/Recetas"
         headers = self._get_headers(token_override=token)
-        resp = self._do_request("POST", url, headers=headers, json=payload, timeout=15, allow_retry=False)
+        resp = self._do_request("POST", url, headers=headers, json=payload, timeout=40, allow_retry=False)
         if resp.status_code == 401:
             raise GeclisaUnauthorizedError("La sesión Geclisa del médico expiró o fue rechazada (HTTP 401).")
         if resp.status_code in (200, 201):
@@ -2793,7 +2793,7 @@ class GeclisaClient:
     def emitir_prescripcion_electronica_indicacion(self, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
         url = f"{self.base_url}/api/IndicacionesMedicas/emitir-prescripcion-electronica-indicacion"
         headers = self._get_headers(token_override=token)
-        resp = self._do_request("POST", url, headers=headers, json=payload, timeout=15, allow_retry=False)
+        resp = self._do_request("POST", url, headers=headers, json=payload, timeout=40, allow_retry=False)
         if resp.status_code == 401:
             raise GeclisaUnauthorizedError("Token médico Geclisa rechazado (HTTP 401).")
         if resp.status_code in (200, 201):
