@@ -323,9 +323,13 @@ def consultar_habilitacion(
     }
 
 
-def listar_plantillas_prescripcion(tipo: Optional[str] = None) -> List[Dict[str, Any]]:
+def listar_plantillas_prescripcion(tipo: Optional[str] = None, usuario_id: Optional[str] = None) -> List[Dict[str, Any]]:
     sb = _require_supabase()
     q = sb.table("plantillas_indicaciones_crm").select("*").eq("activo", True)
+    if usuario_id:
+        q = q.or_(f"usuario_id.eq.{usuario_id},usuario_id.is.null")
+    else:
+        q = q.is_("usuario_id", "null")
     if tipo in ("indicacion", "certificado"):
         q = q.eq("tipo_prescripcion", tipo)
     res = q.order("titulo").execute()

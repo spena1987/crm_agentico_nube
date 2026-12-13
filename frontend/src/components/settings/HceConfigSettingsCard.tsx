@@ -42,7 +42,8 @@ const CATALOGOS_LABELS: { clave: HceClaveCatalogo; label: string; tieneAlerta?: 
   { clave: 'uso_lentes', label: 'Uso de lentes' },
   { clave: 'catarata', label: 'Clasificación de catarata' },
   { clave: 'alineacion', label: 'Alineación ocular' },
-  { clave: 'estereopsis', label: 'Estereopsis / PPC' }
+  { clave: 'estereopsis', label: 'Estereopsis / PPC' },
+  { clave: 'packs_estudios', label: 'Packs de estudios' }
 ]
 
 export default function HceConfigSettingsCard() {
@@ -194,6 +195,16 @@ export default function HceConfigSettingsCard() {
     updateLocalItems(
       claveActiva,
       currentItems.map(it => (it.id === id ? { ...it, label } : it))
+    )
+  }
+
+  const updateItemMetadata = (id: string, key: string, value: any) => {
+    if (!canEdit) return
+    updateLocalItems(
+      claveActiva,
+      currentItems.map(it =>
+        it.id === id ? { ...it, metadata: { ...(it.metadata || {}), [key]: value } } : it
+      )
     )
   }
 
@@ -445,10 +456,11 @@ export default function HceConfigSettingsCard() {
               {filteredItems.map((it) => (
                 <div
                   key={it.id}
-                  className={`flex items-center gap-2 px-3 py-2 text-xs ${
+                  className={`px-3 py-2 text-xs space-y-1.5 ${
                     it.activo === false ? 'bg-slate-50 opacity-60' : 'bg-white'
                   }`}
                 >
+                  <div className="flex items-center gap-2">
                   <input
                     type="text"
                     value={it.label}
@@ -506,6 +518,46 @@ export default function HceConfigSettingsCard() {
                       >
                         <ArrowDown className="w-3.5 h-3.5" />
                       </button>
+                    </div>
+                  )}
+                  </div>
+                  {claveActiva === 'packs_estudios' && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pl-2 pt-1 border-t border-slate-100">
+                      <div>
+                        <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">
+                          Diagnóstico por defecto
+                        </label>
+                        <input
+                          type="text"
+                          disabled={!canEdit}
+                          value={it.metadata?.dx || ''}
+                          onChange={e => updateItemMetadata(it.id, 'dx', e.target.value)}
+                          placeholder="Ej: Estrabismo"
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded bg-slate-50 focus:bg-white focus:border-[#0e7c86] outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-slate-500 uppercase block mb-0.5">
+                          Estudios del pack (separados por coma)
+                        </label>
+                        <input
+                          type="text"
+                          disabled={!canEdit}
+                          value={Array.isArray(it.metadata?.ordenes) ? it.metadata.ordenes.join(', ') : ''}
+                          onChange={e =>
+                            updateItemMetadata(
+                              it.id,
+                              'ordenes',
+                              e.target.value
+                                .split(',')
+                                .map(s => s.trim())
+                                .filter(Boolean)
+                            )
+                          }
+                          placeholder="Ej: Estudio sensoriomotor, OCT"
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded bg-slate-50 focus:bg-white focus:border-[#0e7c86] outline-none"
+                        />
+                      </div>
                     </div>
                   )}
                 </div>

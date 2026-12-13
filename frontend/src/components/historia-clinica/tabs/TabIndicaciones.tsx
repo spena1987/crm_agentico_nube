@@ -1,7 +1,7 @@
 'use client'
 
 import React from 'react'
-import { PacienteData } from '../types'
+import { ConsultaOftalmo, PacienteData } from '../types'
 import CompositorIndicacionCertificado from '../../prescripciones/CompositorIndicacionCertificado'
 import HistorialPrescripcionesPaciente from '../../prescripciones/HistorialPrescripcionesPaciente'
 import { PrescripcionElectronica, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
@@ -9,6 +9,7 @@ import { PrescripcionElectronica, SesionGeclisaEstado } from '@/lib/prescripcion
 interface TabIndicacionesProps {
   paciente: PacienteData
   consultaId?: string
+  consultaActiva?: ConsultaOftalmo
   prescripciones?: PrescripcionElectronica[]
   legacyIndicaciones?: any[]
   sesionGeclisa?: SesionGeclisaEstado | null
@@ -20,6 +21,7 @@ interface TabIndicacionesProps {
 export default function TabIndicaciones({
   paciente,
   consultaId,
+  consultaActiva,
   prescripciones = [],
   legacyIndicaciones = [],
   sesionGeclisa = null,
@@ -33,6 +35,7 @@ export default function TabIndicaciones({
         pacienteDni={paciente.dni}
         pacienteTelefono={paciente.telefono}
         consultaId={consultaId}
+        indicacionesEvolucion={consultaActiva?.indicaciones_texto || null}
         sesionGeclisa={sesionGeclisa}
         onSolicitarLoginGeclisa={() => onSolicitarLoginGeclisa && onSolicitarLoginGeclisa()}
         onEmitida={() => {

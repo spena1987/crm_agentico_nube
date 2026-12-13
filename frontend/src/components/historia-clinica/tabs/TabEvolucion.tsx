@@ -113,7 +113,8 @@ export default function TabEvolucion({
               ['pio', 'PIO / Paquim.'],
               ['bmc', 'Biomicroscopía'],
               ['fo', 'Fondo de ojo'],
-              ['conducta', 'Conductas']
+              ['conducta', 'Diagnóstico y conducta'],
+              ['resumen', 'Resumen HC']
             ] as [TipoEvolucion, string][]
           ).map(([tipo, label]) => {
             const isActive = modoEvolucion === tipo

@@ -113,6 +113,11 @@ from app.db import (
     create_plantilla_consentimiento,
     update_plantilla_consentimiento,
     delete_plantilla_consentimiento,
+    listar_plantillas_descripcion_cirugia,
+    guardar_plantilla_descripcion_cirugia,
+    eliminar_plantilla_descripcion_cirugia,
+    asociar_codigos_plantilla_descripcion_cirugia,
+    resolver_descripcion_cirugia_por_practica,
     get_aranceles_por_practica,
     crear_arancel_practica,
     actualizar_arancel,
@@ -4283,38 +4288,51 @@ def get_plantillas_indicaciones_geclisa_api(es_internado: Optional[bool] = None)
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/indicaciones/plantillas")
-def get_plantillas_indicaciones_crm_api():
+def get_plantillas_indicaciones_crm_api(current_user: Optional[Dict[str, Any]] = Depends(get_optional_user)):
     """
-    Lista todas las plantillas de indicaciones médicas y configuraciones de diseño en el CRM.
+    Lista plantillas de indicaciones médicas visibles para el usuario (personales + globales).
     """
     try:
         if not supabase:
             return {"success": False, "plantillas": []}
-        res = supabase.table("plantillas_indicaciones_crm").select("*").order("titulo").execute()
+        q = supabase.table("plantillas_indicaciones_crm").select("*")
+        uid = (current_user or {}).get("user_id") or (current_user or {}).get("id")
+        if uid:
+            q = q.or_(f"usuario_id.eq.{uid},usuario_id.is.null")
+        else:
+            q = q.is_("usuario_id", "null")
+        res = q.order("titulo").execute()
         return {"success": True, "total": len(res.data or []), "plantillas": res.data or []}
     except Exception as e:
         logger.error(f"Error al listar plantillas de indicaciones CRM: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/indicaciones/plantillas")
-def save_plantilla_indicacion_crm_api(payload: Dict[str, Any] = Body(...)):
+def save_plantilla_indicacion_crm_api(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+):
     """
     Crea o actualiza una plantilla de indicación médica en el CRM.
+    Plantillas globales (usuario_id IS NULL) solo editables por admin; personales por su creador o admin.
     """
     try:
         if not supabase:
             raise HTTPException(status_code=500, detail="Base de datos no disponible.")
-        
+
         titulo = payload.get("titulo")
         cuerpo = payload.get("cuerpo_indicaciones") or payload.get("texto_indicaciones")
         if not titulo or not cuerpo:
             raise HTTPException(status_code=400, detail="El título y el cuerpo de indicaciones son obligatorios.")
 
+        uid = (current_user or {}).get("user_id") or (current_user or {}).get("id")
+        is_admin = bool(uid and HistoriaOftalmoService._is_user_admin(str(uid)))
+
         plantilla_id = payload.get("id")
         tipo_prescripcion = payload.get("tipo_prescripcion") or "indicacion"
         if tipo_prescripcion not in ("indicacion", "certificado"):
             raise HTTPException(status_code=422, detail="tipo_prescripcion debe ser 'indicacion' o 'certificado'.")
-        datos = {
+        datos: Dict[str, Any] = {
             "titulo": titulo,
             "categoria": payload.get("categoria", "Oftalmología"),
             "geclisa_pim_id": payload.get("geclisa_pim_id"),
@@ -4331,8 +4349,19 @@ def save_plantilla_indicacion_crm_api(payload: Dict[str, Any] = Body(...)):
         }
 
         if plantilla_id and is_valid_uuid(plantilla_id):
+            curr = supabase.table("plantillas_indicaciones_crm").select("id, usuario_id").eq("id", plantilla_id).limit(1).execute()
+            if not curr.data:
+                raise HTTPException(status_code=404, detail="Plantilla no encontrada.")
+            owner_id = curr.data[0].get("usuario_id")
+            if owner_id is None and not is_admin:
+                raise HTTPException(status_code=403, detail="Solo los administradores pueden editar plantillas globales.")
+            if owner_id is not None and (not uid or (str(owner_id) != str(uid) and not is_admin)):
+                raise HTTPException(status_code=403, detail="No tenés permiso para editar esta plantilla personal.")
             res = supabase.table("plantillas_indicaciones_crm").update(datos).eq("id", plantilla_id).execute()
         else:
+            if not uid:
+                raise HTTPException(status_code=401, detail="Sesión requerida para crear plantillas.")
+            datos["usuario_id"] = None if (payload.get("es_global") and is_admin) else str(uid)
             res = supabase.table("plantillas_indicaciones_crm").insert(datos).execute()
 
         item = res.data[0] if res.data else datos
@@ -4344,38 +4373,67 @@ def save_plantilla_indicacion_crm_api(payload: Dict[str, Any] = Body(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/indicaciones/plantillas/{plantilla_id}")
-def update_plantilla_indicacion_crm_api(plantilla_id: str, payload: Dict[str, Any] = Body(...)):
+def update_plantilla_indicacion_crm_api(
+    plantilla_id: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+):
     """
     Actualiza una plantilla de indicación médica en el CRM.
     """
     payload["id"] = plantilla_id
-    return save_plantilla_indicacion_crm_api(payload)
+    return save_plantilla_indicacion_crm_api(payload, current_user=current_user)
 
 @app.delete("/api/indicaciones/plantillas/{plantilla_id}")
-def delete_plantilla_indicacion_crm_api(plantilla_id: str):
+def delete_plantilla_indicacion_crm_api(
+    plantilla_id: str,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+):
     """
     Elimina una plantilla de indicación médica en el CRM.
     """
     try:
         if not supabase or not is_valid_uuid(plantilla_id):
             raise HTTPException(status_code=400, detail="ID de plantilla inválido.")
+        curr = supabase.table("plantillas_indicaciones_crm").select("id, usuario_id").eq("id", plantilla_id).limit(1).execute()
+        if not curr.data:
+            raise HTTPException(status_code=404, detail="Plantilla no encontrada.")
+        uid = (current_user or {}).get("user_id") or (current_user or {}).get("id")
+        is_admin = bool(uid and HistoriaOftalmoService._is_user_admin(str(uid)))
+        owner_id = curr.data[0].get("usuario_id")
+        if owner_id is None and not is_admin:
+            raise HTTPException(status_code=403, detail="Solo los administradores pueden eliminar plantillas globales.")
+        if owner_id is not None and (not uid or (str(owner_id) != str(uid) and not is_admin)):
+            raise HTTPException(status_code=403, detail="No tenés permiso para eliminar esta plantilla personal.")
         supabase.table("plantillas_indicaciones_crm").delete().eq("id", plantilla_id).execute()
         return {"success": True, "mensaje": "Plantilla eliminada exitosamente."}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error al eliminar plantilla {plantilla_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.patch("/api/indicaciones/plantillas/{plantilla_id}/toggle-activo")
-def toggle_activo_plantilla_indicacion_api(plantilla_id: str):
+def toggle_activo_plantilla_indicacion_api(
+    plantilla_id: str,
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+):
     """
     Alterna el estado activo/inactivo de una plantilla de indicación médica.
     """
     try:
         if not supabase or not is_valid_uuid(plantilla_id):
             raise HTTPException(status_code=400, detail="ID de plantilla inválido.")
-        curr = supabase.table("plantillas_indicaciones_crm").select("activo").eq("id", plantilla_id).limit(1).execute()
+        curr = supabase.table("plantillas_indicaciones_crm").select("activo, usuario_id").eq("id", plantilla_id).limit(1).execute()
         if not curr.data:
             raise HTTPException(status_code=404, detail="Plantilla no encontrada.")
+        uid = (current_user or {}).get("user_id") or (current_user or {}).get("id")
+        is_admin = bool(uid and HistoriaOftalmoService._is_user_admin(str(uid)))
+        owner_id = curr.data[0].get("usuario_id")
+        if owner_id is None and not is_admin:
+            raise HTTPException(status_code=403, detail="Solo los administradores pueden modificar plantillas globales.")
+        if owner_id is not None and (not uid or (str(owner_id) != str(uid) and not is_admin)):
+            raise HTTPException(status_code=403, detail="No tenés permiso para modificar esta plantilla personal.")
         nuevo_estado = not curr.data[0]["activo"]
         res = supabase.table("plantillas_indicaciones_crm").update({"activo": nuevo_estado, "updated_at": datetime.now().isoformat()}).eq("id", plantilla_id).execute()
         return {"success": True, "activo": nuevo_estado, "plantilla": res.data[0] if res.data else None}
@@ -4880,6 +4938,79 @@ def delete_plantilla_consentimiento_api(plantilla_id: str):
         return {"success": ok, "mensaje": "Plantilla de consentimiento eliminada."}
     except Exception as e:
         logger.error(f"Error eliminando plantilla de consentimiento: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ====================================================================
+# ENDPOINTS: PLANTILLAS DE DESCRIPCIÓN QUIRÚRGICA (NOMENCLADOR)
+# ====================================================================
+
+class PlantillaDescripcionCirugiaPayload(BaseModel):
+    nombre: str
+    contenido: str
+
+class AsociarCodigosDescripcionCirugiaPayload(BaseModel):
+    codigos: List[str] = []
+
+@app.get("/api/nomenclador/plantillas-descripcion-cirugia")
+def list_plantillas_descripcion_cirugia_api():
+    try:
+        items = listar_plantillas_descripcion_cirugia()
+        return {"success": True, "plantillas": items}
+    except Exception as e:
+        logger.error(f"Error listando plantillas de descripción quirúrgica: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/nomenclador/plantillas-descripcion-cirugia")
+def create_plantilla_descripcion_cirugia_api(payload: PlantillaDescripcionCirugiaPayload):
+    try:
+        item = guardar_plantilla_descripcion_cirugia(payload.model_dump())
+        return {"success": True, "plantilla": item}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error creando plantilla de descripción quirúrgica: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.put("/api/nomenclador/plantillas-descripcion-cirugia/{plantilla_id}")
+def update_plantilla_descripcion_cirugia_api(plantilla_id: str, payload: PlantillaDescripcionCirugiaPayload):
+    try:
+        item = guardar_plantilla_descripcion_cirugia(payload.model_dump(), plantilla_id=plantilla_id)
+        return {"success": True, "plantilla": item}
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error actualizando plantilla de descripción quirúrgica: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.delete("/api/nomenclador/plantillas-descripcion-cirugia/{plantilla_id}")
+def delete_plantilla_descripcion_cirugia_api(plantilla_id: str):
+    try:
+        ok = eliminar_plantilla_descripcion_cirugia(plantilla_id)
+        return {"success": ok}
+    except Exception as e:
+        logger.error(f"Error eliminando plantilla de descripción quirúrgica: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.put("/api/nomenclador/plantillas-descripcion-cirugia/{plantilla_id}/codigos")
+def asociar_codigos_descripcion_cirugia_api(plantilla_id: str, payload: AsociarCodigosDescripcionCirugiaPayload):
+    try:
+        res = asociar_codigos_plantilla_descripcion_cirugia(plantilla_id, payload.codigos)
+        return {"success": True, **res}
+    except Exception as e:
+        logger.error(f"Error asociando códigos a plantilla de descripción quirúrgica {plantilla_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/nomenclador/descripcion-cirugia/resolver")
+def resolver_descripcion_cirugia_api(
+    practica_codigo: Optional[str] = None,
+    practica_nombre: Optional[str] = None,
+):
+    try:
+        res = resolver_descripcion_cirugia_por_practica(practica_codigo=practica_codigo, practica_nombre=practica_nombre)
+        return {"success": True, **res}
+    except Exception as e:
+        logger.error(f"Error resolviendo descripción quirúrgica: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 # ====================================================================
@@ -6742,17 +6873,24 @@ def actualizar_turno(turno_id: str, request: Request, payload: Dict[str, Any] = 
         raise HTTPException(status_code=500, detail=str(e))
 
 class ActualizarNotasIntraoperatoriasPayload(BaseModel):
-    observaciones_intraoperatorias: str
+    observaciones_intraoperatorias: Optional[str] = None
+    descripcion_cirugia: Optional[str] = None
 
 @app.put("/api/turnos-quirofano/{turno_id}/notas-intraoperatorias")
 @app.patch("/api/turnos-quirofano/{turno_id}/notas-intraoperatorias")
 def actualizar_notas_intraoperatorias_api(turno_id: str, payload: ActualizarNotasIntraoperatoriasPayload):
     """
-    Actualiza exclusivamente las notas intraoperatorias (técnica y hallazgos) de un turno quirúrgico,
+    Actualiza las notas intraoperatorias (hallazgos) y/o la descripción de la cirugía de un turno quirúrgico,
     garantizando su persistencia clínica sin disparar comprobaciones de agenda ni reprogramación.
     """
     try:
-        res = actualizar_notas_intraoperatorias_turno(turno_id, payload.observaciones_intraoperatorias)
+        if payload.observaciones_intraoperatorias is None and payload.descripcion_cirugia is None:
+            raise HTTPException(status_code=400, detail="Debe enviar al menos observaciones_intraoperatorias o descripcion_cirugia")
+        res = actualizar_notas_intraoperatorias_turno(
+            turno_id,
+            notas=payload.observaciones_intraoperatorias,
+            descripcion_cirugia=payload.descripcion_cirugia,
+        )
         if not res.get("success"):
             raise HTTPException(status_code=400, detail=res.get("error") or "Error al actualizar notas intraoperatorias")
         return res

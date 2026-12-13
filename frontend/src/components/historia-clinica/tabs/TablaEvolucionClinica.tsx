@@ -4,7 +4,7 @@ import React from 'react'
 import { ConsultaOftalmo } from '../types'
 import { Printer, ArrowLeft } from 'lucide-react'
 
-export type TipoEvolucion = 'rx' | 'k' | 'pio' | 'bmc' | 'fo' | 'conducta'
+export type TipoEvolucion = 'rx' | 'k' | 'pio' | 'bmc' | 'fo' | 'conducta' | 'resumen'
 
 interface TablaEvolucionClinicaProps {
   tipo: TipoEvolucion
@@ -67,7 +67,8 @@ export default function TablaEvolucionClinica({
             {tipo === 'pio' && 'Presión Intraocular y Paquimetría'}
             {tipo === 'bmc' && 'Biomicroscopía y Catarata'}
             {tipo === 'fo' && 'Fondo de Ojo'}
-            {tipo === 'conducta' && 'Conducta e Indicaciones'}
+            {tipo === 'conducta' && 'Diagnóstico y conducta'}
+            {tipo === 'resumen' && 'Resumen HC'}
           </h3>
         </div>
 
@@ -83,6 +84,92 @@ export default function TablaEvolucionClinica({
 
       {sorted.length === 0 ? (
         <div className="py-8 text-center text-xs text-[#728a99]">No hay consultas registradas para comparar.</div>
+      ) : tipo === 'resumen' ? (
+        <div className="space-y-2.5">
+          {sorted.map(c => {
+            const motivos = (c.motivos_consulta?.length ? c.motivos_consulta : c.motivo_consulta ? [c.motivo_consulta] : []).join(', ')
+            const avOd = c.agudeza_visual?.od
+            const avOi = c.agudeza_visual?.oi
+            const avParts = [
+              avOd?.sc || avOi?.sc ? `SC OD:${avOd?.sc || '—'} OI:${avOi?.sc || '—'}` : '',
+              avOd?.cc || avOi?.cc ? `CC OD:${avOd?.cc || '—'} OI:${avOi?.cc || '—'}` : '',
+              avOd?.csc || avOi?.csc ? `CSC OD:${avOd?.csc || '—'} OI:${avOi?.csc || '—'}` : ''
+            ].filter(Boolean).join(' · ')
+            const rxOd = rxLine(c, 'od')
+            const rxOi = rxLine(c, 'oi')
+            const rxStr = rxOd !== '—' || rxOi !== '—' ? `OD: ${rxOd} | OI: ${rxOi}` : ''
+            const armOd = c.arm_cicloplejia?.arm?.od
+            const armOi = c.arm_cicloplejia?.arm?.oi
+            const armStr = (armOd?.esf || armOd?.cil || armOi?.esf || armOi?.cil)
+              ? `OD: ${armOd?.esf || ''} ${armOd?.cil ? `${armOd.cil}×${armOd.eje || ''}°` : ''} | OI: ${armOi?.esf || ''} ${armOi?.cil ? `${armOi.cil}×${armOi.eje || ''}°` : ''}`.trim()
+              : ''
+            const kOd = c.queratometria?.od
+            const kOi = c.queratometria?.oi
+            const kStr = (kOd?.k1 || kOd?.k2 || kOi?.k1 || kOi?.k2)
+              ? `OD: ${kOd?.k1 || '—'}/${kOd?.k2 || '—'} | OI: ${kOi?.k1 || '—'}/${kOi?.k2 || '—'}`
+              : ''
+            const pioOd = c.presion_intraocular?.od
+            const pioOi = c.presion_intraocular?.oi
+            const pioStr = (pioOd?.aire || pioOd?.apl || pioOi?.aire || pioOi?.apl)
+              ? `OD: ${pioOd?.apl || pioOd?.aire || '—'} | OI: ${pioOi?.apl || pioOi?.aire || '—'} mmHg`
+              : ''
+            const bmcStr = c.biomicroscopia?.modo === 'sep'
+              ? [c.biomicroscopia.od ? `OD: ${c.biomicroscopia.od}` : '', c.biomicroscopia.oi ? `OI: ${c.biomicroscopia.oi}` : ''].filter(Boolean).join(' | ')
+              : (c.biomicroscopia?.od || '')
+            const foStr = c.fondo_ojo?.modo === 'sep'
+              ? [c.fondo_ojo.od ? `OD: ${c.fondo_ojo.od}` : '', c.fondo_ojo.oi ? `OI: ${c.fondo_ojo.oi}` : ''].filter(Boolean).join(' | ')
+              : (c.fondo_ojo?.od || '')
+            const dxStr = c.conducta?.dx_presuntivo || ''
+            const condStr = conductaLine(c) !== '—' ? conductaLine(c) : ''
+            const obsStr = c.observaciones_consulta || ''
+            const rows: [string, string][] = [
+              ['AV', avParts],
+              ['Rx', rxStr],
+              ['ARM', armStr],
+              ['K', kStr],
+              ['PIO', pioStr],
+              ['BMC', bmcStr],
+              ['FO', foStr],
+              ['Obs', obsStr],
+              ['Dx', dxStr],
+              ['Conducta', condStr]
+            ].filter(([, val]) => Boolean(val && val.trim())) as [string, string][]
+
+            return (
+              <div
+                key={c.id}
+                onClick={() => { onSelectConsulta(c.id); onVolver() }}
+                className={`border rounded-lg p-3 cursor-pointer transition-colors ${
+                  c.id === consultaActivaId
+                    ? 'border-[#0e7c86] bg-[#f1f9fa]'
+                    : 'border-[#dde6ec] bg-white hover:bg-[#f7fafb]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 mb-2 border-b border-[#eef3f6]">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-black text-xs text-[#0e7c86]">{c.fecha?.slice(0, 10)}</span>
+                    <span className="font-bold text-xs text-[#16323f]">{motivos || 'Sin motivo registrado'}</span>
+                  </div>
+                  {c.profesional_nombre && (
+                    <span className="text-[11px] text-[#597182] font-semibold">{c.profesional_nombre}</span>
+                  )}
+                </div>
+                {rows.length === 0 ? (
+                  <div className="text-[11px] text-[#728a99] italic">Sin datos clínicos cargados.</div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-1 text-[11px]">
+                    {rows.map(([lbl, val]) => (
+                      <div key={lbl} className="leading-snug">
+                        <span className="font-black text-[#597182] mr-1">{lbl}:</span>
+                        <span className="text-[#16323f]">{val}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
       ) : (
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-xs">

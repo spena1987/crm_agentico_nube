@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react'
 import { RecetaAnteojos, ConsultaOftalmo, PacienteData } from '../types'
+import { calcDiagnosticoReceta } from '../catalogos'
 import { Printer, Copy, Plus, Trash2 } from 'lucide-react'
 
 interface TabRecetasAnteojosProps {
@@ -65,6 +66,35 @@ export default function TabRecetasAnteojos({
     }
   }
 
+  const sortedRecetas = [...recetas].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
+  const dxAuto = calcDiagnosticoReceta(lejosOd, lejosOi, cercaOd, cercaOi)
+
+  const copiarRecetaAnterior = () => {
+    const prev = sortedRecetas[0]
+    if (!prev) {
+      alert('No hay recetas anteriores registradas para este paciente.')
+      return
+    }
+    const pLejosOd = prev.lejos?.od || { esf: prev.od_esfera || '', cil: prev.od_cilindro || '', eje: prev.od_eje || '', dnp: '' }
+    const pLejosOi = prev.lejos?.oi || { esf: prev.oi_esfera || '', cil: prev.oi_cilindro || '', eje: prev.oi_eje || '', dnp: '' }
+    setLejosOd({ esf: pLejosOd.esf || '', cil: pLejosOd.cil || '', eje: pLejosOd.eje || '', dnp: pLejosOd.dnp || '' })
+    setLejosOi({ esf: pLejosOi.esf || '', cil: pLejosOi.cil || '', eje: pLejosOi.eje || '', dnp: pLejosOi.dnp || '' })
+    setCercaOd({
+      esf: prev.cerca?.od?.esf || '',
+      cil: prev.cerca?.od?.cil || '',
+      eje: prev.cerca?.od?.eje || '',
+      dnp: prev.cerca?.od?.dnp || ''
+    })
+    setCercaOi({
+      esf: prev.cerca?.oi?.esf || '',
+      cil: prev.cerca?.oi?.cil || '',
+      eje: prev.cerca?.oi?.eje || '',
+      dnp: prev.cerca?.oi?.dnp || ''
+    })
+    if (prev.tipo_cristal) setTipoCristal(prev.tipo_cristal)
+    if (prev.observaciones) setObservaciones(prev.observaciones)
+  }
+
   const handleGuardar = async () => {
     setGuardando(true)
     try {
@@ -88,7 +118,17 @@ export default function TabRecetasAnteojos({
           <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
             Nueva Prescripción Óptica
           </h2>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {sortedRecetas.length > 0 && (
+              <button
+                type="button"
+                onClick={copiarRecetaAnterior}
+                className="px-2.5 py-1 bg-[#f7fafb] hover:bg-[#e4f3f4] text-[#16323f] border border-[#dde6ec] font-bold rounded flex items-center gap-1.5"
+              >
+                <Copy className="w-3.5 h-3.5 text-[#0e7c86]" />
+                Copiar valores de receta anterior
+              </button>
+            )}
             <button
               type="button"
               onClick={copiarRefraccion}
@@ -308,7 +348,16 @@ export default function TabRecetasAnteojos({
           </div>
         </div>
 
-        <div className="flex justify-end gap-2 pt-2 border-t border-[#eef3f6]">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#eef3f6]">
+          <div className="text-[11px] text-[#597182]">
+            {dxAuto ? (
+              <span>
+                Diagnóstico sugerido: <strong className="text-[#0e7c86]">{dxAuto}</strong>
+              </span>
+            ) : (
+              <span className="italic">Completá Esf/Cil/Add para calcular diagnóstico automático</span>
+            )}
+          </div>
           <button
             type="button"
             disabled={guardando}
@@ -320,57 +369,92 @@ export default function TabRecetasAnteojos({
         </div>
       </div>
 
-      {/* Historial de Recetas */}
+      {/* Historial de Recetas en columnas fijas (Esf / Cil / Eje) */}
       <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs">
         <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider pb-1 mb-3 border-b border-[#eef3f6]">
-          Recetas de Anteojos Emitidas ({recetas.length})
+          Recetas de Anteojos Emitidas ({sortedRecetas.length})
         </h2>
 
-        {recetas.length === 0 ? (
+        {sortedRecetas.length === 0 ? (
           <div className="py-6 text-center text-xs text-[#728a99] italic">
             No hay recetas registradas para este paciente.
           </div>
         ) : (
-          <div className="space-y-2">
-            {recetas.map(r => (
-              <div
-                key={r.id}
-                className="p-3 rounded-lg border border-[#dde6ec] bg-[#f7fafb] flex items-center justify-between"
-              >
-                <div>
-                  <div className="font-bold text-xs flex items-center gap-2">
-                    <span>{r.fecha ? r.fecha.slice(0, 10) : 'Sin fecha'}</span>
-                    <span className="text-[#0e7c86] font-extrabold">{r.tipo_cristal}</span>
-                  </div>
-                  <div className="text-[11px] text-[#728a99] mt-0.5">
-                    OD: {r.lejos?.od?.esf || '0.00'} {r.lejos?.od?.cil ? `${r.lejos?.od?.cil}×${r.lejos?.od?.eje}°` : ''} ·
-                    OI: {r.lejos?.oi?.esf || '0.00'} {r.lejos?.oi?.cil ? `${r.lejos?.oi?.cil}×${r.lejos?.oi?.eje}°` : ''}
-                  </div>
-                </div>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-xs">
+              <thead>
+                <tr className="bg-[#f7fafb] text-[#728a99] uppercase text-[9px] font-extrabold border-b border-[#dde6ec]">
+                  <th className="p-2 text-left">Fecha</th>
+                  <th className="p-2 text-left">Cristales / Dx</th>
+                  <th className="p-2 text-center">Ojo</th>
+                  <th className="p-2 text-center">Esf</th>
+                  <th className="p-2 text-center">Cil</th>
+                  <th className="p-2 text-center">Eje</th>
+                  <th className="p-2 text-center">Cerca</th>
+                  <th className="p-2 text-right">Acciones</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#eef3f6]">
+                {sortedRecetas.map(r => {
+                  const lod = r.lejos?.od || { esf: r.od_esfera, cil: r.od_cilindro, eje: r.od_eje }
+                  const loi = r.lejos?.oi || { esf: r.oi_esfera, cil: r.oi_cilindro, eje: r.oi_eje }
+                  const cod = r.cerca?.od
+                  const coi = r.cerca?.oi
+                  const rDx = calcDiagnosticoReceta(lod, loi, cod, coi)
+                  const fmtCerca = (eye?: any) =>
+                    eye && (eye.esf || eye.cil) ? `${eye.esf || '0'}${eye.cil ? ` ${eye.cil}×${eye.eje || ''}°` : ''}` : '—'
 
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onImprimirReceta(r)}
-                    className="px-2.5 py-1 bg-white border border-[#dde6ec] hover:bg-[#e4f3f4] text-[#0e7c86] rounded text-xs font-bold flex items-center gap-1"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    Imprimir
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (confirm('¿Eliminar esta receta?')) {
-                        onDeleteReceta(r.id)
-                      }
-                    }}
-                    className="p-1 text-[#9db0bc] hover:text-red-600 rounded"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+                  return (
+                    <React.Fragment key={r.id}>
+                      <tr className="hover:bg-[#f7fafb]">
+                        <td rowSpan={2} className="p-2 font-mono font-bold text-[#16323f] align-top">
+                          {r.fecha ? r.fecha.slice(0, 10) : 'Sin fecha'}
+                        </td>
+                        <td rowSpan={2} className="p-2 align-top">
+                          <div className="font-extrabold text-[#0e7c86]">{r.tipo_cristal || 'Monofocales'}</div>
+                          {rDx && <div className="text-[10px] text-[#597182]">{rDx}</div>}
+                        </td>
+                        <td className="p-1.5 text-center font-bold text-[#0e7c86]">OD</td>
+                        <td className="p-1.5 text-center font-mono">{lod?.esf || '—'}</td>
+                        <td className="p-1.5 text-center font-mono">{lod?.cil || '—'}</td>
+                        <td className="p-1.5 text-center font-mono">{lod?.eje ? `${lod.eje}°` : '—'}</td>
+                        <td className="p-1.5 text-center font-mono text-[11px]">{fmtCerca(cod)}</td>
+                        <td rowSpan={2} className="p-2 text-right align-middle">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onImprimirReceta(r)}
+                              className="px-2.5 py-1 bg-white border border-[#dde6ec] hover:bg-[#e4f3f4] text-[#0e7c86] rounded text-xs font-bold inline-flex items-center gap-1"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              Imprimir
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (confirm('¿Eliminar esta receta?')) {
+                                  onDeleteReceta(r.id)
+                                }
+                              }}
+                              className="p-1 text-[#9db0bc] hover:text-red-600 rounded"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      <tr className="hover:bg-[#f7fafb] border-b border-[#dde6ec]">
+                        <td className="p-1.5 text-center font-bold text-[#0e7c86]">OI</td>
+                        <td className="p-1.5 text-center font-mono">{loi?.esf || '—'}</td>
+                        <td className="p-1.5 text-center font-mono">{loi?.cil || '—'}</td>
+                        <td className="p-1.5 text-center font-mono">{loi?.eje ? `${loi.eje}°` : '—'}</td>
+                        <td className="p-1.5 text-center font-mono text-[11px]">{fmtCerca(coi)}</td>
+                      </tr>
+                    </React.Fragment>
+                  )
+                })}
+              </tbody>
+            </table>
           </div>
         )}
       </div>

@@ -378,7 +378,17 @@ export function buildFallbackHceConfig(): HceConfigMap {
     uso_lentes: toItems(USO_LENTES, 'ul_fb'),
     catarata: toItems(CATARATA, 'cat_fb'),
     alineacion: [],
-    estereopsis: []
+    estereopsis: [],
+    packs_estudios: [
+      {
+        id: 'pack_estrabismo',
+        label: 'Estrabismo',
+        grupo: 'Packs Quirúrgicos',
+        activo: true,
+        orden: 1,
+        metadata: { dx: 'Estrabismo', ordenes: ['Estudio sensoriomotor'] }
+      }
+    ]
   }
   const out: HceConfigMap = {}
   for (const [k, items] of Object.entries(map)) {
@@ -501,6 +511,9 @@ export const ESTUDIOS = [
   { t: 'HD Analyzer', rx: true },
   { t: 'Meibografía' },
   { t: 'Estudio sensoriomotor' },
+  { t: 'Retinografía panorámica Optomap' },
+  { t: 'Paquimetría ultrasónica' },
+  { t: 'Retinografía color de nervio óptico' },
   { t: 'Electrocardiograma y riesgo quirúrgico' },
   { t: 'Análisis de sangre' }
 ]
@@ -557,7 +570,75 @@ export const PRESETS: Record<string, { titulo: string; dx: string; ordenes: stri
       'Biometría y cálculo de lente intraocular',
       'UBM'
     ]
+  },
+  dr: {
+    titulo: 'DR',
+    dx: 'Desprendimiento de retina / Patología retinal',
+    ordenes: [
+      'Retinografía panorámica Optomap',
+      'OCT',
+      'Biometría y cálculo de lente intraocular'
+    ]
+  },
+  glaucoma: {
+    titulo: 'Glaucoma',
+    dx: 'Glaucoma',
+    ordenes: [
+      'Campo visual computarizado',
+      'OCT',
+      'Paquimetría ultrasónica',
+      'Retinografía color de nervio óptico'
+    ]
+  },
+  estrabismo: {
+    titulo: 'Estrabismo',
+    dx: 'Estrabismo',
+    ordenes: [
+      'Estudio sensoriomotor'
+    ]
   }
+}
+
+export interface OjoRxInput {
+  esf?: string | number | null
+  cil?: string | number | null
+  add?: string | number | null
+}
+
+function parseRxNum(v: unknown): number {
+  if (v === null || v === undefined) return 0
+  const s = String(v).trim().replace(',', '.')
+  if (!s) return 0
+  const n = parseFloat(s)
+  return Number.isFinite(n) ? n : 0
+}
+
+export function calcDiagnosticoReceta(
+  od?: OjoRxInput | null,
+  oi?: OjoRxInput | null,
+  cercaOd?: OjoRxInput | null,
+  cercaOi?: OjoRxInput | null
+): string {
+  const dxs = new Set<string>()
+  const ojos = [od, oi]
+  for (const o of ojos) {
+    if (!o) continue
+    const esf = parseRxNum(o.esf)
+    const cil = parseRxNum(o.cil)
+    const add = parseRxNum(o.add)
+    if (esf < 0) dxs.add('Miopía')
+    if (esf > 0) dxs.add('Hipermetropía')
+    if (Math.abs(cil) >= 0.25) dxs.add('Astigmatismo')
+    if (add > 0) dxs.add('Presbicia')
+  }
+  const hasCerca = Boolean(
+    (cercaOd && (String(cercaOd.esf || '').trim() || String(cercaOd.cil || '').trim())) ||
+    (cercaOi && (String(cercaOi.esf || '').trim() || String(cercaOi.cil || '').trim()))
+  )
+  if (hasCerca && (parseRxNum(cercaOd?.esf) !== parseRxNum(od?.esf) || parseRxNum(cercaOi?.esf) !== parseRxNum(oi?.esf))) {
+    dxs.add('Presbicia')
+  }
+  return Array.from(dxs).join(', ')
 }
 
 

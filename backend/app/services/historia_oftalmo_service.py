@@ -21,7 +21,7 @@ class ConflictError(Exception):
 HCE_CONFIG_CLAVES = {
     "motivos", "diagnosticos_presuntivos", "conductas", "antOc", "antGr",
     "medic", "complic", "explico", "valores", "cirugias", "uso_lentes", "catarata",
-    "alineacion", "estereopsis"
+    "alineacion", "estereopsis", "packs_estudios"
 }
 
 CUADRO_KEYS_VALIDOS = {
@@ -1039,10 +1039,10 @@ class HistoriaOftalmoService:
         item = {
             "paciente_id": paciente_id,
             "consulta_id": data.get("consulta_id"),
-            "tipo": data.get("tipo"),
+            "tipo": data.get("tipo") or data.get("tipo_estudio") or "",
             "ojo": data.get("ojo", "AO"),
             "fecha": data.get("fecha") or str(date.today()),
-            "notas": data.get("notas", ""),
+            "notas": data.get("notas") if data.get("notas") is not None else (data.get("informe") or ""),
             "archivo_url": data.get("archivo_url", ""),
             "archivo_nombre": data.get("archivo_nombre", ""),
             "created_at": "now()"

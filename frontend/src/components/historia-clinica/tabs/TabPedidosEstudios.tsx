@@ -1,22 +1,48 @@
 'use client'
 
-import React, { useState } from 'react'
-import { PedidoEstudios, PacienteData } from '../types'
+import React, { useMemo, useState } from 'react'
+import { ConsultaOftalmo, HceConfigMap, PedidoEstudios, PacienteData } from '../types'
 import { PRESETS, ESTUDIOS } from '../catalogos'
-import { Printer, Plus, Trash2, ClipboardList, CheckSquare, Square } from 'lucide-react'
+import { Printer, Trash2, ClipboardList } from 'lucide-react'
 
 interface TabPedidosEstudiosProps {
   paciente: PacienteData
   pedidos: PedidoEstudios[]
+  consultas?: ConsultaOftalmo[]
+  hceConfig?: HceConfigMap
   onAddPedido: (pedido: Omit<PedidoEstudios, 'id' | 'paciente_id'>) => Promise<void>
+  onAddPedidos?: (pedidos: Omit<PedidoEstudios, 'id' | 'paciente_id'>[]) => Promise<void>
   onDeletePedido: (id: string) => Promise<void>
   onImprimirPedido: (pedido: PedidoEstudios) => void
 }
 
+function getUltimaRxManifiesta(consultas: ConsultaOftalmo[]): { texto: string; fecha: string } | null {
+  const sorted = [...consultas].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
+  for (const c of sorted) {
+    const od = c.refraccion?.od
+    const oi = c.refraccion?.oi
+    const hasOd = Boolean(od && (od.esf || od.cil))
+    const hasOi = Boolean(oi && (oi.esf || oi.cil))
+    if (hasOd || hasOi) {
+      const fmt = (o?: any) =>
+        o && (o.esf || o.cil)
+          ? [o.esf || '0.00', o.cil ? `${o.cil}${o.eje ? `×${o.eje}°` : ''}` : '', o.add ? `Add ${o.add}` : ''].filter(Boolean).join(' ')
+          : '—'
+      return {
+        texto: `OD: ${fmt(od)} | OI: ${fmt(oi)}`,
+        fecha: c.fecha ? c.fecha.slice(0, 10) : ''
+      }
+    }
+  }
+  return null
+}
+
 export default function TabPedidosEstudios({
-  paciente,
   pedidos,
+  consultas = [],
+  hceConfig,
   onAddPedido,
+  onAddPedidos,
   onDeletePedido,
   onImprimirPedido
 }: TabPedidosEstudiosProps) {
@@ -25,25 +51,70 @@ export default function TabPedidosEstudios({
   const [ojo, setOjo] = useState<'OD' | 'OI' | 'AO'>('AO')
   const [observaciones, setObservaciones] = useState('Solicito evaluación prequirúrgica completa.')
   const [estudiosSeleccionados, setEstudiosSeleccionados] = useState<string[]>([])
+  const [activePreset, setActivePreset] = useState<string>('')
+  const ultimaRx = useMemo(() => getUltimaRxManifiesta(consultas), [consultas])
+  const [rxCvcOverride, setRxCvcOverride] = useState<string>('')
+  const [rxCvcTouched, setRxCvcTouched] = useState(false)
   const [guardando, setGuardando] = useState(false)
+
+  const packsDisponibles = useMemo(() => {
+    const merged: Record<string, { titulo: string; dx: string; ordenes: string[] }> = { ...PRESETS }
+    const cfgItems = (hceConfig?.packs_estudios?.items || []).filter(it => it.activo !== false)
+    for (const it of cfgItems) {
+      const key = it.label.toLowerCase().includes('estrabismo') ? 'estrabismo' : it.id
+      const meta = it.metadata || {}
+      merged[key] = {
+        titulo: it.label,
+        dx: meta.dx || merged[key]?.dx || it.label,
+        ordenes: Array.isArray(meta.ordenes) && meta.ordenes.length > 0
+          ? meta.ordenes
+          : (merged[key]?.ordenes || ['Estudio sensoriomotor'])
+      }
+    }
+    return merged
+  }, [hceConfig])
+
+  const packButtons: [string, string][] = useMemo(() => {
+    const baseOrder = ['catarata', 'faco', 'laser', 'querato', 'icl', 'dr', 'glaucoma', 'estrabismo']
+    const out: [string, string][] = []
+    for (const k of baseOrder) {
+      if (packsDisponibles[k]) out.push([k, packsDisponibles[k].titulo])
+    }
+    for (const [k, v] of Object.entries(packsDisponibles)) {
+      if (!baseOrder.includes(k)) out.push([k, v.titulo])
+    }
+    return out
+  }, [packsDisponibles])
 
   // Aplicar Preset
   const aplicarPreset = (presetKey: string) => {
-    const preset = PRESETS[presetKey]
+    const preset = packsDisponibles[presetKey]
     if (preset) {
+      setActivePreset(preset.titulo)
       setEstudiosSeleccionados(preset.ordenes || [])
       setDiagnostico(preset.dx || '')
+      if (presetKey === 'glaucoma' && ultimaRx && !rxCvcTouched) {
+        setRxCvcOverride(`${ultimaRx.texto}${ultimaRx.fecha ? ` (${ultimaRx.fecha})` : ''}`)
+      }
     }
   }
-
 
   const toggleEstudio = (estudio: string) => {
     if (estudiosSeleccionados.includes(estudio)) {
       setEstudiosSeleccionados(estudiosSeleccionados.filter(e => e !== estudio))
     } else {
-      setEstudiosSeleccionados([...estudiosSeleccionados, estudio])
+      const next = [...estudiosSeleccionados, estudio]
+      setEstudiosSeleccionados(next)
+      if (estudio === 'Campo visual computarizado' && ultimaRx && !rxCvcTouched && !rxCvcOverride) {
+        setRxCvcOverride(`${ultimaRx.texto}${ultimaRx.fecha ? ` (${ultimaRx.fecha})` : ''}`)
+      }
     }
   }
+
+  const tieneCvc = estudiosSeleccionados.includes('Campo visual computarizado')
+  const rxCvcValor = rxCvcTouched
+    ? rxCvcOverride
+    : (rxCvcOverride || (ultimaRx ? `${ultimaRx.texto}${ultimaRx.fecha ? ` (${ultimaRx.fecha})` : ''}` : ''))
 
   const handleGuardar = async () => {
     if (estudiosSeleccionados.length === 0) {
@@ -52,13 +123,28 @@ export default function TabPedidosEstudios({
     }
     setGuardando(true)
     try {
-      await onAddPedido({
-        fecha,
-        diagnostico,
-        ojo,
-        estudios: estudiosSeleccionados,
-        observaciones
+      const batch: Omit<PedidoEstudios, 'id' | 'paciente_id'>[] = estudiosSeleccionados.map(est => {
+        const obsFinal = est === 'Campo visual computarizado' && rxCvcValor.trim()
+          ? `${observaciones ? `${observaciones} · ` : ''}Rx manifiesta: ${rxCvcValor.trim()}`
+          : observaciones
+        return {
+          fecha,
+          grupo_preset: activePreset || undefined,
+          titulo: est,
+          diagnostico,
+          ojo,
+          estudios: [est],
+          items: [est],
+          observaciones: obsFinal
+        }
       })
+      if (onAddPedidos) {
+        await onAddPedidos(batch)
+      } else {
+        for (const item of batch) {
+          await onAddPedido(item)
+        }
+      }
     } finally {
       setGuardando(false)
     }
@@ -71,31 +157,29 @@ export default function TabPedidosEstudios({
         <div className="flex items-center justify-between pb-1.5 border-b border-[#eef3f6]">
           <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider flex items-center gap-1.5">
             <ClipboardList className="w-3.5 h-3.5" />
-            Nueva Orden Médica de Estudios
+            Nueva Orden Médica de Estudios (1 orden por estudio)
           </h2>
           <span className="text-[10px] text-[#728a99]">
             Para presentar en obras sociales o centro de diagnóstico
           </span>
         </div>
 
-        {/* Presets Quirúrgicos */}
+        {/* 8 Packs Quirúrgicos */}
         <div>
           <label className="text-[9.5px] uppercase font-black text-[#728a99] block mb-1">
-            Plantillas Rápidas (Presets Quirúrgicos)
+            Packs Quirúrgicos y Clínicos ({packButtons.length})
           </label>
           <div className="flex flex-wrap gap-1.5">
-            {[
-              ['catarata', 'Pack Quirúrgico Catarata'],
-              ['refractiva', 'Pack Cirugía Refractiva'],
-              ['queratocono', 'Pack Queratocono / CXL'],
-              ['glaucoma', 'Pack Glaucoma'],
-              ['retina', 'Pack Retina y Mácula']
-            ].map(([key, label]) => (
+            {packButtons.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
                 onClick={() => aplicarPreset(key)}
-                className="px-2.5 py-1 rounded bg-[#e4f3f4] hover:bg-[#c3e2e4] text-[#0e7c86] font-bold text-xs border border-[#c3e2e4] transition-colors"
+                className={`px-2.5 py-1 rounded font-bold text-xs border transition-colors ${
+                  activePreset === label
+                    ? 'bg-[#0e7c86] text-white border-[#0e7c86]'
+                    : 'bg-[#e4f3f4] hover:bg-[#c3e2e4] text-[#0e7c86] border-[#c3e2e4]'
+                }`}
               >
                 + {label}
               </button>
@@ -165,9 +249,31 @@ export default function TabPedidosEstudios({
                 </label>
               )
             })}
-
           </div>
         </div>
+
+        {tieneCvc && (
+          <div className="bg-amber-50/60 border border-amber-200 rounded-lg p-2.5 space-y-1">
+            <label className="text-[9.5px] uppercase font-black text-amber-800 block">
+              Refracción manifiesta para Campo Visual Computarizado (CVC)
+            </label>
+            <input
+              type="text"
+              value={rxCvcValor}
+              onChange={e => {
+                setRxCvcTouched(true)
+                setRxCvcOverride(e.target.value)
+              }}
+              placeholder="Ej: OD: -1.50 -0.50×90° | OI: -1.25 (editable)"
+              className="w-full border border-amber-300 bg-white rounded px-2 py-1 text-xs font-medium"
+            />
+            {ultimaRx && (
+              <p className="text-[10px] text-amber-700">
+                Tomada automáticamente de la última refracción subjetiva ({ultimaRx.fecha || 'reciente'}). Podés editarla manualmente.
+              </p>
+            )}
+          </div>
+        )}
 
         <div>
           <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Observaciones adicionales para el centro</label>
@@ -186,7 +292,7 @@ export default function TabPedidosEstudios({
             onClick={handleGuardar}
             className="px-4 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold transition-colors disabled:opacity-50"
           >
-            {guardando ? 'Guardando...' : 'Guardar e Imprimir Orden'}
+            {guardando ? 'Generando órdenes...' : `Generar ${estudiosSeleccionados.length || ''} ${estudiosSeleccionados.length === 1 ? 'Orden' : 'Órdenes'} Individuales`}
           </button>
         </div>
       </div>
@@ -216,10 +322,12 @@ export default function TabPedidosEstudios({
                     </span>
                     {p.diagnostico && <span className="text-[#0e7c86] font-semibold">({p.diagnostico})</span>}
                   </div>
-                  <div className="text-[11px] text-[#728a99] mt-1">
-                    {(p.estudios || p.items)?.join(' · ')}
+                  <div className="text-[11px] text-[#16323f] font-semibold mt-1">
+                    {(p.estudios || p.items)?.join(' · ') || p.titulo}
                   </div>
-
+                  {p.observaciones && (
+                    <div className="text-[10.5px] text-[#597182] mt-0.5">{p.observaciones}</div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -229,7 +337,7 @@ export default function TabPedidosEstudios({
                     className="px-2.5 py-1 bg-white border border-[#dde6ec] hover:bg-[#e4f3f4] text-[#0e7c86] rounded text-xs font-bold flex items-center gap-1"
                   >
                     <Printer className="w-3.5 h-3.5" />
-                    Imprimir
+                    Imprimir (1 hoja)
                   </button>
                   <button
                     type="button"

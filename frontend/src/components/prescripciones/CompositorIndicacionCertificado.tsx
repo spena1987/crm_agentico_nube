@@ -1,7 +1,8 @@
 'use client'
 
 import React, { useEffect, useState } from 'react'
-import { AlertTriangle, FileCheck2, KeyRound, Send } from 'lucide-react'
+import { AlertTriangle, FileCheck2, KeyRound, Send, Copy, BookmarkPlus } from 'lucide-react'
+import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import {
   HabilitacionResponse,
   newIdempotencyKey,
@@ -15,6 +16,7 @@ interface CompositorIndicacionCertificadoProps {
   pacienteDni?: string | null
   pacienteTelefono?: string | null
   consultaId?: string | null
+  indicacionesEvolucion?: string | null
   sesionGeclisa: SesionGeclisaEstado | null
   onSolicitarLoginGeclisa: () => void
   onEmitida: (res: { prescripcion: PrescripcionElectronica; whatsapp?: any }) => void
@@ -25,6 +27,7 @@ export default function CompositorIndicacionCertificado({
   pacienteDni,
   pacienteTelefono,
   consultaId,
+  indicacionesEvolucion,
   sesionGeclisa,
   onSolicitarLoginGeclisa,
   onEmitida,
@@ -41,6 +44,7 @@ export default function CompositorIndicacionCertificado({
   const [telefonoConfirmado, setTelefonoConfirmado] = useState(pacienteTelefono || '')
   const [idemKey, setIdemKey] = useState<string>(() => newIdempotencyKey())
   const [emitiendo, setEmitiendo] = useState(false)
+  const [guardandoPlantilla, setGuardandoPlantilla] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [avisoFallback, setAvisoFallback] = useState<string | null>(null)
 
@@ -198,7 +202,60 @@ export default function CompositorIndicacionCertificado({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div>
-          <label className="block text-xs font-semibold text-slate-700 mb-1">Plantilla CRM / Geclisa</label>
+          <div className="flex items-center justify-between mb-1">
+            <label className="block text-xs font-semibold text-slate-700">Plantilla CRM / Geclisa</label>
+            <div className="flex items-center gap-1.5">
+              {indicacionesEvolucion && indicacionesEvolucion.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const evo = indicacionesEvolucion.trim()
+                    setTexto(prev => (prev.trim() ? `${prev.trim()}\n\n${evo}` : evo))
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0e7c86] bg-[#e4f3f4] hover:bg-[#c3e2e4] px-2 py-0.5 rounded transition-colors"
+                >
+                  <Copy className="h-3 w-3" />
+                  Traer indicaciones de la evolución
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={guardandoPlantilla || !texto.trim()}
+                onClick={async () => {
+                  const nombre = window.prompt('Nombre para guardar esta plantilla personal:', titulo || 'Mi plantilla')
+                  if (!nombre || !nombre.trim()) return
+                  setGuardandoPlantilla(true)
+                  try {
+                    const res = await fetch(`${BACKEND_URL}/api/indicaciones/plantillas`, {
+                      method: 'POST',
+                      headers: await getAuthHeaders(),
+                      body: JSON.stringify({
+                        titulo: nombre.trim(),
+                        tipo_prescripcion: tipo,
+                        cuerpo_indicaciones: texto.trim(),
+                        geclisa_pim_id: pimId
+                      })
+                    })
+                    const data = await res.json().catch(() => ({}))
+                    if (!res.ok) {
+                      alert(data?.detail || 'No se pudo guardar la plantilla')
+                    } else {
+                      const refreshed = await prescripcionesApi.listarPlantillas(tipo).catch(() => ({ plantillas: [] }))
+                      setPlantillas(refreshed.plantillas || [])
+                      if (data?.plantilla?.id) setSelectedPlantillaId(data.plantilla.id)
+                    }
+                  } finally {
+                    setGuardandoPlantilla(false)
+                  }
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 px-2 py-0.5 rounded transition-colors"
+                title="Guardar texto actual como plantilla personal"
+              >
+                <BookmarkPlus className="h-3 w-3" />
+                Guardar plantilla
+              </button>
+            </div>
+          </div>
           <select
             value={selectedPlantillaId}
             onChange={(e) => handleSelectPlantilla(e.target.value)}
@@ -207,7 +264,7 @@ export default function CompositorIndicacionCertificado({
             <option value="">-- Texto libre / Selección manual --</option>
             {plantillas.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.titulo} {p.geclisa_pim_id ? `(pimId: ${p.geclisa_pim_id})` : ''}
+                {p.titulo} {p.usuario_id ? '(Personal)' : ''} {p.geclisa_pim_id ? `(pimId: ${p.geclisa_pim_id})` : ''}
               </option>
             ))}
           </select>

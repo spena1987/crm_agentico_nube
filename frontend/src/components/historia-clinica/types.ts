@@ -168,6 +168,7 @@ export type HceClaveCatalogo =
   | 'catarata'
   | 'alineacion'
   | 'estereopsis'
+  | 'packs_estudios'
 
 export interface HceCatalogoItem {
   id: string
@@ -177,6 +178,7 @@ export interface HceCatalogoItem {
   activo: boolean
   orden: number
   cuadros_default?: CuadroKey[]
+  metadata?: Record<string, any>
 }
 
 export type HceConfigMap = Partial<Record<HceClaveCatalogo, {

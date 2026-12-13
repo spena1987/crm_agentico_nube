@@ -34,7 +34,8 @@ import { buildFallbackHceConfig, cuadrosConDatosNoVacios } from './historia-clin
 import ModalTicketOCR from './historia-clinica/ocr/ModalTicketOCR'
 import ModalResumenWhatsApp from './historia-clinica/whatsapp/ModalResumenWhatsApp'
 import ModalVideosWhatsApp from './historia-clinica/whatsapp/ModalVideosWhatsApp'
-import PrintContainer from './historia-clinica/print/PrintTemplates'
+import PrintContainer, { PrintTipo } from './historia-clinica/print/PrintTemplates'
+import ModalImpresionEditable, { PrintEditableMode } from './historia-clinica/print/ModalImpresionEditable'
 import DrawerAccionesRapidas, { DrawerTab } from './historia-clinica/DrawerAccionesRapidas'
 import ModalSesionGeclisa from './prescripciones/ModalSesionGeclisa'
 import { prescripcionesApi, PrescripcionElectronica, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
@@ -128,6 +129,8 @@ export default function ModalHistoriaClinica({
   const [videosEspeciales, setVideosEspeciales] = useState(false)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('farmacos')
+  const [modalImpresionOpen, setModalImpresionOpen] = useState(false)
+  const [modalImpresionMode, setModalImpresionMode] = useState<PrintEditableMode>('ultima_consulta')
 
   const handleOpenDrawer = (tab: DrawerTab) => {
     setDrawerTab(tab)
@@ -135,11 +138,13 @@ export default function ModalHistoriaClinica({
   }
 
   const [printConfig, setPrintConfig] = useState<{
-    tipo: 'ficha' | 'receta_anteojos' | 'receta_farmacos' | 'pedido_estudios' | 'indicaciones' | 'evolucion'
+    tipo: PrintTipo
     recetaAnteojos?: RecetaAnteojos
     recetaFarmacos?: RecetaFarmacos
     pedidoEstudios?: PedidoEstudios
     indicacionesTexto?: { titulo: string; contenido: string }
+    textoEditable?: { titulo: string; contenido: string }
+    seccionesResumen?: Record<string, boolean>
   } | null>(null)
 
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null)
@@ -1049,6 +1054,45 @@ export default function ModalHistoriaClinica({
     }
   }
 
+  const handleAddPedidosEstudios = async (pedidosData: Omit<PedidoEstudios, 'id' | 'paciente_id'>[]) => {
+    if (!paciente?.id || pedidosData.length === 0) return
+    const payloads = pedidosData.map(p => {
+      const lista = p.estudios || p.items || []
+      return {
+        paciente_id: paciente.id,
+        fecha: p.fecha || new Date().toISOString().slice(0, 10),
+        grupo_preset: p.grupo_preset || '',
+        titulo: p.titulo || lista[0] || 'Pedido de estudios',
+        items: lista,
+        estudios: lista,
+        ojo: p.ojo || 'AO',
+        diagnostico: p.diagnostico || '',
+        observaciones: p.observaciones || ''
+      }
+    })
+    try {
+      const authHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' })
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/pedidos-estudios`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify(payloads)
+      })
+      if (res.ok) {
+        const data = await res.json()
+        const savedList: PedidoEstudios[] = Array.isArray(data.pedidos) ? data.pedidos : (data.pedido ? [data.pedido] : [])
+        if (savedList.length > 0) {
+          setPedidosEstudios(prev => [...savedList, ...prev])
+          return
+        }
+      }
+    } catch (e) {
+      console.warn('Error guardando lote de pedidos en backend, usando fallback individual:', e)
+    }
+    for (const p of payloads) {
+      await handleAddPedidoEstudios(p)
+    }
+  }
+
   const handleDeletePedidoEstudios = async (id: string) => {
     try {
       await fetch(`${BACKEND_URL}/api/oftalmo/pedidos-estudios/${id}`, {
@@ -1063,11 +1107,13 @@ export default function ModalHistoriaClinica({
   }
 
   const handleImprimir = (config: {
-    tipo: 'ficha' | 'receta_anteojos' | 'receta_farmacos' | 'pedido_estudios' | 'indicaciones' | 'evolucion'
+    tipo: PrintTipo
     recetaAnteojos?: RecetaAnteojos
     recetaFarmacos?: RecetaFarmacos
     pedidoEstudios?: PedidoEstudios
     indicacionesTexto?: { titulo: string; contenido: string }
+    textoEditable?: { titulo: string; contenido: string }
+    seccionesResumen?: Record<string, boolean>
   }) => {
     setPrintConfig(config)
     setTimeout(() => {
@@ -1268,11 +1314,13 @@ export default function ModalHistoriaClinica({
                     setModalWaVideosOpen(true)
                   }}
                   onImprimirFicha={() => {
-                    if (consultaActiva) {
-                      handleImprimir({ tipo: 'ficha' })
-                    }
+                    setModalImpresionMode('ultima_consulta')
+                    setModalImpresionOpen(true)
                   }}
-                  onImprimirEvolucion={() => handleImprimir({ tipo: 'evolucion' })}
+                  onImprimirEvolucion={() => {
+                    setModalImpresionMode('resumen_hc')
+                    setModalImpresionOpen(true)
+                  }}
                   onGenerarRecetaAnteojos={handleAddRecetaAnteojos}
                   onOpenDrawer={handleOpenDrawer}
                   onFirmarConsulta={handleFirmarConsulta}
@@ -1330,6 +1378,7 @@ export default function ModalHistoriaClinica({
                 <TabIndicaciones
                   paciente={pacienteData}
                   consultaId={consultaActiva?.id}
+                  consultaActiva={consultaActiva}
                   prescripciones={prescripciones}
                   legacyIndicaciones={legacyIndicaciones}
                   sesionGeclisa={sesionGeclisa}
@@ -1350,7 +1399,10 @@ export default function ModalHistoriaClinica({
                 <TabPedidosEstudios
                   paciente={pacienteData}
                   pedidos={pedidosEstudios}
+                  consultas={consultas}
+                  hceConfig={hceConfig}
                   onAddPedido={handleAddPedidoEstudios}
+                  onAddPedidos={handleAddPedidosEstudios}
                   onDeletePedido={handleDeletePedidoEstudios}
                   onImprimirPedido={pedido => handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedido })}
                 />
@@ -1438,16 +1490,44 @@ export default function ModalHistoriaClinica({
           />
         )}
 
+        {pacienteData && (
+          <ModalImpresionEditable
+            isOpen={modalImpresionOpen}
+            onClose={() => setModalImpresionOpen(false)}
+            paciente={pacienteData}
+            consultas={consultas}
+            consultaActiva={consultaActiva}
+            initialMode={modalImpresionMode}
+            onImprimir={({ mode, textoEditado, tituloDocumento, seccionesResumen }) => {
+              setModalImpresionOpen(false)
+              if (mode === 'resumen_hc') {
+                handleImprimir({ tipo: 'resumen_hc', seccionesResumen })
+              } else {
+                handleImprimir({
+                  tipo: 'texto_editable',
+                  textoEditable: {
+                    titulo: tituloDocumento || 'EVOLUCIÓN CLÍNICA OFTALMOLÓGICA',
+                    contenido: textoEditado || ''
+                  }
+                })
+              }
+            }}
+          />
+        )}
+
         {printConfig && pacienteData && (
           <PrintContainer
             tipo={printConfig.tipo}
             paciente={pacienteData}
             historia={historiaData || undefined}
             consulta={consultaActiva}
+            consultas={consultas}
             recetaAnteojos={printConfig.recetaAnteojos}
             recetaFarmacos={printConfig.recetaFarmacos}
             pedidoEstudios={printConfig.pedidoEstudios}
             indicacionesTexto={printConfig.indicacionesTexto}
+            textoEditable={printConfig.textoEditable}
+            seccionesResumen={printConfig.seccionesResumen}
           />
         )}
 

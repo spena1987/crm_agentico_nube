@@ -217,9 +217,9 @@ def verificar_habilitacion(
 @router.get("/plantillas")
 def listar_plantillas(
     tipo: Optional[str] = Query(default=None),
-    _: str = Depends(require_module_permission("prescripciones", "ver")),
+    user_id: str = Depends(require_module_permission("prescripciones", "ver")),
 ):
-    return {"plantillas": svc.listar_plantillas_prescripcion(tipo=tipo)}
+    return {"plantillas": svc.listar_plantillas_prescripcion(tipo=tipo, usuario_id=user_id)}
 
 
 # ------------------------------------------------------------------

@@ -10,81 +10,104 @@ import {
   PedidoEstudios 
 } from '../types'
 import { formatDateArg } from '@/lib/dateUtils'
+import { calcDiagnosticoReceta } from '../catalogos'
+
+export type PrintTipo =
+  | 'ficha'
+  | 'receta_anteojos'
+  | 'receta_farmacos'
+  | 'pedido_estudios'
+  | 'indicaciones'
+  | 'evolucion'
+  | 'texto_editable'
+  | 'resumen_hc'
 
 interface PrintContainerProps {
-  tipo: 'ficha' | 'receta_anteojos' | 'receta_farmacos' | 'pedido_estudios' | 'indicaciones' | 'evolucion'
+  tipo: PrintTipo
   paciente: PacienteData
   historia?: HistoriaClinicaOftalmo
   consulta?: ConsultaOftalmo
+  consultas?: ConsultaOftalmo[]
   recetaAnteojos?: RecetaAnteojos
   recetaFarmacos?: RecetaFarmacos
   pedidoEstudios?: PedidoEstudios
   indicacionesTexto?: { titulo: string; contenido: string }
   evolucionData?: { titulo: string; contenido: string }
+  textoEditable?: { titulo: string; contenido: string }
+  seccionesResumen?: Record<string, boolean>
 }
 
 export default function PrintContainer({
   tipo,
   paciente,
-  historia,
   consulta,
+  consultas = [],
   recetaAnteojos,
   recetaFarmacos,
   pedidoEstudios,
-  indicacionesTexto
+  indicacionesTexto,
+  textoEditable,
+  seccionesResumen
 }: PrintContainerProps) {
+  const hcNum = paciente.nro_hc || (paciente.geclisa_ficha_id ? `#${paciente.geclisa_ficha_id}` : '—')
+  const fechaHeader = consulta?.fecha ? formatDateArg(consulta.fecha) : new Date().toLocaleDateString('es-AR')
+  const sortedResumen = [...consultas].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
+  const rxDxAuto = recetaAnteojos
+    ? calcDiagnosticoReceta(
+        recetaAnteojos.lejos?.od || { esf: recetaAnteojos.od_esfera, cil: recetaAnteojos.od_cilindro, add: recetaAnteojos.od_adicion },
+        recetaAnteojos.lejos?.oi || { esf: recetaAnteojos.oi_esfera, cil: recetaAnteojos.oi_cilindro, add: recetaAnteojos.oi_adicion },
+        recetaAnteojos.cerca?.od,
+        recetaAnteojos.cerca?.oi
+      )
+    : ''
+
   return (
     <>
-      <div id="historia-clinica-print-area" className="hidden print:block print:w-full bg-white text-black font-sans text-xs">
+      <div id="historia-clinica-print-area" className="hidden print:block print:w-full bg-white text-black font-sans text-[11px] leading-snug">
         {/* Membrete institucional */}
-        <div className="border-b-2 border-black pb-3 mb-4 flex items-center justify-between">
-          <div>
-            <h1 className="text-lg font-black tracking-wide uppercase">CENTRO OFTALMOLÓGICO</h1>
-            <p className="text-[10px] text-gray-600">Cirugía Refractiva, Catarata y Glaucoma</p>
+        <div className="border-b-2 border-black pb-2 mb-2.5 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/branding/centrovision_banner.png"
+              alt="Centrovisión"
+              className="h-8 w-auto object-contain"
+            />
           </div>
-          <div className="text-right text-[10px] text-gray-600">
-            <div>Fecha: {new Date().toLocaleDateString('es-AR')}</div>
-            {paciente.geclisa_ficha_id && <div>HC Geclisa: #{paciente.geclisa_ficha_id}</div>}
+          <div className="text-right text-[10px] text-gray-700">
+            <div><strong>Fecha:</strong> {fechaHeader}</div>
+            <div><strong>Historia Clínica:</strong> {hcNum}</div>
           </div>
         </div>
 
-
-      {/* Recuadro de datos del paciente */}
-      <div className="border border-gray-400 rounded p-2 mb-4 bg-gray-50/50">
-        <div className="grid grid-cols-4 gap-2 text-[11px]">
-          <div><strong>Paciente:</strong> {paciente.nombre}</div>
-          <div><strong>DNI:</strong> {paciente.dni || '—'}</div>
-          <div><strong>N° HC:</strong> {paciente.nro_hc || '—'}</div>
-          <div><strong>Teléfono:</strong> {paciente.telefono || '—'}</div>
-          <div><strong>Obra Social:</strong> {paciente.obra_social || 'Particular'}</div>
-          <div><strong>Plan:</strong> {paciente.plan_cobertura || '—'}</div>
-          <div><strong>Afiliado:</strong> {paciente.nro_afiliado || '—'}</div>
-          <div><strong>Fecha Nac.:</strong> {paciente.fecha_nacimiento ? formatDateArg(paciente.fecha_nacimiento) : '—'}</div>
-        </div>
-      </div>
-
-      {/* 1. FICHA DE CONSULTA */}
-      {tipo === 'ficha' && consulta && (
-        <div className="space-y-4">
-          <div className="text-center font-bold uppercase text-sm border-b pb-1">
-            {consulta.tipo === 'postop' || consulta.cuadros_activos?.includes('datos_cirugia_postop')
-              ? 'Ficha de Control Postoperatorio'
-              : 'Evolución Clínica Oftalmológica'}
+        {/* Recuadro de datos filiatorios */}
+        <div className="border border-gray-400 rounded p-2 mb-3 bg-gray-50/50">
+          <div className="grid grid-cols-3 gap-x-3 gap-y-1 text-[10.5px]">
+            <div><strong>Paciente:</strong> {paciente.nombre}</div>
+            <div><strong>DNI:</strong> {paciente.dni || '—'}</div>
+            <div><strong>Historia Clínica:</strong> {hcNum}</div>
+            <div><strong>Obra Social:</strong> {paciente.obra_social || 'Particular'}</div>
+            <div><strong>Plan:</strong> {paciente.plan_cobertura || '—'}</div>
+            <div><strong>Nro Afiliado:</strong> {paciente.nro_afiliado || '—'}</div>
           </div>
+        </div>
 
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <strong>Fecha de consulta:</strong> {consulta.fecha ? formatDateArg(consulta.fecha) : ''}
+        {/* 1. FICHA DE CONSULTA */}
+        {tipo === 'ficha' && consulta && (
+          <div className="space-y-2.5">
+            <div className="text-center font-bold uppercase text-xs border-b pb-1">
+              Evolución Clínica Oftalmológica
             </div>
-            <div>
-              <strong>Profesional actuante:</strong> {consulta.profesional_nombre || '—'}
-            </div>
-            {consulta.motivo_consulta && (
-              <div className="col-span-2">
-                <strong>Motivo de consulta:</strong> {consulta.motivo_consulta}
+
+            <div className="flex flex-wrap gap-4 text-[10.5px]">
+              <div>
+                <strong>Fecha de consulta:</strong> {consulta.fecha ? formatDateArg(consulta.fecha) : ''}
               </div>
-            )}
-          </div>
+              {consulta.motivo_consulta && (
+                <div>
+                  <strong>Motivo de consulta:</strong> {consulta.motivo_consulta}
+                </div>
+              )}
+            </div>
 
           {/* Agudeza Visual y Refracción */}
           <div className="border rounded p-2 space-y-2">
@@ -257,8 +280,10 @@ export default function PrintContainer({
               </table>
             </div>
 
-            <div className="pt-2 border-t border-black space-y-1">
+            <div className="pt-2 border-t border-black space-y-1 text-[10.5px]">
+              {rxDxAuto && <div><strong>Diagnóstico:</strong> {rxDxAuto}</div>}
               <div><strong>Tipo de cristales:</strong> {recetaAnteojos.tipo_cristal}</div>
+              <div><strong>Nota óptica:</strong> Medir centros</div>
               {recetaAnteojos.observaciones && (
                 <div><strong>Indicaciones ópticas:</strong> {recetaAnteojos.observaciones}</div>
               )}
@@ -345,45 +370,91 @@ export default function PrintContainer({
 
       {/* 5. HOJA DE INDICACIONES */}
       {tipo === 'indicaciones' && indicacionesTexto && (
-        <div className="space-y-4 pt-2">
-          <div className="text-center font-black uppercase text-base border-b-2 pb-1">
+        <div className="space-y-2.5 pt-1">
+          <div className="text-center font-black uppercase text-sm border-b-2 pb-1">
             {indicacionesTexto.titulo}
           </div>
-          <div className="border border-black rounded-lg p-5 whitespace-pre-wrap font-sans text-xs leading-relaxed">
+          <div className="border border-black rounded-lg p-3.5 whitespace-pre-wrap font-sans text-[11px] leading-relaxed">
             {indicacionesTexto.contenido}
           </div>
         </div>
       )}
 
-            {/* Firma y sello legal al pie (Leyes 26.529, 25.326, 27.553) */}
-      <div className="mt-12 pt-4 border-t border-gray-300 flex items-end justify-between">
-        <div className="max-w-[60%] space-y-1 text-[9px] text-gray-600">
-          <div className="font-bold text-gray-800 uppercase flex items-center gap-1">
-            <span>Documento Clínico con Firma Electrónica</span>
-            <span>· Leyes 26.529 / 27.553</span>
+      {/* 6. TEXTO LIBRE EDITABLE (Última consulta / Autorizar OCT) */}
+      {tipo === 'texto_editable' && textoEditable && (
+        <div className="space-y-2.5 pt-1">
+          <div className="text-center font-black uppercase text-sm border-b-2 pb-1">
+            {textoEditable.titulo}
           </div>
-          {consulta?.signature_sha256 ? (
-            <div>
-              <div><strong>Firma SHA-256:</strong> <span className="font-mono">{consulta.signature_sha256}</span></div>
-              <div><strong>Fecha de Firma:</strong> {consulta.signed_at ? new Date(consulta.signed_at).toLocaleString('es-AR') : 'Registrada'}</div>
-            </div>
-          ) : (
-            <div>Documento emitido conforme a normas vigentes de ejercicio profesional.</div>
-          )}
-          <div className="text-[8px] text-gray-500">
-            La integridad de este instrumento puede verificarse en la sede médica mediante su identificador digital.
+          <div className="border border-black rounded-lg p-3.5 whitespace-pre-wrap font-sans text-[11px] leading-relaxed">
+            {textoEditable.contenido}
           </div>
         </div>
+      )}
 
-        <div className="text-center border-t border-black w-60 pt-1.5">
-          <div className="font-bold text-xs">
-            {consulta?.profesional_nombre || 'Firma y Sello Médico'}
+      {/* 7. RESUMEN HC CRONOLÓGICO */}
+      {tipo === 'resumen_hc' && (
+        <div className="space-y-2">
+          <div className="text-center font-black uppercase text-sm border-b-2 pb-1">
+            RESUMEN DE HISTORIA CLÍNICA
           </div>
-          <div className="text-[10px] text-gray-600">
-            {consulta?.profesional_matricula ? `M.P. ${consulta.profesional_matricula}` : 'M.P. / Especialista en Oftalmología'}
-          </div>
-          <div className="text-[9px] text-gray-500">Centro Oftalmológico de Alta Complejidad</div>
+          {sortedResumen.map(c => {
+            const show = (k: string) => !seccionesResumen || seccionesResumen[k] !== false
+            const motivos = (c.motivos_consulta?.length ? c.motivos_consulta : c.motivo_consulta ? [c.motivo_consulta] : []).join(', ')
+            const fmtRx = (eye?: any) => {
+              if (!eye || (!eye.esf && !eye.cil)) return ''
+              return [eye.esf || '', eye.cil ? `${eye.cil}×${eye.eje || ''}°` : '', eye.add ? `Add ${eye.add}` : ''].filter(Boolean).join(' ')
+            }
+            const avStr = show('av')
+              ? [
+                  c.agudeza_visual?.od?.sc || c.agudeza_visual?.oi?.sc ? `SC OD:${c.agudeza_visual?.od?.sc || '—'} OI:${c.agudeza_visual?.oi?.sc || '—'}` : '',
+                  c.agudeza_visual?.od?.cc || c.agudeza_visual?.oi?.cc ? `CC OD:${c.agudeza_visual?.od?.cc || '—'} OI:${c.agudeza_visual?.oi?.cc || '—'}` : ''
+                ].filter(Boolean).join(' · ')
+              : ''
+            const rxOd = fmtRx(c.refraccion?.od)
+            const rxOi = fmtRx(c.refraccion?.oi)
+            const rxStr = show('rx') && (rxOd || rxOi) ? `OD ${rxOd || '—'} | OI ${rxOi || '—'}` : ''
+            const armOd = c.arm_cicloplejia?.arm?.od
+            const armOi = c.arm_cicloplejia?.arm?.oi
+            const armStr = show('arm') && (armOd?.esf || armOd?.cil || armOi?.esf || armOi?.cil)
+              ? `OD ${armOd?.esf || ''} ${armOd?.cil ? `${armOd.cil}×${armOd.eje || ''}°` : ''} | OI ${armOi?.esf || ''} ${armOi?.cil ? `${armOi.cil}×${armOi.eje || ''}°` : ''}`.trim()
+              : ''
+            const kStr = show('k') && (c.queratometria?.od?.k1 || c.queratometria?.oi?.k1)
+              ? `OD ${c.queratometria?.od?.k1 || '—'}/${c.queratometria?.od?.k2 || '—'} | OI ${c.queratometria?.oi?.k1 || '—'}/${c.queratometria?.oi?.k2 || '—'}`
+              : ''
+            const pioStr = show('pio') && (c.presion_intraocular?.od?.aire || c.presion_intraocular?.od?.apl || c.presion_intraocular?.oi?.aire || c.presion_intraocular?.oi?.apl)
+              ? `OD ${c.presion_intraocular?.od?.apl || c.presion_intraocular?.od?.aire || '—'} | OI ${c.presion_intraocular?.oi?.apl || c.presion_intraocular?.oi?.aire || '—'} mmHg`
+              : ''
+            const bmcStr = show('bmc') ? (c.biomicroscopia?.modo === 'sep' ? [c.biomicroscopia.od ? `OD:${c.biomicroscopia.od}` : '', c.biomicroscopia.oi ? `OI:${c.biomicroscopia.oi}` : ''].filter(Boolean).join(' | ') : (c.biomicroscopia?.od || '')) : ''
+            const foStr = show('fo') ? (c.fondo_ojo?.modo === 'sep' ? [c.fondo_ojo.od ? `OD:${c.fondo_ojo.od}` : '', c.fondo_ojo.oi ? `OI:${c.fondo_ojo.oi}` : ''].filter(Boolean).join(' | ') : (c.fondo_ojo?.od || '')) : ''
+            const obsStr = show('obs') ? (c.observaciones_consulta || '') : ''
+            const dxStr = show('dx') ? (c.conducta?.dx_presuntivo || '') : ''
+            const condStr = show('conducta') ? (c.conducta?.plan_cx2 ? `OD: ${c.conducta.plan_cx || ''} | OI: ${c.conducta.plan_cx2}` : (c.conducta?.plan_cx || '')) : ''
+
+            const items: [string, string][] = [
+              ['AV', avStr], ['Rx', rxStr], ['ARM', armStr], ['K', kStr], ['PIO', pioStr],
+              ['BMC', bmcStr], ['FO', foStr], ['Obs', obsStr], ['Dx', dxStr], ['Conducta', condStr]
+            ].filter(([, v]) => Boolean(v && v.trim())) as [string, string][]
+
+            return (
+              <div key={c.id} className="border border-gray-400 rounded p-2 break-inside-avoid">
+                <div className="flex justify-between font-bold border-b border-gray-300 pb-0.5 mb-1 text-[10.5px]">
+                  <span>{c.fecha ? formatDateArg(c.fecha) : ''} — {motivos || 'Consulta'}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px]">
+                  {items.map(([lbl, val]) => (
+                    <div key={lbl}><strong>{lbl}:</strong> {val}</div>
+                  ))}
+                </div>
+              </div>
+            )
+          })}
         </div>
+      )}
+
+      {/* Pie compacto informativo */}
+      <div className="mt-6 pt-2 border-t border-gray-300 text-[9px] text-gray-600 text-center">
+        Resumen informativo — no reemplaza copia certificada de HCE
       </div>
       </div>
 
@@ -403,7 +474,7 @@ export default function PrintContainer({
             width: 100% !important;
             min-height: 100vh !important;
             margin: 0 !important;
-            padding: 12mm 15mm !important;
+            padding: 6mm 9mm !important;
             background: white !important;
             color: black !important;
             z-index: 999999 !important;
@@ -412,8 +483,8 @@ export default function PrintContainer({
             print-color-adjust: exact !important;
           }
           @page {
-            size: A4 portrait;
-            margin: 10mm;
+            size: A5 landscape;
+            margin: 8mm;
           }
         }
       `}</style>
