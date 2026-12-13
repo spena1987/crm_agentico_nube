@@ -170,3 +170,57 @@ def test_generar_pdf_pedidos_estudios_a5_multipage():
     assert pdf_bytes.startswith(b"%PDF-")
     # 2 pages -> ReportLab emits /Count 2
     assert b"/Count 2" in pdf_bytes
+
+
+def test_enviar_lote_estudios_whatsapp_import_and_template_fallback(monkeypatch):
+    import asyncio
+    from app import db as db_mod
+    from app import whatsapp as wa_mod
+    from app.services.whatsapp_cloud import client as wa_client_mod
+
+    monkeypatch.setattr(
+        svc_mod.HistoriaOftalmoService,
+        "generar_pdf_lote_estudios",
+        staticmethod(lambda lote_id: (
+            b"%PDF-1.4 test",
+            "orden_estudios_1234.pdf",
+            [{"id": "p1", "fecha": "2026-12-13", "estudio_nombre": "OCT", "ojo": "AO"}],
+            {"id": "pac-1", "nombre": "Juan Perez", "telefono": "5492614000000"},
+            {"nombre": "Dra. Test", "matricula": "1234"},
+        )),
+    )
+    monkeypatch.setattr(svc_mod, "supabase", _FakeSupabase({"pedidos_estudios_oftalmo": []}))
+    # Add update() support on _FakeQuery for this test
+    _FakeQuery.update = lambda self, *_a, **_kw: self
+
+    monkeypatch.setattr(db_mod, "check_patient_24h_window", lambda tel: {"is_open": False})
+    monkeypatch.setattr(db_mod, "get_or_create_conversacion", lambda pid: "conv-1")
+    monkeypatch.setattr(db_mod, "guardar_mensaje", lambda **kw: None)
+    monkeypatch.setattr(wa_client_mod, "get_whatsapp_estudios_credentials", lambda: ("phone-id-1", "token-1"))
+
+    called_templates = []
+
+    class _FakeWaClient:
+        def __init__(self, **kw):
+            pass
+
+        async def upload_media_bytes(self, *a, **kw):
+            return "media-123"
+
+        async def send_template(self, to_phone, template_name, language_code, components):
+            called_templates.append((template_name, len(components)))
+            if template_name == "entrega_estudio_oftalmologico_pdf":
+                raise RuntimeError("132001 Template name does not exist")
+            return {"wamid": "wamid-fallback-1"}
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(wa_client_mod, "WhatsAppCloudClient", _FakeWaClient)
+    monkeypatch.setattr(wa_mod.whatsapp_manager, "_safe_run_async", lambda coro: asyncio.run(coro))
+
+    res = svc_mod.HistoriaOftalmoService.enviar_lote_estudios_whatsapp("lote-1234")
+    assert res["success"] is True
+    assert res["mode"] == "template:comunicacion_asistencial_paciente_v1"
+    assert called_templates[0][0] == "entrega_estudio_oftalmologico_pdf"
+    assert called_templates[1][0] == "comunicacion_asistencial_paciente_v1"

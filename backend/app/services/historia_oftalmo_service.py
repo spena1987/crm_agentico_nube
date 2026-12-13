@@ -1461,7 +1461,7 @@ class HistoriaOftalmoService:
         from app.db import check_patient_24h_window, get_or_create_conversacion, guardar_mensaje, normalize_phone_number
         from app.services.whatsapp_cloud.client import WhatsAppCloudClient, get_whatsapp_estudios_credentials
         from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
-        from app.services.whatsapp_service import whatsapp_manager
+        from app.whatsapp import whatsapp_manager
 
         try:
             pdf_bytes, pdf_filename, lote_rows, paciente, prof_dict = HistoriaOftalmoService.generar_pdf_lote_estudios(lote_id)
@@ -1486,7 +1486,8 @@ class HistoriaOftalmoService:
         estudios_nombres = [str(r.get("estudio_nombre") or r.get("titulo") or "Estudio") for r in lote_rows]
         resumen_est = ", ".join(estudios_nombres)[:120]
         fecha_txt = str(lote_rows[0].get("fecha") or date.today())[:10]
-        tpl_name = os.getenv("WHATSAPP_ESTUDIOS_TEMPLATE_NAME", "estudios_medicos_entrega_v1")
+        tpl_name = os.getenv("WHATSAPP_ESTUDIOS_TEMPLATE_NAME", "entrega_estudio_oftalmologico_pdf")
+        practica_param = f"Órdenes de estudios ({fecha_txt}): {resumen_est}"[:120]
 
         ventana_abierta = False
         try:
@@ -1518,13 +1519,31 @@ class HistoriaOftalmoService:
                         "type": "body",
                         "parameters": [
                             {"type": "text", "text": pac_nombre[:60]},
-                            {"type": "text", "text": resumen_est[:120]},
-                            {"type": "text", "text": fecha_txt},
+                            {"type": "text", "text": practica_param},
                         ],
                     },
                 ]
-                tpl_res = await client.send_template(to_phone=norm_meta_phone, template_name=tpl_name, language_code="es_AR", components=comps)
-                return {"mode": f"template:{tpl_name}", "wamid": tpl_res.get("wamid")}
+                try:
+                    tpl_res = await client.send_template(to_phone=norm_meta_phone, template_name=tpl_name, language_code="es_AR", components=comps)
+                    return {"mode": f"template:{tpl_name}", "wamid": tpl_res.get("wamid")}
+                except Exception as tpl_err:
+                    logger.warning(f"Plantilla '{tpl_name}' falló en Meta ({tpl_err}). Activando fallback asistencial...")
+                    aviso_fb = f"Tiene disponibles sus órdenes de estudios oftalmológicos ({fecha_txt}): {resumen_est}."[:400]
+                    fb_res = await client.send_template(
+                        to_phone=norm_meta_phone,
+                        template_name="comunicacion_asistencial_paciente_v1",
+                        language_code="es_AR",
+                        components=[
+                            {
+                                "type": "body",
+                                "parameters": [
+                                    {"type": "text", "text": pac_nombre[:60]},
+                                    {"type": "text", "text": aviso_fb},
+                                ],
+                            }
+                        ],
+                    )
+                    return {"mode": "template:comunicacion_asistencial_paciente_v1", "wamid": fb_res.get("wamid")}
             finally:
                 await client.close()
 
