@@ -95,6 +95,35 @@ function CompactClinicalInput({
   )
 }
 
+function AutoTextarea({
+  value,
+  onChange,
+  minRows = 1,
+  className = '',
+  style,
+  ...rest
+}: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { minRows?: number }) {
+  const ref = useRef<HTMLTextAreaElement | null>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${el.scrollHeight}px`
+  }, [value])
+
+  return (
+    <textarea
+      ref={ref}
+      rows={minRows}
+      value={value}
+      onChange={onChange}
+      style={{ overflow: 'hidden', ...style }}
+      className={`resize-none ${className}`}
+      {...rest}
+    />
+  )
+}
+
 export default function FormConsulta({
   consulta,
   consultaPrevia,
@@ -702,13 +731,43 @@ export default function FormConsulta({
 
       {/* Barra de Carga Rápida (en DRAFT o dentro de ventana de gracia) */}
       {!isReadOnly && (
-        <div className={`bg-white border border-[#bfe0e3] rounded-lg p-2.5 shadow-xs space-y-2 ${faltaMotivoObligatorio ? 'opacity-60' : ''}`}>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-black uppercase text-[#0e7c86]">
-              <Zap className="w-3.5 h-3.5" />
-              <span>Carga rápida</span>
-            </div>
-            <div ref={addCuadroRef} className="flex flex-wrap items-center gap-1.5 relative">
+        <div className={`bg-white border border-[#bfe0e3] rounded-lg p-2.5 shadow-xs space-y-1.5 ${faltaMotivoObligatorio ? 'opacity-60' : ''}`}>
+          <div ref={addCuadroRef} className="flex flex-wrap items-center justify-between gap-2 relative">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-black uppercase text-[#0e7c86] mr-1">
+                <Zap className="w-3.5 h-3.5" />
+                <span>Carga rápida</span>
+              </div>
+              <button
+                type="button"
+                disabled={faltaMotivoObligatorio}
+                onClick={() => aplicarQuickEntry(qeText, true)}
+                className="px-2.5 py-1 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-[11px] font-bold disabled:opacity-50"
+              >
+                Cargar (Ctrl+Enter)
+              </button>
+              <button
+                type="button"
+                disabled={faltaMotivoObligatorio}
+                onClick={toggleDictado}
+                className={`px-2 py-1 rounded text-[11px] font-bold border flex items-center justify-center gap-1 disabled:opacity-50 ${
+                  dictOn
+                    ? 'bg-red-600 text-white border-red-600 animate-pulse'
+                    : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
+                }`}
+              >
+                {dictOn ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
+                {dictOn ? 'Detener' : 'Dictar'}
+              </button>
+              <button
+                type="button"
+                disabled={!qeText.trim() || iaLoading}
+                onClick={handleResumirConIA}
+                className="px-2 py-1 rounded text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50"
+                title="Resumir dictado con IA y prellenar borrador"
+              >
+                {iaLoading ? 'IA...' : 'IA'}
+              </button>
               <button
                 type="button"
                 disabled={faltaMotivoObligatorio}
@@ -728,76 +787,40 @@ export default function FormConsulta({
                 <PlusCircle className="w-3.5 h-3.5" />
                 Agregar cuadro clínico
               </button>
-              {addCuadroOpen && (
-                <div className="absolute right-0 top-full mt-1 z-50 w-64 bg-white border border-[#dde6ec] rounded-lg shadow-xl p-1.5 max-h-72 overflow-y-auto">
-                  {CUADROS_CLINICOS_META.filter(m => !m.siempreVisible && !isCuadroVisible(m.key)).map(m => (
-                    <button
-                      key={m.key}
-                      type="button"
-                      onClick={() => handleAgregarCuadro(m.key)}
-                      className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-[#e7f4f5] hover:text-[#0a636b] rounded font-medium"
-                    >
-                      + {m.label}
-                    </button>
-                  ))}
-                  {CUADROS_CLINICOS_META.every(m => m.siempreVisible || isCuadroVisible(m.key)) && (
-                    <div className="px-2.5 py-2 text-[11px] text-slate-400">Todos los cuadros ya están visibles</div>
-                  )}
-                </div>
-              )}
             </div>
+            {addCuadroOpen && (
+              <div className="absolute right-0 top-full mt-1 z-50 w-64 bg-white border border-[#dde6ec] rounded-lg shadow-xl p-1.5 max-h-72 overflow-y-auto">
+                {CUADROS_CLINICOS_META.filter(m => !m.siempreVisible && !isCuadroVisible(m.key)).map(m => (
+                  <button
+                    key={m.key}
+                    type="button"
+                    onClick={() => handleAgregarCuadro(m.key)}
+                    className="w-full text-left px-2.5 py-1.5 text-xs hover:bg-[#e7f4f5] hover:text-[#0a636b] rounded font-medium"
+                  >
+                    + {m.label}
+                  </button>
+                ))}
+                {CUADROS_CLINICOS_META.every(m => m.siempreVisible || isCuadroVisible(m.key)) && (
+                  <div className="px-2.5 py-2 text-[11px] text-slate-400">Todos los cuadros ya están visibles</div>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="flex flex-col sm:flex-row gap-2">
-            <textarea
-              rows={2}
-              disabled={faltaMotivoObligatorio}
-              value={qeText + (dictInterim ? ` ${dictInterim}` : '')}
-              onChange={e => setQeText(e.target.value)}
-              onKeyDown={e => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                  e.preventDefault()
-                  aplicarQuickEntry(qeText, true)
-                }
-              }}
-              placeholder={faltaMotivoObligatorio ? 'Elegí primero un motivo de consulta para habilitar la carga rápida...' : 'Escribí o dictá valores de AV, Rx, ARM, K, PIO, Paq, BMC, FO, Dx o indicaciones...'}
-              className="flex-1 border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none resize-y disabled:bg-slate-50"
-            />
-            <div className="flex sm:flex-col gap-1.5 sm:w-40 flex-shrink-0">
-              <button
-                type="button"
-                disabled={faltaMotivoObligatorio}
-                onClick={() => aplicarQuickEntry(qeText, true)}
-                className="flex-1 px-2.5 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold disabled:opacity-50"
-              >
-                Cargar (Ctrl+Enter)
-              </button>
-              <div className="flex gap-1">
-                <button
-                  type="button"
-                  disabled={faltaMotivoObligatorio}
-                  onClick={toggleDictado}
-                  className={`flex-1 px-2 py-1 rounded text-[11px] font-bold border flex items-center justify-center gap-1 disabled:opacity-50 ${
-                    dictOn
-                      ? 'bg-red-600 text-white border-red-600 animate-pulse'
-                      : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
-                  }`}
-                >
-                  {dictOn ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3" />}
-                  {dictOn ? 'Detener' : 'Dictar'}
-                </button>
-                <button
-                  type="button"
-                  disabled={!qeText.trim() || iaLoading}
-                  onClick={handleResumirConIA}
-                  className="px-2 py-1 rounded text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50"
-                  title="Resumir dictado con IA y prellenar borrador"
-                >
-                  {iaLoading ? 'IA...' : 'IA'}
-                </button>
-              </div>
-            </div>
-          </div>
+          <AutoTextarea
+            minRows={1}
+            disabled={faltaMotivoObligatorio}
+            value={qeText + (dictInterim ? ` ${dictInterim}` : '')}
+            onChange={e => setQeText(e.target.value)}
+            onKeyDown={e => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault()
+                aplicarQuickEntry(qeText, true)
+              }
+            }}
+            placeholder={faltaMotivoObligatorio ? 'Elegí primero un motivo de consulta para habilitar la carga rápida...' : 'Escribí o dictá valores de AV, Rx, ARM, K, PIO, Paq, BMC, FO, Dx o indicaciones...'}
+            className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none disabled:bg-slate-50"
+          />
 
           {(qeChips.length > 0 || qeWarnings.length > 0) && (
             <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
@@ -939,14 +962,13 @@ export default function FormConsulta({
             <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">
               Observaciones
             </label>
-            <textarea
-              ref={obsConsultaRef}
-              rows={1}
+            <AutoTextarea
+              minRows={1}
               placeholder="anotaciones clínicas, síntomas referidos o evolución de hoy (se amplía dinámicamente)..."
               value={consulta.observaciones_consulta || ''}
               onChange={e => onChange({ observaciones_consulta: e.target.value })}
-              className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none transition-all duration-150 leading-relaxed resize-y overflow-y-auto"
-              style={{ minHeight: '28px', maxHeight: '130px' }}
+              className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
+              style={{ minHeight: '28px' }}
             />
           </div>
         </div>
@@ -1624,8 +1646,8 @@ export default function FormConsulta({
           {modoBmc === 'ao' ? (
             <div className="mb-2">
               <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Ambos Ojos (AO)</label>
-              <textarea
-                rows={2}
+              <AutoTextarea
+                minRows={2}
                 value={consulta.biomicroscopia?.od || ''}
                 onChange={e => {
                   const val = e.target.value
@@ -1638,27 +1660,27 @@ export default function FormConsulta({
                     }
                   }))
                 }}
-                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none resize-y"
+                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
               />
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2 mb-2">
               <div>
                 <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">OD</label>
-                <textarea
-                  rows={2}
+                <AutoTextarea
+                  minRows={2}
                   value={consulta.biomicroscopia?.od || ''}
                   onChange={e => updateNested('biomicroscopia', 'od', e.target.value)}
-                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none resize-y"
+                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
                 />
               </div>
               <div>
                 <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">OI</label>
-                <textarea
-                  rows={2}
+                <AutoTextarea
+                  minRows={2}
                   value={consulta.biomicroscopia?.oi || ''}
                   onChange={e => updateNested('biomicroscopia', 'oi', e.target.value)}
-                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none resize-y"
+                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
                 />
               </div>
             </div>
@@ -1728,8 +1750,8 @@ export default function FormConsulta({
           {modoFo === 'ao' ? (
             <div>
               <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Ambos Ojos (AO)</label>
-              <textarea
-                rows={3}
+              <AutoTextarea
+                minRows={2}
                 value={consulta.fondo_ojo?.od || ''}
                 onChange={e => {
                   const val = e.target.value
@@ -1742,27 +1764,27 @@ export default function FormConsulta({
                     }
                   }))
                 }}
-                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none resize-y"
+                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
               />
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">OD</label>
-                <textarea
-                  rows={3}
+                <AutoTextarea
+                  minRows={2}
                   value={consulta.fondo_ojo?.od || ''}
                   onChange={e => updateNested('fondo_ojo', 'od', e.target.value)}
-                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none resize-y"
+                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
                 />
               </div>
               <div>
                 <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">OI</label>
-                <textarea
-                  rows={3}
+                <AutoTextarea
+                  minRows={2}
                   value={consulta.fondo_ojo?.oi || ''}
                   onChange={e => updateNested('fondo_ojo', 'oi', e.target.value)}
-                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none resize-y"
+                  className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
                 />
               </div>
             </div>
@@ -2089,14 +2111,13 @@ export default function FormConsulta({
           <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
             <div className="md:col-span-8">
               <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Indicaciones (auto-expansible)</label>
-              <textarea
-                ref={indicacionesRef}
-                rows={2}
+              <AutoTextarea
+                minRows={2}
                 placeholder="Olopatadina + lubricación. Explico NO FROTAR (se amplía automáticamente)..."
                 value={consulta.indicaciones_texto || ''}
                 onChange={e => onChange({ indicaciones_texto: e.target.value })}
-                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none transition-all duration-150 leading-relaxed resize-y overflow-y-auto"
-                style={{ minHeight: '36px', maxHeight: '140px' }}
+                className="w-full border border-[#dde6ec] rounded px-2 py-1 text-xs focus:border-[#0e7c86] outline-none leading-relaxed"
+                style={{ minHeight: '36px' }}
               />
             </div>
             <div className="md:col-span-4">

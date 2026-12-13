@@ -549,10 +549,15 @@ export default function ModalHistoriaClinica({
 
   const handleEliminarConsulta = async (consultaId: string) => {
     try {
-      await fetch(`${BACKEND_URL}/api/oftalmo/consultas/${consultaId}`, {
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/consultas/${consultaId}`, {
         method: 'DELETE',
         headers: await getAuthHeaders()
       })
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        alert(errData?.detail || 'No se pudo eliminar el borrador de consulta.')
+        return
+      }
       const filtered = consultas.filter(c => c.id !== consultaId)
       setConsultas(filtered)
       if (consultaActivaId === consultaId) {
@@ -560,6 +565,7 @@ export default function ModalHistoriaClinica({
       }
     } catch (err) {
       console.error('Error eliminando consulta:', err)
+      alert('Error de red al intentar eliminar el borrador de consulta.')
     }
   }
 
