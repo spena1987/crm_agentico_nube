@@ -98,6 +98,7 @@ export default function ModalDetalleCirugiaEnVivo({
     lente_vencimiento: '',
     tipo_anestesia: 'Tópica + Sedación',
     observaciones: '',
+    descripcion_cirugia: '',
     observaciones_intraoperatorias: ''
   })
   const [guardandoProg, setGuardandoProg] = useState(false)
@@ -105,6 +106,7 @@ export default function ModalDetalleCirugiaEnVivo({
   const [modelosLio, setModelosLio] = useState<any[]>([])
   const [guardandoNotasIntra, setGuardandoNotasIntra] = useState(false)
   const [mensajeExitoNotasIntra, setMensajeExitoNotasIntra] = useState<string | null>(null)
+  const [cargandoPlantillaDesc, setCargandoPlantillaDesc] = useState(false)
   const ultimoTurnoIdRef = useRef<string | null>(null)
 
   // Sincronizar datos al abrir o cambiar turno (protegido contra sobreescritura reactiva destructiva)
@@ -146,6 +148,7 @@ export default function ModalDetalleCirugiaEnVivo({
           lente_vencimiento: turno.lente_vencimiento || '',
           tipo_anestesia: turno.tipo_anestesia || 'Tópica + Sedación',
           observaciones: turno.observaciones || '',
+          descripcion_cirugia: turno.descripcion_cirugia || '',
           observaciones_intraoperatorias: turno.observaciones_intraoperatorias || ''
         })
       }
@@ -350,27 +353,37 @@ export default function ModalDetalleCirugiaEnVivo({
     }
   }
 
-  // Guardado dedicado e independiente de Notas Intraoperatorias
-  const handleGuardarNotasIntraoperatorias = async (notas: string) => {
+  // Guardado dedicado e independiente de Protocolo Intraoperatorio (Descripción + Hallazgos)
+  const handleGuardarNotasIntraoperatorias = async (notas: string, descripcionCirugia?: string) => {
     try {
       setGuardandoNotasIntra(true)
       setMensajeExitoNotasIntra(null)
+      const bodyPayload: Record<string, any> = { observaciones_intraoperatorias: notas }
+      if (descripcionCirugia !== undefined) {
+        bodyPayload.descripcion_cirugia = descripcionCirugia
+      }
       const res = await apiFetch(`/api/turnos-quirofano/${turnoLocal.id}/notas-intraoperatorias`, {
         method: 'PUT',
-        body: JSON.stringify({ observaciones_intraoperatorias: notas })
+        body: JSON.stringify(bodyPayload)
       })
       const data = await res.json()
       if (res.ok && data.success) {
-        setMensajeExitoNotasIntra('Notas intraoperatorias guardadas.')
+        setMensajeExitoNotasIntra('Protocolo intraoperatorio guardado.')
+        const descFinal = descripcionCirugia !== undefined ? descripcionCirugia : (formData.descripcion_cirugia || '')
         const turnoCompleto = {
           ...turnoLocal,
           ...data.turno,
           pacientes: data.turno?.pacientes || turnoLocal?.pacientes,
           quirofanos: data.turno?.quirofanos || turnoLocal?.quirofanos,
-          observaciones_intraoperatorias: notas
+          observaciones_intraoperatorias: notas,
+          descripcion_cirugia: descFinal,
         }
         setTurnoLocal(turnoCompleto)
-        setFormData((prev: any) => ({ ...prev, observaciones_intraoperatorias: notas }))
+        setFormData((prev: any) => ({
+          ...prev,
+          observaciones_intraoperatorias: notas,
+          descripcion_cirugia: descFinal,
+        }))
         if (onTurnoGuardado) onTurnoGuardado(turnoCompleto)
         setTimeout(() => setMensajeExitoNotasIntra(null), 3500)
         return true
@@ -384,6 +397,31 @@ export default function ModalDetalleCirugiaEnVivo({
       return false
     } finally {
       setGuardandoNotasIntra(false)
+    }
+  }
+
+  const handleCargarPlantillaDescripcion = async () => {
+    if ((formData.descripcion_cirugia || '').trim()) {
+      const ok = window.confirm('Ya existe una descripción cargada. ¿Desea reemplazarla con la plantilla del nomenclador?')
+      if (!ok) return
+    }
+    try {
+      setCargandoPlantillaDesc(true)
+      const params = new URLSearchParams()
+      if (turnoLocal?.practica_codigo) params.set('practica_codigo', turnoLocal.practica_codigo)
+      if (turnoLocal?.practica_nombre) params.set('practica_nombre', turnoLocal.practica_nombre)
+      const res = await apiFetch(`/api/nomenclador/descripcion-cirugia/resolver?${params.toString()}`)
+      const data = await res.json()
+      if (res.ok && data.encontrada && data.contenido) {
+        setFormData((prev: any) => ({ ...prev, descripcion_cirugia: data.contenido }))
+      } else {
+        alert('No hay una plantilla de descripción quirúrgica asociada a esta práctica en el nomenclador.')
+      }
+    } catch (err: any) {
+      console.error('Error cargando plantilla de descripción quirúrgica:', err)
+      alert('No se pudo consultar la plantilla del nomenclador.')
+    } finally {
+      setCargandoPlantillaDesc(false)
     }
   }
 
@@ -512,6 +550,8 @@ export default function ModalDetalleCirugiaEnVivo({
               onGuardarNotasIntra={handleGuardarNotasIntraoperatorias}
               guardandoNotasIntra={guardandoNotasIntra}
               mensajeExitoNotasIntra={mensajeExitoNotasIntra}
+              onCargarPlantillaDescripcion={handleCargarPlantillaDescripcion}
+              cargandoPlantillaDesc={cargandoPlantillaDesc}
             />
           )}
 

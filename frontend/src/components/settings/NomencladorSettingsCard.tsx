@@ -132,6 +132,7 @@ interface CrmPracticaConfigurada {
   plantilla_indicacion_id?: string | null
   geclisa_pim_id_default?: number | null
   indicaciones_reglas_cirujano?: Record<string, any> | null
+  descripcion_cirugia_plantilla_id?: string | null
   activo: boolean
   created_at: string
 }
@@ -186,7 +187,7 @@ interface PracticaRelacionadaItem {
 }
 
 export default function NomencladorSettingsCard() {
-  const [activeMainTab, setActiveMainTab] = useState<'catalogo' | 'preparaciones' | 'consentimientos' | 'indicaciones'>('catalogo')
+  const [activeMainTab, setActiveMainTab] = useState<'catalogo' | 'preparaciones' | 'consentimientos' | 'indicaciones' | 'descripciones'>('catalogo')
 
   const [tiposGeclisa, setTiposGeclisa] = useState<GeclisaTipoNomenclador[]>([])
   const [selectedNomId, setSelectedNomId] = useState<number | ''>('')
@@ -201,6 +202,14 @@ export default function NomencladorSettingsCard() {
 
   const [plantillasPrep, setPlantillasPrep] = useState<PlantillaPreparacion[]>([])
   const [plantillasConsent, setPlantillasConsent] = useState<PlantillaConsentimiento[]>([])
+  const [plantillasDescCirugia, setPlantillasDescCirugia] = useState<Array<{ id: string; nombre: string; contenido: string; codigos_asociados?: string[] }>>([])
+  const [selectedDescId, setSelectedDescId] = useState<string | null>(null)
+  const [descForm, setDescForm] = useState<{ id: string; nombre: string; contenido: string }>({ id: '', nombre: '', contenido: '' })
+  const [descSearch, setDescSearch] = useState('')
+  const [descCodSearch, setDescCodSearch] = useState('')
+  const [descCodigosSel, setDescCodigosSel] = useState<string[]>([])
+  const [savingDesc, setSavingDesc] = useState(false)
+  const [savingDescCodigos, setSavingDescCodigos] = useState(false)
   const [loadingPlantillas, setLoadingPlantillas] = useState(false)
 
   const [isModalOpen, setIsModalOpen] = useState(false)
@@ -316,7 +325,8 @@ export default function NomencladorSettingsCard() {
     plantilla_indicacion_id: '',
     modalidad_lateralidad_defecto: 'unilateral' as 'unilateral' | 'bilateral_escalonada' | 'bilateral_simultanea',
     ojo_defecto: 'OD' as 'OD' | 'OI' | 'AO',
-    duracion_estimada_minutos: 20
+    duracion_estimada_minutos: 20,
+    descripcion_cirugia_plantilla_id: ''
   })
 
   const [isPrepModalOpen, setIsPrepModalOpen] = useState(false)
@@ -498,9 +508,10 @@ export default function NomencladorSettingsCard() {
   const loadBibliotecas = async () => {
     try {
       setLoadingPlantillas(true)
-      const [resPrep, resConsent] = await Promise.all([
+      const [resPrep, resConsent, resDesc] = await Promise.all([
         fetch(`${API_BASE_URL}/api/nomenclador/plantillas/preparaciones`),
-        fetch(`${API_BASE_URL}/api/nomenclador/plantillas/consentimientos`)
+        fetch(`${API_BASE_URL}/api/nomenclador/plantillas/consentimientos`),
+        fetch(`${API_BASE_URL}/api/nomenclador/plantillas-descripcion-cirugia`)
       ])
       if (resPrep.ok) {
         const dataPrep = await resPrep.json()
@@ -509,6 +520,10 @@ export default function NomencladorSettingsCard() {
       if (resConsent.ok) {
         const dataConsent = await resConsent.json()
         setPlantillasConsent(dataConsent.plantillas || [])
+      }
+      if (resDesc.ok) {
+        const dataDesc = await resDesc.json()
+        setPlantillasDescCirugia(dataDesc.plantillas || [])
       }
     } catch (err) {
       console.error('Error al cargar bibliotecas maestras:', err)
@@ -990,7 +1005,8 @@ export default function NomencladorSettingsCard() {
       plantilla_indicacion_id: crmMatch?.plantilla_indicacion_id || '',
       modalidad_lateralidad_defecto: 'unilateral' as 'unilateral' | 'bilateral_escalonada' | 'bilateral_simultanea',
       ojo_defecto: 'OD' as 'OD' | 'OI' | 'AO',
-      duracion_estimada_minutos: 20
+      duracion_estimada_minutos: 20,
+      descripcion_cirugia_plantilla_id: crmMatch?.descripcion_cirugia_plantilla_id || ''
     })
     if (item.crm_practica_id) {
       loadHistorialAranceles(item.crm_practica_id)
@@ -1043,7 +1059,8 @@ export default function NomencladorSettingsCard() {
       plantilla_indicacion_id: '',
       modalidad_lateralidad_defecto: 'unilateral' as 'unilateral' | 'bilateral_escalonada' | 'bilateral_simultanea',
       ojo_defecto: 'OD' as 'OD' | 'OI' | 'AO',
-      duracion_estimada_minutos: 20
+      duracion_estimada_minutos: 20,
+      descripcion_cirugia_plantilla_id: ''
     })
     setHistorialAranceles([])
     setPracticasRelacionadas([])
@@ -1092,7 +1109,8 @@ export default function NomencladorSettingsCard() {
       habilitar_indicaciones: item.habilitar_indicaciones ?? false,
       modo_indicaciones: (item.plantilla_indicacion_id ? 'crm' : 'geclisa') as 'geclisa' | 'crm',
       geclisa_pim_id_default: item.geclisa_pim_id_default || null,
-      plantilla_indicacion_id: item.plantilla_indicacion_id || ''
+      plantilla_indicacion_id: item.plantilla_indicacion_id || '',
+      descripcion_cirugia_plantilla_id: item.descripcion_cirugia_plantilla_id || ''
     })
     loadHistorialAranceles(item.id)
     loadPracticasRelacionadas(item.id)
@@ -1166,7 +1184,8 @@ export default function NomencladorSettingsCard() {
         geclisa_pim_id_default:
           formData.habilitar_indicaciones && formData.modo_indicaciones === 'geclisa'
             ? formData.geclisa_pim_id_default ? Number(formData.geclisa_pim_id_default) : null
-            : null
+            : null,
+        descripcion_cirugia_plantilla_id: formData.descripcion_cirugia_plantilla_id || null
       }
 
       const res = await fetch(`${API_BASE_URL}/api/nomenclador/guardar-practica-integral`, {
@@ -1589,6 +1608,18 @@ export default function NomencladorSettingsCard() {
           >
             <PenTool size={16} />
             Biblioteca de Consentimientos ({plantillasConsent.length})
+          </button>
+
+          <button
+            onClick={() => setActiveMainTab('descripciones')}
+            className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition ${
+              activeMainTab === 'descripciones'
+                ? 'bg-sky-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <FileText size={16} />
+            Descripciones Quirúrgicas ({plantillasDescCirugia.length})
           </button>
         </div>
 
@@ -2026,6 +2057,316 @@ export default function NomencladorSettingsCard() {
       {/* ==================================================================== */}
       {/* VISTA 2: BIBLIOTECA DE PREPARACIONES MAESTRAS */}
       {/* ==================================================================== */}
+      {activeMainTab === 'descripciones' && (() => {
+        const plantillasFiltradas = plantillasDescCirugia.filter((pl) =>
+          !descSearch.trim() ||
+          pl.nombre.toLowerCase().includes(descSearch.trim().toLowerCase()) ||
+          pl.contenido.toLowerCase().includes(descSearch.trim().toLowerCase())
+        )
+        const codigosUnicosMap = new Map<string, { codigo: string; nombre: string; plantillaId: string | null }>()
+        crmPracticas.forEach((p) => {
+          const cod = (p.codigo || '').trim().toUpperCase()
+          if (!cod) return
+          if (!codigosUnicosMap.has(cod)) {
+            codigosUnicosMap.set(cod, {
+              codigo: cod,
+              nombre: p.nombre,
+              plantillaId: p.descripcion_cirugia_plantilla_id || null
+            })
+          } else if (!codigosUnicosMap.get(cod)!.plantillaId && p.descripcion_cirugia_plantilla_id) {
+            codigosUnicosMap.get(cod)!.plantillaId = p.descripcion_cirugia_plantilla_id
+          }
+        })
+        const codigosUnicos = Array.from(codigosUnicosMap.values())
+          .filter((item) =>
+            !descCodSearch.trim() ||
+            item.codigo.toLowerCase().includes(descCodSearch.trim().toLowerCase()) ||
+            item.nombre.toLowerCase().includes(descCodSearch.trim().toLowerCase())
+          )
+          .sort((a, b) => a.codigo.localeCompare(b.codigo))
+
+        const handleSelectDesc = (pl: { id: string; nombre: string; contenido: string; codigos_asociados?: string[] }) => {
+          setSelectedDescId(pl.id)
+          setDescForm({ id: pl.id, nombre: pl.nombre, contenido: pl.contenido })
+          setDescCodigosSel(pl.codigos_asociados || [])
+        }
+
+        const handleNewDesc = () => {
+          setSelectedDescId('__new__')
+          setDescForm({ id: '', nombre: '', contenido: '' })
+          setDescCodigosSel([])
+        }
+
+        const handleSaveDesc = async () => {
+          if (!descForm.nombre.trim() || !descForm.contenido.trim()) {
+            alert('El nombre y la descripción quirúrgica son obligatorios.')
+            return
+          }
+          try {
+            setSavingDesc(true)
+            const isEdit = Boolean(descForm.id)
+            const url = isEdit
+              ? `${API_BASE_URL}/api/nomenclador/plantillas-descripcion-cirugia/${descForm.id}`
+              : `${API_BASE_URL}/api/nomenclador/plantillas-descripcion-cirugia`
+            const res = await fetch(url, {
+              method: isEdit ? 'PUT' : 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ nombre: descForm.nombre.trim(), contenido: descForm.contenido.trim() })
+            })
+            const data = await res.json()
+            if (!res.ok || !data.success) throw new Error(data.detail || 'Error al guardar plantilla')
+            await loadBibliotecas()
+            if (data.plantilla?.id) {
+              setSelectedDescId(data.plantilla.id)
+              setDescForm({ id: data.plantilla.id, nombre: data.plantilla.nombre, contenido: data.plantilla.contenido })
+            }
+          } catch (err: any) {
+            alert(err?.message || 'Error guardando descripción quirúrgica')
+          } finally {
+            setSavingDesc(false)
+          }
+        }
+
+        const handleDeleteDesc = async (id: string) => {
+          if (!window.confirm('¿Eliminar esta plantilla de descripción quirúrgica? Los códigos asociados quedarán sin plantilla.')) return
+          try {
+            const res = await fetch(`${API_BASE_URL}/api/nomenclador/plantillas-descripcion-cirugia/${id}`, { method: 'DELETE' })
+            if (res.ok) {
+              if (selectedDescId === id) {
+                setSelectedDescId(null)
+                setDescForm({ id: '', nombre: '', contenido: '' })
+                setDescCodigosSel([])
+              }
+              await Promise.all([loadBibliotecas(), loadCatalogoCrm()])
+            }
+          } catch {
+            alert('Error eliminando plantilla')
+          }
+        }
+
+        const handleSaveCodigos = async () => {
+          if (!descForm.id) return
+          try {
+            setSavingDescCodigos(true)
+            const res = await fetch(`${API_BASE_URL}/api/nomenclador/plantillas-descripcion-cirugia/${descForm.id}/codigos`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ codigos: descCodigosSel })
+            })
+            const data = await res.json()
+            if (!res.ok || !data.success) throw new Error(data.detail || 'Error al asociar códigos')
+            await Promise.all([loadBibliotecas(), loadCatalogoCrm()])
+            alert(`Asociación guardada (${data.actualizados || 0} vinculaciones actualizadas, ${data.desvinculados || 0} desvinculadas).`)
+          } catch (err: any) {
+            alert(err?.message || 'Error asociando códigos del nomenclador')
+          } finally {
+            setSavingDescCodigos(false)
+          }
+        }
+
+        return (
+          <div className="p-6 bg-[var(--card)] border border-[var(--border)] rounded-2xl shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <FileText className="text-sky-600" size={18} />
+                  Descripciones Quirúrgicas Estándar ({plantillasDescCirugia.length})
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Configurá la técnica estándar una sola vez y asociala a códigos del nomenclador (aplica a ARS y USD) para auto-completar nuevos turnos.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleNewDesc}
+                className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1.5 shadow-sm cursor-pointer"
+              >
+                <Plus size={14} /> Nueva Plantilla
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Lista izquierda */}
+              <div className="lg:col-span-4 space-y-2">
+                <div className="relative">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={descSearch}
+                    onChange={(e) => setDescSearch(e.target.value)}
+                    placeholder="Buscar plantilla..."
+                    className="w-full pl-8 pr-3 py-2 text-xs rounded-xl border border-[var(--border)] bg-[var(--background)] outline-none focus:ring-2 focus:ring-sky-500"
+                  />
+                </div>
+                <div className="max-h-[460px] overflow-y-auto space-y-1.5 pr-1">
+                  {plantillasFiltradas.map((pl) => {
+                    const active = selectedDescId === pl.id
+                    const countCod = pl.codigos_asociados?.length || 0
+                    return (
+                      <div
+                        key={pl.id}
+                        onClick={() => handleSelectDesc(pl)}
+                        className={`p-3 rounded-xl border cursor-pointer transition text-xs ${
+                          active
+                            ? 'border-sky-500 bg-sky-50/70 dark:bg-sky-950/30'
+                            : 'border-[var(--border)] hover:border-sky-300 bg-slate-50/50 dark:bg-slate-900/30'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-bold text-slate-900 dark:text-slate-100 leading-tight">{pl.nombre}</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${countCod > 0 ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'}`}>
+                            {countCod} cód.
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 line-clamp-2 mt-1 whitespace-pre-line">{pl.contenido}</p>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Editor + Asociación de Códigos */}
+              <div className="lg:col-span-8 space-y-4">
+                {!selectedDescId ? (
+                  <div className="p-8 text-center border border-dashed border-[var(--border)] rounded-2xl text-xs text-slate-400">
+                    Seleccioná una descripción quirúrgica de la lista o creá una nueva para editar su contenido y asociar códigos del nomenclador.
+                  </div>
+                ) : (
+                  <div className="p-4 border border-[var(--border)] rounded-2xl bg-slate-50/40 dark:bg-slate-900/30 space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                        {descForm.id ? 'Editar Plantilla' : 'Nueva Plantilla'}
+                      </span>
+                      {descForm.id && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteDesc(descForm.id)}
+                          className="px-2.5 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-lg flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 size={12} /> Eliminar
+                        </button>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-500 block mb-1">Nombre de la Práctica / Plantilla</label>
+                      <input
+                        type="text"
+                        value={descForm.nombre}
+                        onChange={(e) => setDescForm({ ...descForm, nombre: e.target.value })}
+                        placeholder="ej: CATARATA CON LIO PLEGABLE"
+                        className="w-full p-2.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--background)] font-semibold outline-none focus:ring-2 focus:ring-sky-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-500 block mb-1">Descripción Estándar de la Cirugía</label>
+                      <textarea
+                        rows={8}
+                        value={descForm.contenido}
+                        onChange={(e) => setDescForm({ ...descForm, contenido: e.target.value })}
+                        placeholder="Pasos quirúrgicos estándar..."
+                        className="w-full p-3 text-xs rounded-xl border border-[var(--border)] bg-[var(--background)] outline-none focus:ring-2 focus:ring-sky-500 font-mono"
+                      />
+                    </div>
+
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        disabled={savingDesc}
+                        onClick={handleSaveDesc}
+                        className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingDesc ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
+                        <span>{savingDesc ? 'Guardando...' : 'Guardar Texto de Plantilla'}</span>
+                      </button>
+                    </div>
+
+                    {descForm.id && (
+                      <div className="pt-4 border-t border-[var(--border)] space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div>
+                            <h4 className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                              Códigos del Nomenclador Asociados ({descCodigosSel.length})
+                            </h4>
+                            <p className="text-[11px] text-slate-400">
+                              Seleccioná los códigos que usarán esta descripción (se aplica a NOM_ARS y NOM_USD).
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={savingDescCodigos}
+                            onClick={handleSaveCodigos}
+                            className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer shrink-0"
+                          >
+                            {savingDescCodigos ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                            <span>{savingDescCodigos ? 'Aplicando...' : 'Guardar Códigos Asociados'}</span>
+                          </button>
+                        </div>
+
+                        <div className="relative">
+                          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                          <input
+                            type="text"
+                            value={descCodSearch}
+                            onChange={(e) => setDescCodSearch(e.target.value)}
+                            placeholder="Filtrar códigos por código o nombre de práctica..."
+                            className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl border border-[var(--border)] bg-[var(--background)] outline-none focus:ring-2 focus:ring-emerald-500"
+                          />
+                        </div>
+
+                        <div className="max-h-56 overflow-y-auto border border-[var(--border)] rounded-xl divide-y divide-[var(--border)] bg-[var(--background)]">
+                          {codigosUnicos.length === 0 ? (
+                            <div className="p-4 text-center text-xs text-slate-400">
+                              No hay códigos en el catálogo que coincidan con el filtro.
+                            </div>
+                          ) : (
+                            codigosUnicos.map((item) => {
+                              const checked = descCodigosSel.includes(item.codigo)
+                              const otraPlantilla = item.plantillaId && item.plantillaId !== descForm.id
+                                ? plantillasDescCirugia.find((p) => p.id === item.plantillaId)?.nombre
+                                : null
+                              return (
+                                <label
+                                  key={item.codigo}
+                                  className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer"
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        if (e.target.checked) {
+                                          setDescCodigosSel((prev) => Array.from(new Set([...prev, item.codigo])))
+                                        } else {
+                                          setDescCodigosSel((prev) => prev.filter((c) => c !== item.codigo))
+                                        }
+                                      }}
+                                      className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                    />
+                                    <span className="font-mono font-bold text-slate-700 dark:text-slate-200 shrink-0">{item.codigo}</span>
+                                    <span className="text-slate-500 truncate">{item.nombre}</span>
+                                  </div>
+                                  {otraPlantilla && !checked && (
+                                    <span className="text-[10px] px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 shrink-0">
+                                      En: {otraPlantilla}
+                                    </span>
+                                  )}
+                                </label>
+                              )
+                            })
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
       {activeMainTab === 'preparaciones' && (
         <div className="p-6 bg-[var(--card)] border border-[var(--border)] rounded-2xl shadow-sm space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--border)] pb-3">
@@ -2488,6 +2829,25 @@ export default function NomencladorSettingsCard() {
                       placeholder="Observaciones de la prestación..."
                       className="w-full p-2.5 rounded-xl border border-[var(--border)] bg-[var(--background)] outline-none focus:ring-2 focus:ring-blue-500"
                     />
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-slate-500 block mb-1">Descripción Quirúrgica Estándar (Protocolo)</label>
+                    <select
+                      value={formData.descripcion_cirugia_plantilla_id || ''}
+                      onChange={(e) => setFormData({ ...formData, descripcion_cirugia_plantilla_id: e.target.value })}
+                      className="w-full p-2.5 rounded-xl border border-[var(--border)] bg-[var(--background)] outline-none focus:ring-2 focus:ring-sky-500"
+                    >
+                      <option value="">-- Sin descripción quirúrgica asociada --</option>
+                      {plantillasDescCirugia.map((pl) => (
+                        <option key={pl.id} value={pl.id}>
+                          {pl.nombre}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[10px] text-slate-400 mt-1">
+                      Al guardar, este vínculo se aplica automáticamente a NOM_ARS y NOM_USD para el mismo código de práctica.
+                    </p>
                   </div>
 
                   {/* Configuración de Modalidad de Lateralidad y Quirófano */}

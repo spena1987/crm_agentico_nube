@@ -13,6 +13,14 @@ def _escape_xml(text: str) -> str:
     )
 
 
+def formatear_texto_pdf(text: Any) -> str:
+    """Escapa caracteres XML para ReportLab Paragraph y convierte saltos de línea a <br/>."""
+    if text is None:
+        return ""
+    normalizado = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    return _escape_xml(normalizado).replace("\n", "<br/>")
+
+
 def build_indicaciones_vars_dict(datos: Dict[str, Any]) -> Dict[str, str]:
     """Construye el diccionario canonico de variables clinicas para PDF, Geclisa y vistas previas."""
     pac_nom = str(datos.get("paciente_nombre") or datos.get("paciente") or "Paciente").strip()

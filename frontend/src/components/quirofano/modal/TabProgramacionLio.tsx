@@ -27,7 +27,8 @@ import {
   Layers,
   Compass,
   Check,
-  Barcode
+  Barcode,
+  FileText
 } from 'lucide-react'
 import { BACKEND_URL } from '@/lib/api'
 import { formatearHoraDesdeIso } from '@/lib/dateUtils'
@@ -43,9 +44,11 @@ interface TabProgramacionLioProps {
   guardando: boolean
   onGuardar: (e: React.FormEvent) => void
   mensajeExito: string | null
-  onGuardarNotasIntra?: (notas: string) => Promise<boolean>
+  onGuardarNotasIntra?: (notas: string, descripcionCirugia?: string) => Promise<boolean>
   guardandoNotasIntra?: boolean
   mensajeExitoNotasIntra?: string | null
+  onCargarPlantillaDescripcion?: () => Promise<void>
+  cargandoPlantillaDesc?: boolean
 }
 
 export default function TabProgramacionLio({
@@ -59,7 +62,9 @@ export default function TabProgramacionLio({
   mensajeExito,
   onGuardarNotasIntra,
   guardandoNotasIntra = false,
-  mensajeExitoNotasIntra = null
+  mensajeExitoNotasIntra = null,
+  onCargarPlantillaDescripcion,
+  cargandoPlantillaDesc = false
 }: TabProgramacionLioProps) {
   const paciente = turno.pacientes || {}
   const opcionesCalculadas = turno.lio_calculo_opciones || []
@@ -1078,21 +1083,49 @@ export default function TabProgramacionLio({
         </div>
 
         <div>
+          <div className="flex items-center justify-between mb-1.5 gap-2">
+            <label className="font-bold text-[var(--foreground)] flex items-center gap-1.5 text-sky-700 dark:text-sky-300">
+              <FileText size={14} />
+              <span>Descripción de la Cirugía (Técnica Estándar Editable)</span>
+            </label>
+            {onCargarPlantillaDescripcion && (
+              <button
+                type="button"
+                onClick={onCargarPlantillaDescripcion}
+                disabled={cargandoPlantillaDesc}
+                className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-sky-600 hover:bg-sky-700 text-white flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 cursor-pointer"
+                title="Cargar plantilla estándar desde el nomenclador"
+              >
+                {cargandoPlantillaDesc ? <Loader2 size={12} className="animate-spin" /> : <FileText size={12} />}
+                <span>{cargandoPlantillaDesc ? 'Cargando...' : 'Cargar plantilla'}</span>
+              </button>
+            )}
+          </div>
+          <textarea
+            rows={5}
+            value={formData.descripcion_cirugia || ''}
+            onChange={(e) => setFormData({ ...formData, descripcion_cirugia: e.target.value })}
+            placeholder="Pasos estándar de la técnica quirúrgica (se pre-carga automáticamente desde el nomenclador al crear el turno)..."
+            className="w-full p-3 rounded-xl border border-sky-300 dark:border-sky-800 bg-[var(--background)] font-medium outline-none focus:ring-2 focus:ring-sky-500 resize-y"
+          />
+        </div>
+
+        <div>
           <div className="flex items-center justify-between mb-1.5">
             <label className="font-bold text-[var(--foreground)] flex items-center gap-1.5 text-purple-700 dark:text-purple-300">
               <Scissors size={14} />
-              <span>Notas Intraoperatorias (Técnica y Hallazgos)</span>
+              <span>Hallazgos / Notas Intraoperatorias</span>
             </label>
             {onGuardarNotasIntra && (
               <button
                 type="button"
-                onClick={() => onGuardarNotasIntra(formData.observaciones_intraoperatorias || '')}
+                onClick={() => onGuardarNotasIntra(formData.observaciones_intraoperatorias || '', formData.descripcion_cirugia || '')}
                 disabled={guardandoNotasIntra}
                 className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-purple-600 hover:bg-purple-700 text-white flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 cursor-pointer"
-                title="Guardar observaciones intraoperatorias de forma directa e independiente"
+                title="Guardar descripción de la cirugía y hallazgos intraoperatorios"
               >
                 {guardandoNotasIntra ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
-                <span>Guardar Nota</span>
+                <span>Guardar Protocolo</span>
               </button>
             )}
           </div>
@@ -1100,7 +1133,7 @@ export default function TabProgramacionLio({
             rows={3}
             value={formData.observaciones_intraoperatorias || ''}
             onChange={(e) => setFormData({ ...formData, observaciones_intraoperatorias: e.target.value })}
-            placeholder="Detalle de la técnica quirúrgica, rotura capsular, suturas, complicaciones..."
+            placeholder="Hallazgos particulares, rotura capsular, suturas, complicaciones..."
             className="w-full p-3 rounded-xl border border-purple-300 dark:border-purple-800 bg-[var(--background)] font-medium outline-none focus:ring-2 focus:ring-purple-500 resize-none"
           />
           {mensajeExitoNotasIntra && (

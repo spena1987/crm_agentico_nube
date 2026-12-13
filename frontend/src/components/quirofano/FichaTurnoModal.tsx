@@ -230,6 +230,7 @@ export default function FichaTurnoModal({
     tipo_anestesia: turno?.tipo_anestesia || 'Tópica + Sedación',
     observaciones: turno?.observaciones || '',
     observaciones_quirofano: turno?.observaciones_quirofano || '',
+    descripcion_cirugia: turno?.descripcion_cirugia || '',
     observaciones_intraoperatorias: turno?.observaciones_intraoperatorias || '',
     estado: turno?.estado || 'programado',
     lio_calculado: turno?.lio_calculado ?? (casoConfirmadoInicial?.lio_calculado ?? false),
@@ -2477,12 +2478,49 @@ export default function FichaTurnoModal({
               />
             </div>
             <div>
-              <label className="text-[11px] font-semibold text-purple-600 dark:text-purple-400">Observaciones Intraoperatorias (Durante la Cirugía)</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11px] font-semibold text-sky-600 dark:text-sky-400">Descripción de la Cirugía (Técnica Estándar Editable)</label>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if ((formData.descripcion_cirugia || '').trim()) {
+                      if (!window.confirm('Ya existe una descripción cargada. ¿Desea reemplazarla con la plantilla del nomenclador?')) return
+                    }
+                    try {
+                      const params = new URLSearchParams()
+                      if (formData.practica_codigo) params.set('practica_codigo', formData.practica_codigo)
+                      if (formData.practica_nombre) params.set('practica_nombre', formData.practica_nombre)
+                      const res = await fetch(`${BACKEND_URL}/api/nomenclador/descripcion-cirugia/resolver?${params.toString()}`)
+                      const data = await res.json()
+                      if (res.ok && data.encontrada && data.contenido) {
+                        setFormData((prev: any) => ({ ...prev, descripcion_cirugia: data.contenido }))
+                      } else {
+                        alert('No hay una plantilla de descripción quirúrgica asociada a esta práctica en el nomenclador.')
+                      }
+                    } catch {
+                      alert('No se pudo consultar la plantilla del nomenclador.')
+                    }
+                  }}
+                  className="text-[11px] font-bold text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                >
+                  Cargar plantilla
+                </button>
+              </div>
+              <textarea
+                rows={4}
+                value={formData.descripcion_cirugia}
+                onChange={(e) => setFormData({ ...formData, descripcion_cirugia: e.target.value })}
+                placeholder="Pasos estándar de la cirugía (se pre-carga automáticamente al crear el turno)..."
+                className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-sky-300 dark:border-sky-800/50 text-xs text-[var(--foreground)]"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-semibold text-purple-600 dark:text-purple-400">Hallazgos / Notas Intraoperatorias (Durante la Cirugía)</label>
               <textarea
                 rows={2}
                 value={formData.observaciones_intraoperatorias}
                 onChange={(e) => setFormData({ ...formData, observaciones_intraoperatorias: e.target.value })}
-                placeholder="Evolución en mesa quirúrgica, técnica, hallazgos, incidentes, lente implantado..."
+                placeholder="Hallazgos particulares, incidentes, evolución en mesa quirúrgica..."
                 className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-purple-300 dark:border-purple-800/50 text-xs text-[var(--foreground)]"
               />
             </div>

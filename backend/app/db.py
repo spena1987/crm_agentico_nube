@@ -2308,6 +2308,169 @@ def _cargar_mapa_modelos_lio_activos() -> Dict[str, Dict[str, Any]]:
         return {}
 
 
+def _normalizar_texto_desc_cirugia(texto: Optional[str]) -> str:
+    if not texto:
+        return ""
+    import unicodedata
+    sin_acentos = "".join(
+        c for c in unicodedata.normalize("NFD", str(texto))
+        if unicodedata.category(c) != "Mn"
+    )
+    return " ".join(sin_acentos.strip().upper().split())
+
+
+def _normalizar_codigo_desc_cirugia(codigo: Optional[str]) -> str:
+    return str(codigo or "").strip().upper()
+
+
+def listar_plantillas_descripcion_cirugia() -> List[Dict[str, Any]]:
+    if not supabase:
+        return []
+    try:
+        resp = supabase.table("plantillas_descripcion_cirugia").select("*").order("nombre").execute()
+        plantillas = resp.data or []
+        p_resp = (
+            supabase.table("nomenclador_practicas")
+            .select("codigo, nombre, descripcion_cirugia_plantilla_id")
+            .eq("activo", True)
+            .not_.is_("descripcion_cirugia_plantilla_id", "null")
+            .execute()
+        )
+        codigos_por_plantilla: Dict[str, List[str]] = {}
+        vistos_por_plantilla: Dict[str, set] = {}
+        for row in (p_resp.data or []):
+            pid = str(row.get("descripcion_cirugia_plantilla_id") or "").strip()
+            cod = _normalizar_codigo_desc_cirugia(row.get("codigo"))
+            if not pid or not cod:
+                continue
+            vistos = vistos_por_plantilla.setdefault(pid, set())
+            if cod not in vistos:
+                vistos.add(cod)
+                codigos_por_plantilla.setdefault(pid, []).append(cod)
+
+        for pl in plantillas:
+            pid = str(pl.get("id") or "")
+            pl["codigos_asociados"] = sorted(codigos_por_plantilla.get(pid, []))
+        return plantillas
+    except Exception as e:
+        logger.error(f"Error listando plantillas de descripción quirúrgica: {e}")
+        return []
+
+
+def guardar_plantilla_descripcion_cirugia(payload: Dict[str, Any], plantilla_id: Optional[str] = None) -> Dict[str, Any]:
+    if not supabase:
+        return {}
+    nombre = str(payload.get("nombre") or "").strip()
+    contenido = str(payload.get("contenido") or "").strip()
+    if not nombre or not contenido:
+        raise ValueError("El nombre y el contenido de la descripción quirúrgica son obligatorios.")
+    data = {
+        "nombre": nombre,
+        "contenido": contenido,
+        "updated_at": "now()",
+    }
+    if plantilla_id:
+        resp = supabase.table("plantillas_descripcion_cirugia").update(data).eq("id", plantilla_id).execute()
+    else:
+        resp = supabase.table("plantillas_descripcion_cirugia").insert(data).execute()
+    if not resp.data:
+        raise Exception("No se pudo guardar la plantilla de descripción quirúrgica.")
+    return resp.data[0]
+
+
+def eliminar_plantilla_descripcion_cirugia(plantilla_id: str) -> bool:
+    if not supabase or not plantilla_id:
+        return False
+    supabase.table("plantillas_descripcion_cirugia").delete().eq("id", plantilla_id).execute()
+    return True
+
+
+def asociar_codigos_plantilla_descripcion_cirugia(plantilla_id: str, codigos: List[str]) -> Dict[str, Any]:
+    if not supabase or not plantilla_id:
+        return {"actualizados": 0, "desvinculados": 0}
+    codigos_norm = {_normalizar_codigo_desc_cirugia(c) for c in (codigos or []) if _normalizar_codigo_desc_cirugia(c)}
+    filas_resp = (
+        supabase.table("nomenclador_practicas")
+        .select("id, codigo, descripcion_cirugia_plantilla_id")
+        .eq("activo", True)
+        .execute()
+    )
+    ids_vincular: List[str] = []
+    ids_desvincular: List[str] = []
+    for row in (filas_resp.data or []):
+        rid = row.get("id")
+        cod = _normalizar_codigo_desc_cirugia(row.get("codigo"))
+        cur_pid = str(row.get("descripcion_cirugia_plantilla_id") or "").strip()
+        if cod in codigos_norm:
+            if cur_pid != str(plantilla_id):
+                ids_vincular.append(rid)
+        elif cur_pid == str(plantilla_id):
+            ids_desvincular.append(rid)
+
+    if ids_desvincular:
+        supabase.table("nomenclador_practicas").update({"descripcion_cirugia_plantilla_id": None}).in_("id", ids_desvincular).execute()
+    if ids_vincular:
+        supabase.table("nomenclador_practicas").update({"descripcion_cirugia_plantilla_id": plantilla_id}).in_("id", ids_vincular).execute()
+
+    return {
+        "actualizados": len(ids_vincular),
+        "desvinculados": len(ids_desvincular),
+        "codigos": sorted(codigos_norm),
+    }
+
+
+def resolver_descripcion_cirugia_por_practica(
+    practica_codigo: Optional[str] = None,
+    practica_nombre: Optional[str] = None,
+) -> Dict[str, Any]:
+    vacio = {"encontrada": False, "contenido": None, "plantilla_id": None, "plantilla_nombre": None}
+    if not supabase:
+        return vacio
+    cod_norm = _normalizar_codigo_desc_cirugia(practica_codigo)
+    nom_norm = _normalizar_texto_desc_cirugia(practica_nombre)
+    if not cod_norm and not nom_norm:
+        return vacio
+    try:
+        resp = (
+            supabase.table("nomenclador_practicas")
+            .select("id, codigo, nombre, descripcion_cirugia_plantilla_id, plantillas_descripcion_cirugia(id, nombre, contenido)")
+            .eq("activo", True)
+            .not_.is_("descripcion_cirugia_plantilla_id", "null")
+            .execute()
+        )
+        rows = resp.data or []
+        if cod_norm:
+            for row in rows:
+                if _normalizar_codigo_desc_cirugia(row.get("codigo")) == cod_norm:
+                    pl = row.get("plantillas_descripcion_cirugia")
+                    if isinstance(pl, list):
+                        pl = pl[0] if pl else None
+                    if isinstance(pl, dict) and pl.get("contenido"):
+                        return {
+                            "encontrada": True,
+                            "contenido": pl["contenido"],
+                            "plantilla_id": pl.get("id"),
+                            "plantilla_nombre": pl.get("nombre"),
+                        }
+        if nom_norm:
+            for row in rows:
+                if _normalizar_texto_desc_cirugia(row.get("nombre")) == nom_norm:
+                    pl = row.get("plantillas_descripcion_cirugia")
+                    if isinstance(pl, list):
+                        pl = pl[0] if pl else None
+                    if isinstance(pl, dict) and pl.get("contenido"):
+                        return {
+                            "encontrada": True,
+                            "contenido": pl["contenido"],
+                            "plantilla_id": pl.get("id"),
+                            "plantilla_nombre": pl.get("nombre"),
+                        }
+        return vacio
+    except Exception as e:
+        logger.warning(f"Aviso resolviendo descripción quirúrgica para ({practica_codigo}, {practica_nombre}): {e}")
+        return vacio
+
+
 def listar_catalogo_completo_crm(
     filtro_moneda: Optional[str] = None,
     filtro_origen: Optional[str] = None,
@@ -2320,8 +2483,8 @@ def listar_catalogo_completo_crm(
         return []
         
     try:
-        cols_base = "id, codigo, nombre, categoria_id, categoria, descripcion, activo, created_at, requiere_lente, lios_habilitados, habilitar_arancel, habilitar_preparacion, preparacion_plantilla_id, preparacion_custom_texto, habilitar_consentimiento, consentimiento_plantilla_id, consentimiento_custom_texto, habilitar_indicaciones, plantilla_indicacion_id, geclisa_pim_id_default, indicaciones_reglas_cirujano"
-        joins_sel = "nomencladores(id, nombre, codigo, moneda_default), plantillas_preparaciones(id, titulo), plantillas_consentimientos(id, titulo)"
+        cols_base = "id, codigo, nombre, categoria_id, categoria, descripcion, activo, created_at, requiere_lente, lios_habilitados, habilitar_arancel, habilitar_preparacion, preparacion_plantilla_id, preparacion_custom_texto, habilitar_consentimiento, consentimiento_plantilla_id, consentimiento_custom_texto, habilitar_indicaciones, plantilla_indicacion_id, geclisa_pim_id_default, indicaciones_reglas_cirujano, descripcion_cirugia_plantilla_id"
+        joins_sel = "nomencladores(id, nombre, codigo, moneda_default), plantillas_preparaciones(id, titulo), plantillas_consentimientos(id, titulo), plantillas_descripcion_cirugia(id, nombre)"
         try:
             query = supabase.table("nomenclador_practicas")\
                 .select(f"{cols_base}, familias_lio_ids, condicion_toricidad, {joins_sel}")\
@@ -3129,6 +3292,25 @@ def guardar_practica_crm_integral(payload: Dict[str, Any]) -> Dict[str, Any]:
         if "geclisa_pim_id_default" in payload:
             p_data["geclisa_pim_id_default"] = payload.get("geclisa_pim_id_default") or None
 
+        tiene_desc_cirugia_payload = "descripcion_cirugia_plantilla_id" in payload
+        if tiene_desc_cirugia_payload:
+            p_data["descripcion_cirugia_plantilla_id"] = payload.get("descripcion_cirugia_plantilla_id") or None
+        elif not practica_id and codigo:
+            try:
+                sib_resp = (
+                    supabase.table("nomenclador_practicas")
+                    .select("descripcion_cirugia_plantilla_id")
+                    .eq("codigo", codigo)
+                    .eq("activo", True)
+                    .not_.is_("descripcion_cirugia_plantilla_id", "null")
+                    .limit(1)
+                    .execute()
+                )
+                if sib_resp.data:
+                    p_data["descripcion_cirugia_plantilla_id"] = sib_resp.data[0].get("descripcion_cirugia_plantilla_id")
+            except Exception as e_sib:
+                logger.warning(f"Aviso heredando descripcion_cirugia_plantilla_id para código {codigo}: {e_sib}")
+
         reglas_cir = payload.get("indicaciones_reglas_cirujano")
         reglas_cir_dict = dict(reglas_cir) if isinstance(reglas_cir, dict) else {}
 
@@ -3215,6 +3397,14 @@ def guardar_practica_crm_integral(payload: Dict[str, Any]) -> Dict[str, Any]:
             
         practica_guardada = p_resp.data[0]
         practica_final_id = practica_guardada["id"]
+
+        if tiene_desc_cirugia_payload and codigo:
+            try:
+                supabase.table("nomenclador_practicas").update({
+                    "descripcion_cirugia_plantilla_id": p_data.get("descripcion_cirugia_plantilla_id")
+                }).eq("codigo", codigo).execute()
+            except Exception as e_prop:
+                logger.warning(f"Aviso propagando descripcion_cirugia_plantilla_id para código {codigo}: {e_prop}")
         
         # Registrar o actualizar arancel si está habilitado y se proveyó precio
         arancel_res = None
@@ -8896,7 +9086,7 @@ def get_turno_quirofano_by_id(turno_id: str) -> Optional[Dict[str, Any]]:
 
 COLUMN_KEYS_TURNOS_QUIROFANO = {
     "lleva_lente", "es_torico", "lente_torico_valor", "lente_torico_eje", "lente_incision_grados", "observaciones_quirofano", "llegada_at", "ingreso_pre_quirofano_at", "inicio_cirugia_at", "fin_cirugia_at",
-    "instrumentador_nombre", "medico_derivador_nombre", "observaciones_intraoperatorias",
+    "instrumentador_nombre", "medico_derivador_nombre", "observaciones_intraoperatorias", "descripcion_cirugia",
     "asesoria_id", "paciente_id", "quirofano_id", "fecha_cirugia", "hora_inicio", "hora_citacion_paciente", "secuencia_ojo",
     "duracion_minutos", "ojo", "es_bilateral_escalonada", "turno_par_id", "cirujano_id",
     "cirujano_nombre", "ayudante_nombre", "anestesiologo_nombre", "medico_derivador_nombre",
@@ -9800,7 +9990,17 @@ def crear_turno_quirofano(datos: Dict[str, Any]) -> Dict[str, Any]:
 
         if not payload.get("cirujano_nombre"):
             payload["cirujano_nombre"] = "A designar"
-        
+
+        if "descripcion_cirugia" in datos_orig and datos_orig["descripcion_cirugia"] is not None:
+            payload["descripcion_cirugia"] = str(datos_orig["descripcion_cirugia"])
+        else:
+            res_desc = resolver_descripcion_cirugia_por_practica(
+                payload.get("practica_codigo"),
+                payload.get("practica_nombre"),
+            )
+            if res_desc.get("encontrada") and res_desc.get("contenido"):
+                payload["descripcion_cirugia"] = res_desc["contenido"]
+
         resp = supabase.table("turnos_quirofano").insert(payload).execute()
         if not resp.data or len(resp.data) == 0:
             logger.error(f"No se pudo insertar turno en BD: respuesta vacía.")
@@ -9879,6 +10079,8 @@ def actualizar_turno_quirofano(turno_id: str, datos: Dict[str, Any]) -> Dict[str
                 )
 
         payload = {k: v for k, v in datos_orig.items() if k in COLUMN_KEYS_TURNOS_QUIROFANO and v is not None}
+        if any(k in payload for k in ("descripcion_cirugia", "observaciones_intraoperatorias", "observaciones")):
+            payload["parte_quirurgico_pdf_url"] = None
         payload["updated_at"] = "now()"
         
         resp = supabase.table("turnos_quirofano").update(payload).eq("id", turno_id).execute()
@@ -9930,25 +10132,36 @@ def actualizar_turno_quirofano(turno_id: str, datos: Dict[str, Any]) -> Dict[str
         logger.error(f"Error al actualizar turno de quirófano: {e}")
         return {}
 
-def actualizar_notas_intraoperatorias_turno(turno_id: str, notas: str) -> Dict[str, Any]:
+def actualizar_notas_intraoperatorias_turno(
+    turno_id: str,
+    notas: Optional[str] = None,
+    descripcion_cirugia: Optional[str] = None,
+) -> Dict[str, Any]:
     """
-    Actualiza exclusivamente las notas intraoperatorias (técnica y hallazgos) de un turno quirúrgico
-    sin disparar validaciones de agenda o reprogramación, preservando la trazabilidad clínica y enriqueciendo el retorno.
+    Actualiza las notas intraoperatorias (hallazgos) y/o la descripción de la cirugía de un turno quirúrgico
+    sin disparar validaciones de agenda o reprogramación, invalidando el caché del protocolo PDF.
     """
     if not supabase or not turno_id:
         return {"success": False, "error": "No database connection"}
+    if notas is None and descripcion_cirugia is None:
+        return {"success": False, "error": "Debe enviar al menos notas o descripcion_cirugia"}
     try:
-        upd = {
-            "observaciones_intraoperatorias": notas,
-            "updated_at": "now()"
+        upd: Dict[str, Any] = {
+            "parte_quirurgico_pdf_url": None,
+            "updated_at": "now()",
         }
+        if notas is not None:
+            upd["observaciones_intraoperatorias"] = notas
+        if descripcion_cirugia is not None:
+            upd["descripcion_cirugia"] = descripcion_cirugia
+
         resp = supabase.table("turnos_quirofano").update(upd).eq("id", turno_id).execute()
         if not resp.data or len(resp.data) == 0:
             return {"success": False, "error": "Turno no encontrado"}
         
         turno_db = resp.data[0]
         asesoria_id = turno_db.get("asesoria_id")
-        if asesoria_id:
+        if asesoria_id and notas is not None:
             try:
                 supabase.table("asesorias_quirurgicas").update({
                     "observaciones_intraoperatorias": notas,
@@ -12869,6 +13082,7 @@ def suspender_o_reprogramar_turno_quirofano(turno_id: str, payload: Dict[str, An
                 "lio_calculado": bool(turno_actual.get("lio_calculado")),
                 "lio_calculo_opciones": turno_actual.get("lio_calculo_opciones") or [],
                 "observaciones": f"Reprogramado desde {fecha_anterior} {hora_anterior} hs ({motivo}). {observaciones}".strip(),
+                "descripcion_cirugia": turno_actual.get("descripcion_cirugia") or "",
                 "usuario_alta": usuario_nombre,
                 "estado": "programado"
             }

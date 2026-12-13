@@ -1450,8 +1450,9 @@ def generar_pdf_parte_quirurgico(turno: dict, paciente: dict) -> str:
     story.append(Spacer(1, 8))
 
     # 3. Datos del Acto Quirúrgico y Tiempos de Trazabilidad
-    practica = turno.get("practica_nombre") or "Cirugía Oftalmológica"
-    practica_cod = turno.get("practica_codigo") or "-"
+    from app.services.markdown_utils import formatear_texto_pdf
+    practica = formatear_texto_pdf(turno.get("practica_nombre") or "Cirugía Oftalmológica")
+    practica_cod = formatear_texto_pdf(turno.get("practica_codigo") or "-")
     ojo = turno.get("ojo") or "OD"
     ojo_desc = "OJO DERECHO (OD)" if ojo == "OD" else "OJO IZQUIERDO (OI)" if ojo == "OI" else "AMBOS OJOS (AO)"
     quirofano = turno.get("quirofano_nombre") or "Quirófano Principal"
@@ -1529,7 +1530,7 @@ def generar_pdf_parte_quirurgico(turno: dict, paciente: dict) -> str:
     lleva_lio = turno.get("lleva_lente", False)
     story.append(make_section_header("4. Registro de Implante y Dispositivos Médicos (LIO)"))
     if lleva_lio:
-        lente_tipo = turno.get("lente_tipo") or "LIO Estándar"
+        lente_tipo = formatear_texto_pdf(turno.get("lente_tipo") or "LIO Estándar")
         lente_diop = turno.get("lente_dioptria") or "-"
         es_torico = turno.get("es_torico", False)
         torico_info = f"Tórico: T{turno.get('lente_torico_valor', 0)} (Eje: {turno.get('lente_torico_eje', 90)}°)" if es_torico else "No Tórico"
@@ -1568,19 +1569,34 @@ def generar_pdf_parte_quirurgico(turno: dict, paciente: dict) -> str:
     story.append(t_lio)
     story.append(Spacer(1, 8))
 
-    # 6. Observaciones y Descripción de la Técnica Intraoperatoria
-    obs_pre = turno.get("observaciones") or "Sin observaciones prequirúrgicas."
-    obs_intra = turno.get("observaciones_intraoperatorias") or "Cirugía realizada conforme a técnica habitual sin complicaciones intraoperatorias registradas."
+    # 6. Observaciones, Descripción de la Cirugía y Hallazgos Intraoperatorios
+    obs_pre = formatear_texto_pdf(turno.get("observaciones") or "Sin observaciones prequirúrgicas.")
+    desc_cirugia_raw = str(turno.get("descripcion_cirugia") or "").strip()
+    obs_intra = formatear_texto_pdf(
+        turno.get("observaciones_intraoperatorias")
+        or "Cirugía realizada conforme a técnica habitual sin complicaciones intraoperatorias registradas."
+    )
 
     story.append(make_section_header("5. Descripción Quirúrgica y Observaciones"))
     obs_data = [
         [
             Paragraph(f"<b>Observaciones Prequirúrgicas:</b><br/>{obs_pre}", style_nota)
-        ],
-        [
-            Paragraph(f"<b>Descripción / Notas Intraoperatorias:</b><br/>{obs_intra}", style_nota)
         ]
     ]
+    if desc_cirugia_raw:
+        parrafos_desc = [p.strip() for p in desc_cirugia_raw.replace("\r\n", "\n").split("\n\n") if p.strip()]
+        if not parrafos_desc:
+            parrafos_desc = [desc_cirugia_raw]
+        for idx_p, parrafo in enumerate(parrafos_desc):
+            desc_fmt = formatear_texto_pdf(parrafo)
+            if idx_p == 0:
+                obs_data.append([Paragraph(f"<b>Descripción de la Cirugía:</b><br/>{desc_fmt}", style_nota)])
+            else:
+                obs_data.append([Paragraph(desc_fmt, style_nota)])
+
+    obs_data.append([
+        Paragraph(f"<b>Hallazgos / Notas Intraoperatorias:</b><br/>{obs_intra}", style_nota)
+    ])
     t_obs = Table(obs_data, colWidths=[540])
     t_obs.setStyle(TableStyle([
         ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#F8FAFC')),
