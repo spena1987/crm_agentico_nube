@@ -100,7 +100,7 @@ def test_get_pipeline_quirurgico_lista_ambos_turnos_y_presupuesto_aprobado():
     with patch("app.db.supabase") as mock_sb, \
          patch("app.db.get_configuracion_quirurgica", return_value={"sla_dias_alerta": 3, "sla_dias_critico": 6}):
         mock_as = MagicMock()
-        mock_as.select.return_value.order.return_value.execute.return_value = MagicMock(data=[{
+        mock_as.select.return_value.order.return_value.range.return_value.execute.return_value = MagicMock(data=[{
             "id": "as-bil-1",
             "paciente_id": "pac-1",
             "practica_nombre": "Catarata con Facoemulsificación",
@@ -113,13 +113,13 @@ def test_get_pipeline_quirurgico_lista_ambos_turnos_y_presupuesto_aprobado():
             "pacientes": {"id": "pac-1", "nombre": "VILLEGAS, RITA ADRIANA"},
         }])
         mock_turnos = MagicMock()
-        mock_turnos.select.return_value.neq.return_value.order.return_value.execute.return_value = MagicMock(data=[
+        mock_turnos.select.return_value.neq.return_value.order.return_value.range.return_value.execute.return_value = MagicMock(data=[
             {"id": "t2", "asesoria_id": "as-bil-1", "ojo": "OI", "fecha_cirugia": "2026-12-21", "hora_inicio": "07:00:00", "quirofano_id": "q1", "estado": "programado", "quirofanos": {"nombre": "Quirófano 1"}},
             {"id": "t1", "asesoria_id": "as-bil-1", "ojo": "OD", "fecha_cirugia": "2026-12-15", "hora_inicio": "07:00:00", "quirofano_id": "q1", "estado": "programado", "quirofanos": {"nombre": "Quirófano 1"}},
         ])
         mock_pptos = MagicMock()
-        mock_pptos.select.return_value.in_.return_value.eq.return_value.execute.return_value = MagicMock(data=[
-            {"id": "p-1", "asesoria_id": "as-bil-1", "estado": "aprobado"}
+        mock_pptos.select.return_value.eq.return_value.range.return_value.execute.return_value = MagicMock(data=[
+            {"id": "p-1", "asesoria_id": "as-bil-1"}
         ])
 
         def _table(name):

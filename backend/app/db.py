@@ -8408,6 +8408,20 @@ def es_bot_activo_globalmente() -> bool:
 
 
 
+def _fetch_all_paginated(build_query, page_size: int = 1000) -> List[Dict[str, Any]]:
+    """Pagina resultados de PostgREST con .range() para evitar truncamiento silencioso a 1000 filas."""
+    all_rows: List[Dict[str, Any]] = []
+    offset = 0
+    while True:
+        resp = build_query().range(offset, offset + page_size - 1).execute()
+        batch = resp.data or []
+        all_rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return all_rows
+
+
 def get_pipeline_quirurgico() -> Dict[str, Any]:
     """
     Retorna el tablero global del embudo quirúrgico (Lead-to-Surgery):
@@ -8418,23 +8432,23 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
     if not supabase:
         return {"etapas": {}, "metricas": {}}
     try:
-        # 1. Obtener todas las asesorías con datos de paciente
-        resp = supabase.table("asesorias_quirurgicas") \
-            .select("*, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)") \
-            .order("created_at", desc=True) \
-            .execute()
-            
-        casos = resp.data or []
-        
-        # Enriquecer con todos los turnos no cancelados de quirófano (ordenados cronológicamente) y presupuestos aprobados (en lotes de 80, sin N+1)
+        # 1. Obtener todas las asesorías con datos de paciente (paginado >1000 filas)
+        casos = _fetch_all_paginated(
+            lambda: supabase.table("asesorias_quirurgicas")
+            .select("*, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)")
+            .order("created_at", desc=True)
+        )
+
+        # Enriquecer con todos los turnos no cancelados de quirófano (ordenados cronológicamente) y presupuestos aprobados en una consulta paginada
         turnos_por_asesoria: Dict[str, List[Dict[str, Any]]] = {}
         try:
-            resp_t = supabase.table("turnos_quirofano") \
-                .select("id, asesoria_id, ojo, fecha_cirugia, hora_inicio, quirofano_id, estado, checks_adicionales, quirofanos(nombre, codigo), consentimiento_estado, consentimiento_token, consentimiento_enviado_at, consentimiento_firmado_at, consentimiento_pdf_url") \
-                .neq("estado", "cancelado") \
-                .order("fecha_cirugia", desc=False) \
-                .execute()
-            for t in (resp_t.data or []):
+            turnos_rows = _fetch_all_paginated(
+                lambda: supabase.table("turnos_quirofano")
+                .select("id, asesoria_id, ojo, fecha_cirugia, hora_inicio, quirofano_id, estado, checks_adicionales, quirofanos(nombre, codigo), consentimiento_estado, consentimiento_token, consentimiento_enviado_at, consentimiento_firmado_at, consentimiento_pdf_url")
+                .neq("estado", "cancelado")
+                .order("fecha_cirugia", desc=False)
+            )
+            for t in turnos_rows:
                 as_id = t.get("asesoria_id")
                 if as_id:
                     turnos_por_asesoria.setdefault(as_id, []).append(t)
@@ -8446,22 +8460,16 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
         presupuestos_aprobados_por_id: Dict[str, bool] = {}
         presupuestos_aprobados_por_asesoria: Dict[str, bool] = {}
         try:
-            as_ids_all = [str(c["id"]) for c in casos if c.get("id")]
-            for i in range(0, len(as_ids_all), 80):
-                chunk_as = as_ids_all[i:i + 80]
-                rp_as = supabase.table("presupuestos").select("id, asesoria_id, estado").in_("asesoria_id", chunk_as).eq("estado", "aprobado").execute()
-                for pr in (rp_as.data or []):
-                    if pr.get("id"):
-                        presupuestos_aprobados_por_id[str(pr["id"])] = True
-                    if pr.get("asesoria_id"):
-                        presupuestos_aprobados_por_asesoria[str(pr["asesoria_id"])] = True
-            p_ids_extra = list({str(c["presupuesto_id"]) for c in casos if c.get("presupuesto_id") and str(c["presupuesto_id"]) not in presupuestos_aprobados_por_id})
-            for i in range(0, len(p_ids_extra), 80):
-                chunk_p = p_ids_extra[i:i + 80]
-                rp_id = supabase.table("presupuestos").select("id, estado").in_("id", chunk_p).eq("estado", "aprobado").execute()
-                for pr in (rp_id.data or []):
-                    if pr.get("id"):
-                        presupuestos_aprobados_por_id[str(pr["id"])] = True
+            presupuestos_rows = _fetch_all_paginated(
+                lambda: supabase.table("presupuestos")
+                .select("id, asesoria_id")
+                .eq("estado", "aprobado")
+            )
+            for pr in presupuestos_rows:
+                if pr.get("id"):
+                    presupuestos_aprobados_por_id[str(pr["id"])] = True
+                if pr.get("asesoria_id"):
+                    presupuestos_aprobados_por_asesoria[str(pr["asesoria_id"])] = True
         except Exception as e_pr_pipe:
             logger.warning(f"Aviso enriqueciendo presupuestos aprobados en pipeline: {e_pr_pipe}")
 

@@ -18,5 +18,5 @@ COPY . ./
 
 EXPOSE 8000
 
-# Arranque directo con uvicorn en producción
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+# Arranque directo con uvicorn en producción (2 workers iniciales; escalar tras medir RSS)
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 2"]

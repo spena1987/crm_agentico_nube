@@ -6640,6 +6640,11 @@ def listar_turnos_quirofano(
     incluir_cancelados: bool = True
 ):
     try:
+        if fecha_desde is None and fecha_hasta is None and not estado:
+            from datetime import date, timedelta
+            hoy = date.today()
+            fecha_desde = (hoy - timedelta(days=7)).isoformat()
+            fecha_hasta = (hoy + timedelta(days=30)).isoformat()
         turnos = get_turnos_quirofano(
             fecha_desde=fecha_desde,
             fecha_hasta=fecha_hasta,
