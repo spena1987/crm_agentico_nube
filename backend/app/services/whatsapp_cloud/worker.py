@@ -375,6 +375,10 @@ async def handle_estudios_line_inbound_message(
     normalized_phone = normalize_to_meta_e164(raw_sender)
     msg_type = msg_dict.get("type", "text")
 
+    if msg_type in ("reaction", "unsupported", "system", "sticker"):
+        logger.debug(f"[Worker Estudios] Mensaje no accionable ({msg_type}) en Línea 2 ignorado sin auto-respuesta.")
+        return
+
     est_phone_id, est_token = get_whatsapp_estudios_credentials()
     if not est_phone_id or not est_token:
         logger.warning("[Worker Estudios] Credenciales de línea de estudios no disponibles para responder inbound.")

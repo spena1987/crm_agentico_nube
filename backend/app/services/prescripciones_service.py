@@ -1625,8 +1625,11 @@ def despachar_prescripcion_whatsapp(
                 emisor="operador",
                 contenido=f"📄 [{tipo_label.upper()}]\n{send_out.get('caption', '')}\n📎 {pdf_filename}",
                 whatsapp_message_id=wamid,
+                linea="linea_2",
                 metadata_json={
                     "tipo": "documento",
+                    "origen": "hce",
+                    "linea_emision": "estudios_informativa",
                     "prescripcion_id": prescripcion_id,
                     "provider": "meta_cloud_api",
                     "line": "estudios",

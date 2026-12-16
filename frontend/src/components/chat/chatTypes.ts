@@ -56,6 +56,7 @@ export interface Mensaje {
   emisor: 'paciente' | 'bot' | 'operador'
   contenido: string
   metadata_json: any
+  linea?: 'linea_1' | 'linea_2'
   created_at: string
 }
 

@@ -284,15 +284,17 @@ export default function Navigation() {
         .channel(navChannelName)
         .on(
           'postgres_changes',
-          { event: '*', schema: 'public', table: 'mensajes' },
-          () => {
+          { event: '*', schema: 'public', table: 'mensajes', filter: 'linea=eq.linea_1' },
+          (payload: any) => {
+            if (payload?.new?.linea === 'linea_2') return
             fetchUnreadMetrics()
           }
         )
         .on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'conversaciones' },
-          () => {
+          (payload: any) => {
+            if (payload?.new && !payload.new.ultimo_mensaje) return
             fetchUnreadMetrics()
           }
         )

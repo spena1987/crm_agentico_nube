@@ -678,17 +678,21 @@ export default function TabConversacionHCE({
             .from('mensajes')
             .select('*')
             .in('conversacion_id', convIds)
+            .or('linea.eq.linea_2,metadata_json->>line.eq.estudios,metadata_json->>origen.eq.hce,metadata_json->>modulo.eq.historia_oftalmo,metadata_json->>linea_emision.in.(estudios_informativa,estudios),metadata_json->>tipo_comunicacion.not.is.null')
             .order('created_at', { ascending: true })
 
           if (!errMsgs && dbMsgs) {
-            // Filtrar estrictamente mensajes con origen HCE o tipo asistencial
+            // Filtrar estrictamente mensajes con origen HCE, Línea 2 o tipo asistencial
             const filtrados = (dbMsgs as any[]).filter(m => {
               const meta = m.metadata_json || {}
               return (
+                m.linea === 'linea_2' ||
+                meta.line === 'estudios' ||
                 meta.origen === 'hce' ||
                 meta.modulo === 'historia_oftalmo' ||
                 meta.tipo_comunicacion ||
                 meta.linea_emision === 'estudios_informativa' ||
+                meta.linea_emision === 'estudios' ||
                 (typeof m.contenido === 'string' && m.contenido.includes('resumen de tu consulta'))
               )
             })

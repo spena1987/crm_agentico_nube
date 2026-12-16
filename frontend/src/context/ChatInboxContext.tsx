@@ -431,10 +431,11 @@ export function ChatInboxProvider({ children }: { children: React.ReactNode }) {
       .channel('chat-inbox-realtime')
       .on(
         'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'mensajes' },
+        { event: 'INSERT', schema: 'public', table: 'mensajes', filter: 'linea=eq.linea_1' },
         (payload) => {
-          lastEventOrSyncMsRef.current = Date.now()
           const newMsg = payload.new as Mensaje
+          if (newMsg.linea === 'linea_2') return
+          lastEventOrSyncMsRef.current = Date.now()
           const currentActive = selectedConvIdRef.current
           const cached = messagesCacheRef.current[newMsg.conversacion_id]
           if (cached) {
@@ -482,10 +483,11 @@ export function ChatInboxProvider({ children }: { children: React.ReactNode }) {
       )
       .on(
         'postgres_changes',
-        { event: 'UPDATE', schema: 'public', table: 'mensajes' },
+        { event: 'UPDATE', schema: 'public', table: 'mensajes', filter: 'linea=eq.linea_1' },
         (payload) => {
-          lastEventOrSyncMsRef.current = Date.now()
           const updatedMsg = payload.new as Mensaje
+          if (updatedMsg.linea === 'linea_2') return
+          lastEventOrSyncMsRef.current = Date.now()
           const cached = messagesCacheRef.current[updatedMsg.conversacion_id]
           if (cached) {
             const updated = cached.map((m) => (m.id === updatedMsg.id ? updatedMsg : m))
@@ -497,8 +499,9 @@ export function ChatInboxProvider({ children }: { children: React.ReactNode }) {
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'conversaciones' },
         (payload) => {
-          lastEventOrSyncMsRef.current = Date.now()
           const updatedConv = payload.new as Conversacion
+          if (!updatedConv.ultimo_mensaje) return
+          lastEventOrSyncMsRef.current = Date.now()
           let shouldRefreshMetrics = false
           setConversaciones((prevConvs) =>
             prevConvs.map((conv) => {

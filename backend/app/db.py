@@ -536,8 +536,11 @@ def guardar_mensaje(
     remitente: Optional[str] = None,
     texto: Optional[str] = None,
     whatsapp_message_id: Optional[str] = None,
-    created_at: Optional[str] = None
+    created_at: Optional[str] = None,
+    linea: str = "linea_1",
 ):
+    if linea not in ("linea_1", "linea_2"):
+        raise ValueError(f"linea inválida: {linea}")
     if not supabase:
         return None
     try:
@@ -559,7 +562,8 @@ def guardar_mensaje(
             "emisor": final_emisor,
             "contenido": final_contenido,
             "metadata_json": meta,
-            "whatsapp_message_id": whatsapp_message_id
+            "whatsapp_message_id": whatsapp_message_id,
+            "linea": linea,
         }
         if created_at:
             data["created_at"] = created_at
@@ -567,16 +571,17 @@ def guardar_mensaje(
         # Insertar mensaje en Supabase
         response = supabase.table("mensajes").insert(data).execute()
         
-        # Actualizar el último mensaje e interacción en la conversación
-        msg_interaction_at = created_at or datetime.now(timezone.utc).isoformat()
-        upd_conv = {
-            "ultimo_mensaje": final_contenido,
-            "ultimo_mensaje_at": msg_interaction_at
-        }
-        if final_emisor == "operador":
-            upd_conv["unread_count"] = 0
+        # Solo Línea 1 actualiza el preview y contador de no leídos en conversaciones (/chat)
+        if linea == "linea_1":
+            msg_interaction_at = created_at or datetime.now(timezone.utc).isoformat()
+            upd_conv = {
+                "ultimo_mensaje": final_contenido,
+                "ultimo_mensaje_at": msg_interaction_at
+            }
+            if final_emisor == "operador":
+                upd_conv["unread_count"] = 0
 
-        supabase.table("conversaciones").update(upd_conv).eq("id", conversacion_id).execute()
+            supabase.table("conversaciones").update(upd_conv).eq("id", conversacion_id).execute()
         
         if response.data:
             return response.data[0]
@@ -1250,13 +1255,19 @@ def obtener_mensajes_conversacion(
                 supabase.table("mensajes")
                 .select("*")
                 .eq("conversacion_id", conversacion_id)
+                .eq("linea", "linea_1")
                 .order("created_at", desc=False)
                 .execute()
             )
             return response.data or []
 
         safe_limit = max(1, min(int(limit or 50), 200))
-        query = supabase.table("mensajes").select("*").eq("conversacion_id", conversacion_id)
+        query = (
+            supabase.table("mensajes")
+            .select("*")
+            .eq("conversacion_id", conversacion_id)
+            .eq("linea", "linea_1")
+        )
         if before:
             before_clean = str(before).strip()
             if before_id:
