@@ -1373,6 +1373,12 @@ async def enviar_y_archivar_estudio_oftalmologico(
     dni_limpio = "".join(filter(str.isdigit, str(dni or "")))
     tel_norm = normalize_phone_number(telefono) if telefono else ""
 
+    if not (tipo_estudio or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Debes seleccionar una etiqueta o ingresar el título del estudio antes de enviar."
+        )
+
     if enviar_whatsapp and (not tel_norm or len(tel_norm) < 10):
         raise HTTPException(
             status_code=400,

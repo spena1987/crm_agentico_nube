@@ -193,7 +193,8 @@ export default function EstudiosTecnicosPage() {
   const telefonoDestino = assembleInternationalPhone(telefonoLocal, codigoPais)
   const [estudiosPresets, setEstudiosPresets] = useState<EstudioPresetItem[]>(DEFAULT_ESTUDIOS_PRESETS)
   const formTouchedRef = useRef(false)
-  const [tipoEstudio, setTipoEstudio] = useState('OCT Macular y Papilar')
+  const tipoEstudioInputRef = useRef<HTMLInputElement | null>(null)
+  const [tipoEstudio, setTipoEstudio] = useState('')
   const [ojo, setOjo] = useState<'AO' | 'OD' | 'OI'>('AO')
   const [observaciones, setObservaciones] = useState('')
 
@@ -407,16 +408,13 @@ export default function EstudiosTecnicosPage() {
           : DEFAULT_ESTUDIOS_PRESETS
         setEstudiosPresets(activos)
 
-        if (!formTouchedRef.current) {
-          setTipoEstudio(activos.length > 0 ? activos[0].nombre : '')
-          if (d.operacion) {
-            if (d.operacion.ojo_default) setOjo(d.operacion.ojo_default)
-            if (typeof d.operacion.unificar_en_pdf_default === 'boolean') {
-              setUnificarEnPdf(d.operacion.unificar_en_pdf_default)
-            }
-            if (typeof d.operacion.aplicar_caratula_default === 'boolean') {
-              setAplicarCaratula(d.caratula_activa === false ? false : d.operacion.aplicar_caratula_default)
-            }
+        if (!formTouchedRef.current && d.operacion) {
+          if (d.operacion.ojo_default) setOjo(d.operacion.ojo_default)
+          if (typeof d.operacion.unificar_en_pdf_default === 'boolean') {
+            setUnificarEnPdf(d.operacion.unificar_en_pdf_default)
+          }
+          if (typeof d.operacion.aplicar_caratula_default === 'boolean') {
+            setAplicarCaratula(d.caratula_activa === false ? false : d.operacion.aplicar_caratula_default)
           }
         }
       })
@@ -719,6 +717,8 @@ export default function EstudiosTecnicosPage() {
       setErrorBusqueda('Ingresa un número de DNI válido (al menos 6 dígitos).')
       return
     }
+    setTipoEstudio('')
+    formTouchedRef.current = false
     await ejecutarBusquedaPaciente(cleanDni)
   }
 
@@ -794,6 +794,15 @@ export default function EstudiosTecnicosPage() {
         title: 'Paciente no seleccionado',
         detail: 'Primero busca al paciente por DNI en Geclisa para obtener su Ficha Clínica.'
       })
+      return
+    }
+    if (!tipoEstudio.trim()) {
+      setFeedback({
+        type: 'error',
+        title: 'Tipo de estudio requerido',
+        detail: 'Selecciona una etiqueta rápida o escribe el título del estudio antes de enviar.'
+      })
+      tipoEstudioInputRef.current?.focus()
       return
     }
     if (selectedFiles.length === 0) {
@@ -920,6 +929,8 @@ export default function EstudiosTecnicosPage() {
         })
         clearStudyItems()
         setObservaciones('')
+        setTipoEstudio('')
+        formTouchedRef.current = false
       } else if (onlyGeclisa && data.geclisa_ok) {
         setFeedback({
           type: 'success',
@@ -928,6 +939,8 @@ export default function EstudiosTecnicosPage() {
         })
         clearStudyItems()
         setObservaciones('')
+        setTipoEstudio('')
+        formTouchedRef.current = false
       } else if (onlyWa && data.whatsapp_ok) {
         setFeedback({
           type: 'success',
@@ -936,6 +949,8 @@ export default function EstudiosTecnicosPage() {
         })
         clearStudyItems()
         setObservaciones('')
+        setTipoEstudio('')
+        formTouchedRef.current = false
       } else if (data.geclisa_ok && !data.whatsapp_ok) {
         setFeedback({
           type: 'warning',
@@ -943,6 +958,8 @@ export default function EstudiosTecnicosPage() {
           detail: `El archivo ya quedó seguro en Geclisa (AS_ID #${data.geclisa_as_id}). Motivo WhatsApp: ${data.whatsapp_error}. Puedes reintentar desde la tabla inferior sin duplicar el archivo.`
         })
         clearStudyItems()
+        setTipoEstudio('')
+        formTouchedRef.current = false
       } else if (!data.geclisa_ok && data.whatsapp_ok && both) {
         setFeedback({
           type: 'warning',
@@ -1599,15 +1616,17 @@ export default function EstudiosTecnicosPage() {
               </span>
             </div>
             <input
+              ref={tipoEstudioInputRef}
               type="text"
               value={tipoEstudio}
               onChange={(e) => {
                 formTouchedRef.current = true
                 setTipoEstudio(e.target.value)
               }}
-              placeholder="Escribe el tipo de estudio..."
-              className="w-full px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-50 dark:bg-slate-800/50 border border-[var(--border)] focus:outline-none focus:ring-2 focus:ring-cyan-500"
-              required
+              placeholder="Selecciona una etiqueta o escribe el título..."
+              className={`w-full px-3 py-1.5 rounded-xl text-xs font-medium bg-slate-50 dark:bg-slate-800/50 border focus:outline-none focus:ring-2 focus:ring-cyan-500 ${
+                !tipoEstudio.trim() ? 'border-amber-500/50' : 'border-[var(--border)]'
+              }`}
             />
           </div>
 
