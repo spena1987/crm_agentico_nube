@@ -148,8 +148,8 @@ def test_get_mensajes_hce_filtro_estricto_y_metadata():
     with patch("app.services.historia_oftalmo_service.supabase") as mock_supa:
         # Mock get conversacion
         mock_supa.table().select().eq().execute.return_value = MagicMock(data=[{"id": "conv-1"}])
-        # Mock get mensajes
-        mock_supa.table().select().in_().order().limit().execute.return_value = MagicMock(data=mock_msgs)
+        # Mock get mensajes (incluyendo .or_ agregado para aislamiento Línea 2 / HCE)
+        mock_supa.table().select().in_().or_().order().limit().execute.return_value = MagicMock(data=mock_msgs)
 
         res = HistoriaOftalmoService.get_mensajes_hce("paciente-abc")
 
