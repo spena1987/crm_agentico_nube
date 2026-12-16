@@ -1,48 +1,66 @@
-# Redesign of A4 Surgical Chest Stickers (`ModalCartelesPechoA4`)
+# Módulo "Mis Pacientes" (Perfil Profesional Médico)
 
 * **Author:** malko
-* **Date:** 2026-11-20
+* **Date:** 2026-12-15
 
 ## Overview
 
-`ModalCartelesPechoA4.tsx` generates printable A4 sheets (`3x2` 6-up and `4x2` 8-up) of chest identification stickers used in the operating room. Currently, fixed institutional labels (`CENTROVISIÓN QUIRÚRGICO`), `obraSocial`, `"LENTE INTRAOCULAR (LIO)"`, `"CIRUGÍA SIN IMPLANTE DE LIO"`, and a 3-item bottom checklist (`Dilatación`, `Consentimiento`, `Alergias`) consume vertical space needed for larger procedure names and intraocular lens (`IOL`) metrics, while eye laterality (`OD` vs `OI`) relies on a single mid-card banner rather than full-card contrast.
+El módulo "Mis Pacientes" reemplaza `agenda-geclisa` y `RecepcionPacientesDia` únicamente para el perfil profesional médico dentro del CRM. Permite que cada médico se autentique con su propio usuario de Geclisa (vinculado a su `preId`), consulte sus turnos por fecha, filtre por ubicación/consultorio/servicio, ajuste su nivel de privacidad, ejecute transiciones de estado en Geclisa (en curso, atendido, no atendido, verificación de deuda) y abra la Historia Clínica local del CRM con resolución o creación automática del paciente en Supabase.
 
-This redesign removes those low-value labels, maximizes font sizes for the patient name, procedure, incision degrees, diopter, and toric `T` + axis, shows `"LENTE NO CALCULADA"` only when a lens is clinically required and missing, and applies full-card polarity inversion (`OD` black background / white text; `OI` white background / black text; `AO` distinct double-framed treatment).
+Los roles no médicos (recepción, coordinación, asesoría y quirófano) conservan `agenda-geclisa` y `RecepcionPacientesDia` sin cambios.
 
 ## Analysis
 
-### 1. Print Engine CSS Mismatch & `@media print` Override Risk
-* **Objection from Codebase Audit:** `handleImprimir()` in `ModalCartelesPechoA4.tsx` clones `innerHTML` into an isolated `iframe` styled by a hand-written CSS subset (`cssA4`) rather than Tailwind. Both `cssA4` and `@media print` hardcode `background: #ffffff !important; color: #000000 !important;` on `.etiqueta-pecho-card`. Any new Tailwind classes omitted from `cssA4` will render in preview and disappear on print, and the `!important` white background rule would revert `OD` cards to white when printed.
-* **Resolution:** Replace ad-hoc color/border utilities in `renderEtiqueta` with explicit semantic classes (`.etiqueta-od`, `.etiqueta-oi`, `.etiqueta-ao`, `.qr-quiet-zone`, `.lio-box`, etc.) defined identically in both `<style jsx global>` and `cssA4`, with `-webkit-print-color-adjust: exact !important; print-color-adjust: exact !important;` enabled. Unify preview and print padding so `4x2` (`74.25mm` height) never clips unexpectedly.
+### Contradicciones Inventivas y Resolución
 
-### 2. Full-Card Black `OD` vs. QR Quiet Zone & Laser Printer Hardware Margins
-* **Contradiction:** Full-bleed black `#000000` to the `0mm` paper edge gets clipped unevenly by 3–5mm laser printer margins, and placing a QR code directly on black without sufficient white margin breaks optical reading by S224/camera scanners.
-* **Resolution:** Keep a thin `2mm` white outer safety margin inside each dashed cut cell wrapping the full-black `OD` inner surface, and wrap the QR code in a white quiet-zone container (`6px` padding + `margin: 2` in `QRCode.toDataURL`). Invert all nested badges/borders inside `OD` (`SALA`, `Dioptría`, `Toric`, `Incisión` → white background / black text or white borders). Differentiate `AO` (Ambos Ojos) from `OI` using a thick double-line outer frame plus a solid black eye strip.
+1. **Identidad personal en Geclisa vs. fricción en consultorio**:
+   Cada acción de agenda y estado en Geclisa debe ejecutarse con el JWT del médico (`token_override` obligatorio en `GeclisaClient`, sin fallback al token de servicio técnico) para mantener auditoría real y preferencias por profesional. Pedir credenciales en cada pantalla rompería el flujo de atención. La resolución es unificar la sesión de "Mis Pacientes" con `GeclisaPhysicianSessionManager` y `ModalSesionGeclisa` (ya existentes para prescripciones electrónicas): el médico inicia sesión una vez al comenzar su jornada y reutiliza ese token en RAM tanto para su agenda como para firmar recetas en `ModalHistoriaClinica`.
 
-### 3. Clinical LIO Logic & Typography Allocation
-* **Objection from Codebase Audit:** Existing LIO rendering contains unsafe falsy fallbacks: `t.lente_torico_eje || 90` silently converts a `0°` axis into `90°`, and `t.lente_dioptria ? ... : 'N/D'` treats `0 D` as `'N/D'`. Also, `requiereLenteSemantico` matches `p.includes('IMPL')`, which can trigger `"LENTE NO CALCULADA"` on non-IOL implants (e.g., valve or stromal implants).
-* **Resolution:** Use explicit null/empty checks (`!== null && !== undefined && !== ''`) for `lente_dioptria` and `lente_torico_eje` (rendering `S/D` or omitting axis rather than fabricating `90°`), refine `requiereLenteSemantico` to avoid non-IOL false positives, omit the IOL block completely when `!exigeLioClinico && !tieneLioCargado`, show `"LENTE NO CALCULADA"` when `exigeLioClinico && !tieneLioCargado`, and place enlarged `Incisión`, `Dioptría`, and `T + eje` on the primary IOL row with `lente_tipo` and `Lote` below. Remove the 2-line clamp on `Procedimiento` so it expands when the IOL block is omitted.
+2. **Agenda en vivo en Geclisa vs. Historia Clínica en Supabase**:
+   La agenda, la privacidad y los estados de atención viven en Geclisa, mientras que la Historia Clínica oftalmológica (`oftalmo_*`) vive en Supabase. Abrir `ModalHistoriaClinica` pasando directamente `ficha_id` (bug actual en `agenda-geclisa/page.tsx`) falla porque `GET /api/oftalmo/historia/{pacienteId}` espera el UUID local de `pacientes`. Sincronizar toda la agenda de forma masiva crearía pacientes fantasma que no asistieron. La resolución es ejecutar una importación/vinculación **just-in-time** vía `POST /api/geclisa/pacientes/importar` (patrón ya usado en `historias-clinicas/page.tsx`) recién cuando el médico abre la Historia Clínica.
+
+3. **Dependencia de `meId` en `validar-carga/{meId}` vs. turnos sin atención generada**:
+   En `backend/swagger_geclisa.json`, `GET /api/Atenciones/validar-carga/{meId}` exige `meId` entero en el path, pero un turno listado por `turnos-por-dia` puede no tener `meId` hasta que sea recepcionado o pase a atención. Llamarlo con `0` o `null` fallará; omitirlo siempre podría saltarse bloqueos de negocio de Geclisa. La resolución propuesta es una compuerta condicional: ejecutar `validar-carga/{meId}` y `verificar-deuda-atencion/{meId}` solo cuando `meId > 0`, y usar `verificar-deuda-turno` cuando aún no existe `meId`, sujeto a verificación empírica del comportamiento real de Geclisa Web antes de implementar.
+
+### Hallazgos de Arquitectura, Código y Riesgos Operativos
+
+* **Diferencias de contrato en Centrovisión (`backend/swagger_geclisa.json`)**: A diferencia de los chunks capturados de `fertilidadmendoza.com.ar:98`, el Swagger de Centrovisión expone `paciente-en-curso/{preId}`, `marcar-paciente-en-curso` y `cerrar-paciente-en-curso/{preId}` (en lugar de `*-en-consultorio`) y no expone `/api/mis-pacientes/otras-atenciones-del-dia`. La vista del día debe apoyarse exclusivamente en `turnos-por-dia` + `paciente-en-curso/{preId}`.
+* **Sesiones en RAM ante múltiples workers**: `GeclisaPhysicianSessionManager` guarda las sesiones en memoria del proceso Python (`self._sessions`). Si el backend en Railway corre con más de un worker o se reinicia, el médico perderá su sesión Geclisa de forma intermitente. Con un único worker funciona tal como está; con múltiples workers requerirá sticky sessions o un almacén efímero compartido cifrado con TTL.
+* **Validación autoritativa de `preId` y perfil**: Todo médico debe tener `geclisa_pre_id` y `geclisa_username` configurados en `usuarios_perfil`. El backend debe tomar el `preId` desde el perfil autenticado o desde `/api/Usuarios/current`, nunca confiar en un `preId` arbitrario enviado por el cliente ni usar valores hardcodeados de respaldo.
+* **Modularidad**: Las rutas nuevas deben vivir en un router FastAPI dedicado fuera de `backend/app/main.py`, con una dependencia compartida que traduzca `GeclisaUnauthorizedError` en un código explícito (`GECLISA_SESSION_REQUIRED` / `GECLISA_SESSION_EXPIRED`) y mutaciones con `allow_retry=False` para evitar duplicar cambios de estado en Geclisa. En frontend, se registra `mis-pacientes` en `modules.ts` y `LANDING_PAGE_OPTIONS` para asignarlo como pantalla inicial del rol médico.
+
+### Trade-offs Secundarios y Resultado Final Ideal (IFR)
+
+* **Caché corto de catálogos vs. grilla en vivo**: Catálogos por `preId` (`datos-iniciales`, `profesionales`, `servicios`, `consultorios`, `ubicaciones-por-profesional`) pueden cachearse brevemente por sesión para agilizar la navegación entre fechas, mientras `turnos-por-dia` y `paciente-en-curso/{preId}` se consultan siempre en vivo.
+* **Resultado Final Ideal**: El médico entra al CRM en `/mis-pacientes`, autentica su sesión Geclisa una sola vez por jornada, gestiona sus turnos y estados del día sin salir del CRM y abre la Historia Clínica local en un clic con el paciente vinculado automáticamente, mientras recepción y administración continúan operando `agenda-geclisa` y `RecepcionPacientesDia` sin alteraciones.
 
 ## Goals vs. Non-Goals
 
 * **In-Scope Goals:**
-  * Remove `"CENTROVISIÓN QUIRÚRGICO"`, `obraSocial`, `"CIRUGÍA SIN IMPLANTE DE LIO"`, `"LENTE INTRAOCULAR (LIO)"`, and `[ ] Dilatación / [ ] Consentimiento / [ ] Alergias` from both `3x2` and `4x2` stickers.
-  * Keep `Fecha • Hora`, `SALA`, `#CódigoTurno`, `Cirujano`, `Nombre`, `DNI`, `Edad`, and (when applicable) `lente_tipo` + `Lote` alongside enlarged `Procedimiento`, `Incisión`, `Dioptría`, and `T + eje`.
-  * Render full black card / white text for `OD` (with white QR quiet zone), white card / black text for `OI`, and distinct double-border styling for `AO`.
-  * Omit the IOL block for non-IOL surgeries and show `"LENTE NO CALCULADA"` when IOL is required but unassigned.
-  * Fix `cssA4` / `@media print` parity and `0°` / `0 D` falsy clinical bugs.
+  * Autenticación individual del médico contra Geclisa reutilizando `GeclisaPhysicianSessionManager` y `ModalSesionGeclisa`.
+  * Grilla por fecha (`turnos-por-dia`), filtros (`datos-iniciales`, `profesionales`, `servicios/{preId}`, `consultorios/{preId}`, `ubicaciones-por-profesional/{preId}`, `prestadores-cronogramas-vigentes`) y guardado de filtros (`config-turnos-patient-per-day-by-profesional`).
+  * Control de nivel de privacidad (`niveles-privacidad`, `actualizar-nivel-privacidad`).
+  * Acciones de estado en Geclisa: paciente en curso (`paciente-en-curso/{preId}`, `marcar-paciente-en-curso`, `cerrar-paciente-en-curso/{preId}`), marcar atendido / no atendido y verificación de deuda (`verificar-deuda-atencion/{meId}`, `verificar-deuda-turno`).
+  * Apertura de `ModalHistoriaClinica` del CRM resolviendo o creando automáticamente el paciente local vía `POST /api/geclisa/pacientes/importar`.
+  * Reemplazo de `agenda-geclisa` y `RecepcionPacientesDia` en navegación y landing page exclusivamente para el perfil médico.
 * **Out-of-Scope Non-Goals:**
-  * Changing patient wristband printing (`ModalImprimirPulsera`) or surgical schedule PDFs.
-  * Removing `3x2` or `4x2` layout options (both remain supported).
+  * Videoconsulta (`verificar-configuracion-videoconsulta`, `configuracion-videoconsulta`, `enviar-email-videoconsulta`).
+  * Validación de sobreturnos (`validar-entreturno`).
+  * Integración de acciones propias del pipeline del CRM de `RecepcionPacientesDia` (pulseras, escáner QR, consentimientos pre-quirúrgicos).
+  * Modificación o retiro de `agenda-geclisa` y `RecepcionPacientesDia` para recepción, coordinación u otros roles no médicos.
 
 ## Alternatives Weighed
 
-* **Banner-only eye differentiation (keep white background on `OD`):** Rejected by author — full-card black vs. white contrast provides faster visual identification in the operating room.
-* **Removing `lente_tipo` / `Lote` or header metadata (`#CódigoTurno`, `Edad`):** Rejected by author — all remaining header, patient, and LIO fields must be preserved.
+* **Usar cuenta técnica compartida de Geclisa en el backend**: Descartado porque impide auditar cambios de estado bajo el médico real y pisa filtros guardados y niveles de privacidad entre profesionales.
+* **Sincronizar toda la agenda diaria en Supabase al cargar el día**: Descartado porque genera registros de pacientes que no asisten y crea dos fuentes de verdad desincronizadas frente a Geclisa.
+* **Pasar `ficha_id` directamente a `ModalHistoriaClinica` (patrón actual de `agenda-geclisa`)**: Descartado porque `ModalHistoriaClinica` consulta `GET /api/oftalmo/historia/{uuid}` con el UUID de `pacientes` en Supabase y falla con un ID numérico de Geclisa.
 
 ## Key Decisions & Staging for Next Steps
 
-1. Use semantic print-safe classes across `<style jsx global>` and `handleImprimir()` `cssA4` with `print-color-adjust: exact` and a `2mm` outer white margin on cut cells.
-2. Wrap the QR code in an explicit white quiet zone (`margin: 2` + `6px` white padding) so `OD` black cards scan reliably.
-3. Fix `0°` toric axis and `0 D` diopter falsy checks and refine `requiereLenteSemantico` to prevent false `"LENTE NO CALCULADA"` warnings on non-IOL implants.
-4. Allocate freed vertical space to enlarged `Procedimiento` and primary-row `Incisión`, `Dioptría`, and `T + eje` scaled cleanly for both `3x2` and `4x2`.
+1. **Unificación de sesión**: Reutilizar `geclisa_physician_session_manager` y `ModalSesionGeclisa` como sesión única de jornada para "Mis Pacientes" y prescripciones.
+2. **Contratos verificados contra Centrovisión**: Usar `*-en-curso` y no depender de `otras-atenciones-del-dia` (ausente en `backend/swagger_geclisa.json`).
+3. **Resolución lazy de paciente**: Invocar `POST /api/geclisa/pacientes/importar` antes de abrir `ModalHistoriaClinica`.
+4. **Pendiente antes de `/egm-draft` / implementación**:
+   * Confirmar con traza real o chunk de Centrovisión qué devuelve `turnos-por-dia` cuando no hay `meId` y si `validar-carga/{meId}` aplica solo con `meId > 0` o si `marcar-paciente-en-curso` lo genera.
+   * Verificar si el despliegue en Railway corre con 1 worker o múltiples workers para definir si `GeclisaPhysicianSessionManager` en RAM es suficiente.
+   * Definir umbrales concretos de aceptación (ej. latencia máxima aceptable de carga y manejo de errores de Geclisa) para reemplazar el criterio subjetivo de "experiencia fluida".

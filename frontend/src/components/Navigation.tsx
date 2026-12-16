@@ -65,6 +65,7 @@ interface NavItem {
 const allNavItems: NavItem[] = [
   { code: 'dashboard', label: 'Dashboard', href: '/', icon: LayoutDashboard },
   { code: 'agenda-geclisa', label: 'Agenda Geclisa', href: '/agenda-geclisa', icon: Calendar },
+  { code: 'mis-pacientes', label: 'Mis Pacientes', href: '/mis-pacientes', icon: Stethoscope },
   { code: 'historias-clinicas', label: 'Historias Clínicas', href: '/historias-clinicas', icon: ClipboardPlus },
   { code: 'chat', label: 'Chats / WhatsApp', href: '/chat', icon: MessageSquare },
   {

@@ -1,0 +1,167 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+import pytest
+
+from app.auth import PhysicianContext
+from app.routers.mis_pacientes_router import (
+    _perm_filtros,
+    _perm_gestionar,
+    _perm_ver,
+    router as mis_pacientes_router,
+)
+from app.services.geclisa_auth_service import GeclisaPhysicianSessionManager
+from app.services.geclisa_client import GeclisaClient, GeclisaUnauthorizedError
+
+
+def _make_physician(pre_id: int = 969) -> PhysicianContext:
+    return PhysicianContext(
+        usuario_perfil_id="11111111-1111-1111-1111-111111111111",
+        nombre_completo="Dr. Sabatini Luciano",
+        rol_codigo="medico",
+        prestador_id="22222222-2222-2222-2222-222222222222",
+        geclisa_pre_id=pre_id,
+        geclisa_username="lsabatini",
+        id_refeps="12345",
+        sexo="M",
+        esp_id_default=37,
+        matricula="MP1234",
+    )
+
+
+def _build_test_app() -> FastAPI:
+    app = FastAPI()
+    app.include_router(mis_pacientes_router)
+    app.dependency_overrides[_perm_ver] = lambda: "11111111-1111-1111-1111-111111111111"
+    app.dependency_overrides[_perm_gestionar] = lambda: "11111111-1111-1111-1111-111111111111"
+    app.dependency_overrides[_perm_filtros] = lambda: "11111111-1111-1111-1111-111111111111"
+    return app
+
+
+def test_missing_geclisa_session_returns_401_required():
+    app = _build_test_app()
+    client = TestClient(app)
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value=None):
+        resp = client.get("/api/mis-pacientes/turnos")
+    assert resp.status_code == 401
+    assert resp.json()["detail"]["code"] == "GECLISA_SESSION_REQUIRED"
+
+
+def test_geclisa_401_invalidates_session_and_returns_expired():
+    app = _build_test_app()
+    client = TestClient(app)
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.invalidate_session") as mock_inv, \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_mis_pacientes_turnos_por_dia", side_effect=GeclisaUnauthorizedError("401")):
+        resp = client.get("/api/mis-pacientes/turnos")
+    assert resp.status_code == 401
+    assert resp.json()["detail"]["code"] == "GECLISA_SESSION_EXPIRED"
+    mock_inv.assert_called_once_with("11111111-1111-1111-1111-111111111111")
+
+
+def test_cross_prestador_pre_id_is_rejected_with_403():
+    app = _build_test_app()
+    client = TestClient(app)
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(969)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"):
+        resp = client.get("/api/mis-pacientes/turnos?pre_id=999")
+    assert resp.status_code == 403
+
+
+def test_rbac_denies_without_permission():
+    app = FastAPI()
+    app.include_router(mis_pacientes_router)
+
+    def _deny():
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    app.dependency_overrides[_perm_ver] = _deny
+    client = TestClient(app)
+    resp = client.get("/api/mis-pacientes/turnos")
+    assert resp.status_code == 403
+
+
+def test_mutations_enforce_token_override_and_allow_retry_false():
+    gc = GeclisaClient()
+    with pytest.raises(GeclisaUnauthorizedError):
+        gc._request_with_physician_token("POST", "/api/mis-pacientes/marcar-atendido", "")
+
+    mock_resp = SimpleNamespace(status_code=200, text=json.dumps({"ok": True}), json=lambda: {"ok": True}, raise_for_status=lambda: None)
+    with patch.object(gc, "_do_request", return_value=mock_resp) as mock_req:
+        gc.marcar_atendido({"turnoId": 10}, token_override="med-jwt")
+        gc.marcar_no_atendido({"turnoId": 10}, token_override="med-jwt")
+        gc.marcar_paciente_en_curso({"turnoId": 10}, token_override="med-jwt")
+        gc.cerrar_paciente_en_curso(969, token_override="med-jwt")
+        gc.guardar_config_turnos_profesional(969, True, False, token_override="med-jwt")
+        gc.actualizar_nivel_privacidad({"nivelPrivacidadId": 1}, token_override="med-jwt")
+
+    assert mock_req.call_count == 6
+    for call in mock_req.call_args_list:
+        assert call.kwargs["allow_retry"] is False
+        assert call.kwargs["headers"]["Authorization"] == "Bearer med-jwt"
+
+
+def test_session_manager_encrypted_redis_roundtrip(monkeypatch):
+    monkeypatch.setenv("GECLISA_SESSION_SECRET", "super-secret-key-for-tests")
+    store = {}
+    fake_redis = MagicMock()
+    fake_redis.setex.side_effect = lambda k, ttl, v: store.__setitem__(k, v)
+    fake_redis.get.side_effect = lambda k: store.get(k)
+    fake_redis.delete.side_effect = lambda k: store.pop(k, None)
+
+    with patch.object(GeclisaPhysicianSessionManager, "_init_redis_client", return_value=fake_redis):
+        mgr1 = GeclisaPhysicianSessionManager()
+        mgr2 = GeclisaPhysicianSessionManager()
+
+    with patch("app.services.geclisa_client.geclisa_client._do_request") as mock_req, \
+         patch("app.services.geclisa_client.geclisa_client.obtener_usuario_actual", return_value={"usuarioNom": "lsabatini", "usuarioId": 77}):
+        mock_req.return_value = SimpleNamespace(
+            status_code=200,
+            json=lambda: {"access_token": "jwt-physician-abc", "expires_in": 3600},
+        )
+        status = mgr1.login("prof-1", "prest-1", "lsabatini", "lsabatini", "pass")
+
+    assert status["activa"] is True
+    # Another worker instance (mgr2) can read the encrypted session from shared Redis
+    assert mgr2.get_active_token("prof-1") == "jwt-physician-abc"
+    assert b"jwt-physician-abc" not in list(store.values())[0]
+    mgr2.invalidate_session("prof-1")
+    assert mgr1.get_active_token("prof-1") is None
+
+
+def test_state_mutations_require_me_id():
+    app = _build_test_app()
+    client = TestClient(app)
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"):
+        r1 = client.post("/api/mis-pacientes/en-curso/marcar", json={"turno_id": 10, "me_id": 0})
+        r2 = client.post("/api/mis-pacientes/atendido", json={"turno_id": 10, "me_id": 0})
+        r3 = client.post("/api/mis-pacientes/no-atendido", json={"turno_id": 10, "me_id": 0})
+    assert r1.status_code == 400
+    assert r2.status_code == 400
+    assert r3.status_code == 400
+
+
+def test_validar_apertura_hc_blocks_on_validar_carga_and_allows_clean():
+    app = _build_test_app()
+    client = TestClient(app)
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.validar_carga_atencion", return_value={"puedeCargar": False, "mensaje": "Bloqueado"}):
+        r_block = client.post("/api/mis-pacientes/validar-apertura-hc", json={"me_id": 137286, "turno_id": 10})
+    assert r_block.status_code == 200
+    assert r_block.json()["permitido"] is False
+    assert r_block.json()["bloqueo"] == "VALIDAR_CARGA"
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.validar_carga_atencion", return_value={"puedeCargar": True}):
+        r_ok = client.post("/api/mis-pacientes/validar-apertura-hc", json={"me_id": 137286, "turno_id": 10})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["permitido"] is True
+

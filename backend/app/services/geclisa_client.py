@@ -2839,6 +2839,213 @@ class GeclisaClient:
             return {"success": True, "status_code": resp.status_code}
         return {"success": False, "status_code": resp.status_code, "error": resp.text[:400] or f"HTTP {resp.status_code}"}
 
+    # ====================================================================
+    # MÓDULO MIS PACIENTES (AUTENTICACIÓN MÉDICA INDIVIDUAL OBLIGATORIA)
+    # ====================================================================
+
+    def _request_with_physician_token(
+        self,
+        method: str,
+        path: str,
+        token_override: str,
+        *,
+        allow_retry: bool = True,
+        allow_404_none: bool = False,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: int = 15,
+    ) -> Any:
+        """
+        Ejecuta una petición contra Geclisa exigiendo el token del médico (sin fallback
+        al token técnico) y traduce HTTP 401 en GeclisaUnauthorizedError.
+        """
+        clean_token = (token_override or "").strip()
+        if not clean_token:
+            raise GeclisaUnauthorizedError("Se requiere token activo de médico en Geclisa.")
+
+        url = f"{self.base_url}{path}"
+        headers = self._get_headers(token_override=clean_token)
+        resp = self._do_request(
+            method,
+            url,
+            headers=headers,
+            params=params,
+            json=json_body,
+            timeout=timeout,
+            allow_retry=allow_retry,
+        )
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("La sesión Geclisa del médico expiró o fue rechazada (HTTP 401).")
+        if allow_404_none and resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        if resp.status_code == 204 or not (resp.text or "").strip():
+            return {"success": True, "status_code": resp.status_code}
+        try:
+            return resp.json()
+        except Exception:
+            return {"raw": resp.text, "status_code": resp.status_code}
+
+    def get_mis_pacientes_datos_iniciales(self, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", "/api/mis-pacientes/datos-iniciales", token_override)
+
+    def get_mis_pacientes_servicios(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", f"/api/mis-pacientes/servicios/{pre_id}", token_override)
+
+    def get_mis_pacientes_consultorios(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", f"/api/mis-pacientes/consultorios/{pre_id}", token_override)
+
+    def get_mis_pacientes_ubicaciones(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET", f"/api/mis-pacientes/ubicaciones-por-profesional/{pre_id}", token_override
+        )
+
+    def get_prestadores_cronogramas_vigentes(self, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET", "/api/mis-pacientes/prestadores-cronogramas-vigentes", token_override
+        )
+
+    def get_niveles_privacidad(self, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", "/api/Taxonomy/niveles-privacidad", token_override)
+
+    def get_mis_pacientes_turnos_por_dia(
+        self,
+        pre_id: int,
+        token_override: str,
+        *,
+        fecha: Optional[str] = None,
+        serv_id: Optional[int] = None,
+        cons_id: Optional[int] = None,
+        ubic_id: Optional[int] = None,
+        ocultar_turnos_libres: bool = False,
+        ocultar_atendidos_no_recep: bool = False,
+        solo_sin_diagnostico: bool = False,
+    ) -> Any:
+        params: Dict[str, Any] = {
+            "preId": pre_id,
+            "ocultarTurnosLibres": ocultar_turnos_libres,
+            "ocultarAtendidosNoRecep": ocultar_atendidos_no_recep,
+            "soloSinDiagnostico": solo_sin_diagnostico,
+        }
+        if fecha:
+            params["fecha"] = fecha
+        if serv_id is not None:
+            params["servId"] = serv_id
+        if cons_id is not None:
+            params["consId"] = cons_id
+        if ubic_id is not None:
+            params["ubicId"] = ubic_id
+        return self._request_with_physician_token(
+            "GET", "/api/mis-pacientes/turnos-por-dia", token_override, params=params
+        )
+
+    def get_paciente_en_curso(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            f"/api/mis-pacientes/paciente-en-curso/{pre_id}",
+            token_override,
+            allow_404_none=True,
+        )
+
+    def guardar_config_turnos_profesional(
+        self,
+        pre_id: int,
+        oculta_turnos_libres: bool,
+        oculta_turnos_aten_y_no_recep: bool,
+        token_override: str,
+    ) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/Prestadores/config-turnos-patient-per-day-by-profesional",
+            token_override,
+            allow_retry=False,
+            params={
+                "preId": pre_id,
+                "OcultaTurnosLibres": oculta_turnos_libres,
+                "OcultaTurnosAtenyNoRecep": oculta_turnos_aten_y_no_recep,
+            },
+        )
+
+    def actualizar_nivel_privacidad(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/actualizar-nivel-privacidad",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def marcar_paciente_en_curso(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/marcar-paciente-en-curso",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def cerrar_paciente_en_curso(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            f"/api/mis-pacientes/cerrar-paciente-en-curso/{pre_id}",
+            token_override,
+            allow_retry=False,
+        )
+
+    def marcar_atendido(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/marcar-atendido",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def marcar_no_atendido(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/marcar-no-atendido",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def verificar_deuda_atencion(self, me_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET", f"/api/mis-pacientes/verificar-deuda-atencion/{me_id}", token_override
+        )
+
+    def verificar_deuda_turno(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/verificar-deuda-turno",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def validar_carga_atencion(
+        self,
+        me_id: int,
+        token_override: str,
+        *,
+        turno_id: Optional[int] = None,
+        es_copia: bool = False,
+        origen_atencion: str = "MIS_PACIENTES",
+    ) -> Any:
+        params: Dict[str, Any] = {
+            "esCopia": es_copia,
+            "origenAtencion": origen_atencion,
+        }
+        if turno_id is not None:
+            params["turnoId"] = int(turno_id)
+        return self._request_with_physician_token(
+            "GET",
+            f"/api/Atenciones/validar-carga/{me_id}",
+            token_override,
+            params=params,
+        )
+
 # Instancia global reutilizable
 geclisa_client = GeclisaClient()
 

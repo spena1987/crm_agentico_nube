@@ -1,0 +1,109 @@
+.appointment-item {
+  border-left: 12px solid #cbd5e1;
+  background-color: #ffffff;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.appointment-reservado {
+  border-left: 12px solid rgba(171, 235, 202, 0.95);
+  background-color: rgba(171, 235, 202, 0.8);
+}
+.appointment-reservado:hover {
+  background-color: rgba(171, 235, 202, 0.95);
+}
+
+.appointment-confirmado {
+  border-left: 12px solid rgba(100, 155, 100, 0.74);
+  background-color: rgba(100, 155, 100, 0.8);
+}
+.appointment-confirmado:hover {
+  background-color: rgba(100, 155, 100, 0.74);
+}
+
+.appointment-espera {
+  border-left: 12px solid rgba(255, 255, 32, 0.81);
+  background-color: rgba(255, 255, 32, 0.8);
+}
+.appointment-espera:hover {
+  background-color: rgba(255, 255, 32, 0.81);
+}
+
+.appointment-atendido {
+  border-left: 12px solid rgba(154, 202, 231, 0.75);
+  background-color: rgba(154, 202, 231, 0.67);
+}
+.appointment-atendido:hover {
+  background-color: rgba(154, 202, 231, 0.75);
+}
+
+.appointment-sobreturno {
+  border-left: 12px solid #f6a24d;
+  background-color: #f6a24d;
+}
+.appointment-sobreturno:hover {
+  background-color: #f18613;
+}
+
+.appointment-sesiones {
+  border-left: 12px solid rgba(122, 84, 182, 0.75);
+  background-color: rgba(122, 84, 182, 0.8);
+}
+.appointment-sesiones:hover {
+  background-color: rgba(122, 84, 182, 0.75);
+}
+
+.appointment-circuito,
+.appointment-chequeo {
+  border-left: 12px solid #b3e5fc;
+  background-color: rgba(179, 229, 252, 0.8);
+  border-top: 2px solid #9c27b0;
+  border-right: 2px solid #9c27b0;
+  border-bottom: 2px solid #9c27b0;
+}
+.appointment-circuito:hover,
+.appointment-chequeo:hover {
+  background-color: #b3e5fc;
+}
+
+.appointment-sin-turno {
+  border-left: 12px solid #ffeb3b;
+  background-color: rgba(255, 235, 59, 0.8);
+  border-top: 1px solid #f44336;
+  border-right: 1px solid #f44336;
+  border-bottom: 1px solid #f44336;
+}
+.appointment-sin-turno:hover {
+  background-color: #ffeb3b;
+}
+
+.appointment-libre {
+  border-left: 12px solid #e0e0e0;
+  background-color: hsla(0, 0%, 87.8%, 0.8);
+}
+.appointment-libre:hover {
+  background-color: #e0e0e0;
+}
+.appointment-libre-selected {
+  box-shadow: inset 0 0 0 2px rgba(106, 100, 100, 0.69);
+}
+
+.appointment-excepcion {
+  border-left: 12px solid rgba(48, 48, 48, 0.25);
+  background-color: rgba(48, 48, 48, 0.22);
+}
+
+.appointment-feriado {
+  border-left: 12px solid rgba(1, 88, 155, 0.51);
+  background-color: rgba(1, 88, 155, 0.55);
+}
+
+.appointment-inconsistencia-consultorio {
+  box-shadow: inset 3px 0 0 0 #f57c00;
+  cursor: not-allowed;
+}
+.appointment-inconsistencia-consultorio.appointment-sobreturno {
+  background-color: rgba(245, 123, 0, 0.5);
+}
+.appointment-inconsistencia-consultorio.appointment-sobreturno:hover {
+  background-color: rgba(245, 123, 0, 0.8);
+}

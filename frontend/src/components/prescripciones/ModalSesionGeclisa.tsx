@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { KeyRound, Lock, LogOut, ShieldCheck, X, AlertCircle } from 'lucide-react'
 import { prescripcionesApi, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
 
@@ -21,6 +21,12 @@ export default function ModalSesionGeclisa({
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (sesionEstado?.geclisa_username && !username) {
+      setUsername(sesionEstado.geclisa_username)
+    }
+  }, [sesionEstado?.geclisa_username, username])
 
   if (!isOpen) return null
 
@@ -64,7 +70,7 @@ export default function ModalSesionGeclisa({
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900">Sesión Geclisa del Médico</h3>
-              <p className="text-xs text-slate-500">Autenticación por jornada (Ley 27.553) • Sin guardado de clave</p>
+              <p className="text-xs text-slate-500">Autenticación por jornada • Sin guardado de clave</p>
             </div>
           </div>
           <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
@@ -97,7 +103,7 @@ export default function ModalSesionGeclisa({
           ) : (
             <form onSubmit={handleLogin} className="space-y-3.5">
               <p className="text-xs text-slate-600 leading-relaxed">
-                Ingresá tus credenciales personales de Geclisa para firmar y emitir recetas electrónicas, indicaciones y certificados durante tu jornada.
+                Ingresá tus credenciales personales de Geclisa para operar Mis Pacientes y emitir prescripciones electrónicas durante tu jornada.
               </p>
 
               {error && (

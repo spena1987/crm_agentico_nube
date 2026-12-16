@@ -168,15 +168,29 @@ export async function apiFetch(endpoint: string, options: ApiFetchOptions = {}):
   }
 
   // Si retorna 401, reintentar una sola vez tras renovar sesión de forma serializada
+  // (excepto cuando el backend informa expiración/falta de sesión Geclisa del médico)
   if (res.status === 401) {
+    let isGeclisaSessionError = false
     try {
-      const refreshedSession = await refreshSessionDeduped()
-      if (refreshedSession?.access_token) {
-        const retryHeaders = { ...authHeaders, Authorization: `Bearer ${refreshedSession.access_token}` }
-        res = await executeFetch(retryHeaders)
+      const cloned = await res.clone().json()
+      const errCode = cloned?.detail?.code
+      if (errCode === 'GECLISA_SESSION_REQUIRED' || errCode === 'GECLISA_SESSION_EXPIRED') {
+        isGeclisaSessionError = true
       }
     } catch {
-      // Si falla renovación, retornar respuesta 401 original
+      // Ignorar si el cuerpo no es JSON
+    }
+
+    if (!isGeclisaSessionError) {
+      try {
+        const refreshedSession = await refreshSessionDeduped()
+        if (refreshedSession?.access_token) {
+          const retryHeaders = { ...authHeaders, Authorization: `Bearer ${refreshedSession.access_token}` }
+          res = await executeFetch(retryHeaders)
+        }
+      } catch {
+        // Si falla renovación, retornar respuesta 401 original
+      }
     }
   }
 
