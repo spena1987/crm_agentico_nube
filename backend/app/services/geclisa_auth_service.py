@@ -85,11 +85,17 @@ class GeclisaPhysicianSessionManager:
     def _init_redis_client() -> Any:
         redis_url = (os.getenv("REDIS_URL") or "").strip()
         if not redis_url:
+            logger.error("REDIS_URL no configurada; sesiones Geclisa caerán a RAM local y pueden fallar entre múltiples workers.")
             return None
         try:
             import redis
 
-            client = redis.Redis.from_url(redis_url, decode_responses=False, socket_timeout=2)
+            client = redis.Redis.from_url(
+                redis_url,
+                decode_responses=False,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
             client.ping()
             return client
         except Exception as exc:

@@ -165,3 +165,63 @@ def test_validar_apertura_hc_blocks_on_validar_carga_and_allows_clean():
     assert r_ok.status_code == 200
     assert r_ok.json()["permitido"] is True
 
+
+def test_turnos_redis_cache_hit_and_serv_id_filter():
+    app = _build_test_app()
+    client = TestClient(app)
+    cached_agenda = [
+        {"turnoId": 1, "hsIni": "08:00", "_serv_id": 10},
+        {"turnoId": 2, "hsIni": "08:30", "_serv_id": 20},
+    ]
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router._redis_get_json", return_value=cached_agenda), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_mis_pacientes_turnos_por_dia", side_effect=AssertionError("No debe llamar Geclisa en cache hit")):
+        r_all = client.get("/api/mis-pacientes/turnos?fecha=2026-12-17")
+        r_serv = client.get("/api/mis-pacientes/turnos?fecha=2026-12-17&serv_id=20")
+
+    assert r_all.status_code == 200
+    assert len(r_all.json()) == 2
+    assert r_serv.status_code == 200
+    assert [t["turnoId"] for t in r_serv.json()] == [2]
+
+
+def test_cerrar_en_curso_invalidates_turnos_redis_cache():
+    app = _build_test_app()
+    client = TestClient(app)
+    deleted_keys = []
+
+    class _FakeRedisScan:
+        def scan_iter(self, match=None, count=100):
+            assert match == "mp:turnos:969:*"
+            return iter(["mp:turnos:969:2026-12-17:0:0", "mp:turnos:969:2026-12-17:1:0"])
+
+        def delete(self, *keys):
+            deleted_keys.extend(keys)
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.cerrar_paciente_en_curso", return_value={"success": True}), \
+         patch("app.routers.mis_pacientes_router.get_geclisa_redis_client", return_value=_FakeRedisScan()):
+        resp = client.post("/api/mis-pacientes/en-curso/cerrar")
+
+    assert resp.status_code == 200
+    assert len(deleted_keys) == 2
+
+
+def test_bulkhead_full_returns_503_immediately():
+    from app.services.geclisa_client import GeclisaBulkheadFull
+
+    app = _build_test_app()
+    client = TestClient(app)
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router._redis_get_json", return_value=None), \
+         patch("app.routers.mis_pacientes_router._get_servicios_cached", side_effect=GeclisaBulkheadFull("saturado")):
+        resp = client.get("/api/mis-pacientes/turnos?fecha=2026-12-17")
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["code"] == "GECLISA_SATURATED"
+
+

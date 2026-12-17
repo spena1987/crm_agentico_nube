@@ -4,11 +4,10 @@ Todas las operaciones requieren sesión médica autenticada en Geclisa (sin fall
 y validan `prestadores.geclisa_pre_id` desde el perfil autenticado.
 """
 
-from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -16,19 +15,46 @@ import requests
 
 from app.auth import PhysicianContext, require_module_permission, resolve_authenticated_physician
 from app.services.geclisa_auth_service import geclisa_physician_session_manager
-from app.services.geclisa_client import GeclisaUnauthorizedError, geclisa_client
+from app.services.geclisa_client import (
+    GeclisaBulkheadFull,
+    GeclisaUnauthorizedError,
+    _redis_get_json,
+    _redis_set_json,
+    geclisa_client,
+    get_geclisa_redis_client,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/mis-pacientes", tags=["Mis Pacientes"])
 
 _CATALOG_CACHE_TTL = 300.0
+_TURNOS_CACHE_TTL = 60
 _catalog_cache_lock = threading.Lock()
 _servicios_cache: Dict[int, Tuple[float, Any]] = {}
 _static_catalogs_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
 
 
+def _invalidate_turnos_cache_for_physician(pre_id: int) -> None:
+    client = get_geclisa_redis_client()
+    if client is None:
+        return
+    try:
+        pattern = f"mp:turnos:{pre_id}:*"
+        keys_to_delete: List[str] = []
+        for k in client.scan_iter(match=pattern, count=100):
+            keys_to_delete.append(k)
+        if keys_to_delete:
+            client.delete(*keys_to_delete)
+    except Exception:
+        pass
+
+
 def _get_servicios_cached(pre_id: int, token: str) -> Any:
+    redis_key = f"mp:servicios:{pre_id}"
+    cached_redis = _redis_get_json(redis_key)
+    if isinstance(cached_redis, list):
+        return cached_redis
     now = time.time()
     with _catalog_cache_lock:
         entry = _servicios_cache.get(pre_id)
@@ -37,6 +63,7 @@ def _get_servicios_cached(pre_id: int, token: str) -> Any:
     data = geclisa_client.get_mis_pacientes_servicios(pre_id, token_override=token)
     with _catalog_cache_lock:
         _servicios_cache[pre_id] = (time.time() + _CATALOG_CACHE_TTL, data)
+    _redis_set_json(redis_key, data, int(_CATALOG_CACHE_TTL))
     return data
 
 
@@ -169,6 +196,43 @@ def _execute_geclisa(
                 "message": "Tu sesión de Geclisa expiró. Volvé a iniciar sesión.",
             },
         )
+    except GeclisaBulkheadFull:
+        logger.warning(
+            "mis_pacientes_audit action=%s usuario_perfil_id=%s pre_id=%s turno_id=%s me_id=%s endpoint=%s status=503 reason=bulkhead_full",
+            action_name,
+            physician.usuario_perfil_id,
+            physician.geclisa_pre_id,
+            turno_id,
+            me_id,
+            endpoint_label,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "GECLISA_SATURATED",
+                "message": "Geclisa está respondiendo lento o con alta demanda. Reintentá en unos segundos.",
+            },
+        )
+    except requests.exceptions.ConnectionError as exc:
+        msg = str(exc)
+        if "circuit breaker" in msg.lower():
+            logger.warning(
+                "mis_pacientes_audit action=%s usuario_perfil_id=%s pre_id=%s turno_id=%s me_id=%s endpoint=%s status=503 reason=circuit_open",
+                action_name,
+                physician.usuario_perfil_id,
+                physician.geclisa_pre_id,
+                turno_id,
+                me_id,
+                endpoint_label,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "GECLISA_CIRCUIT_OPEN",
+                    "message": "Geclisa no responde temporalmente. Reintentá en unos segundos.",
+                },
+            )
+        raise HTTPException(status_code=502, detail=f"Error al comunicarse con Geclisa: {exc}")
     except requests.HTTPError as exc:
         status_code = exc.response.status_code if exc.response is not None else 502
         logger.warning(
@@ -225,43 +289,32 @@ def obtener_catalogos(
     pre_id = physician.geclisa_pre_id
 
     def _fetch_all():
-        now = time.time()
-        with _catalog_cache_lock:
-            static_entry = _static_catalogs_cache.get(pre_id)
-        static_valid = static_entry is not None and static_entry[0] > now
-
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            fut_cron = pool.submit(geclisa_client.get_prestadores_cronogramas_vigentes, token)
-            if static_valid:
+        redis_key = f"mp:catalogos:{pre_id}"
+        static_data = _redis_get_json(redis_key)
+        if not isinstance(static_data, dict):
+            now = time.time()
+            with _catalog_cache_lock:
+                static_entry = _static_catalogs_cache.get(pre_id)
+            if static_entry is not None and static_entry[0] > now:
                 static_data = static_entry[1]
-                cronogramas = fut_cron.result()
-                return {
-                    "pre_id": pre_id,
-                    **static_data,
-                    "cronogramas": cronogramas,
+            else:
+                servicios = geclisa_client.get_mis_pacientes_servicios(pre_id, token_override=token)
+                consultorios = geclisa_client.get_mis_pacientes_consultorios(pre_id, token_override=token)
+                ubicaciones = geclisa_client.get_mis_pacientes_ubicaciones(pre_id, token_override=token)
+                niveles_privacidad = geclisa_client.get_niveles_privacidad(token_override=token)
+                static_data = {
+                    "servicios": servicios,
+                    "consultorios": consultorios,
+                    "ubicaciones": ubicaciones,
+                    "niveles_privacidad": niveles_privacidad,
                 }
+                with _catalog_cache_lock:
+                    _servicios_cache[pre_id] = (time.time() + _CATALOG_CACHE_TTL, servicios)
+                    _static_catalogs_cache[pre_id] = (time.time() + _CATALOG_CACHE_TTL, static_data)
+                _redis_set_json(f"mp:servicios:{pre_id}", servicios, int(_CATALOG_CACHE_TTL))
+                _redis_set_json(redis_key, static_data, int(_CATALOG_CACHE_TTL))
 
-            fut_serv = pool.submit(geclisa_client.get_mis_pacientes_servicios, pre_id, token)
-            fut_cons = pool.submit(geclisa_client.get_mis_pacientes_consultorios, pre_id, token)
-            fut_ubic = pool.submit(geclisa_client.get_mis_pacientes_ubicaciones, pre_id, token)
-            fut_priv = pool.submit(geclisa_client.get_niveles_privacidad, token)
-
-            servicios = fut_serv.result()
-            consultorios = fut_cons.result()
-            ubicaciones = fut_ubic.result()
-            niveles_privacidad = fut_priv.result()
-            cronogramas = fut_cron.result()
-
-        static_data = {
-            "servicios": servicios,
-            "consultorios": consultorios,
-            "ubicaciones": ubicaciones,
-            "niveles_privacidad": niveles_privacidad,
-        }
-        with _catalog_cache_lock:
-            _servicios_cache[pre_id] = (time.time() + _CATALOG_CACHE_TTL, servicios)
-            _static_catalogs_cache[pre_id] = (time.time() + _CATALOG_CACHE_TTL, static_data)
-
+        cronogramas = geclisa_client.get_prestadores_cronogramas_vigentes(token_override=token)
         return {
             "pre_id": pre_id,
             **static_data,
@@ -292,7 +345,24 @@ def obtener_turnos_por_dia(
     target_pre_id = _assert_same_pre_id(physician, pre_id)
 
     def _fetch_turnos():
-        if serv_id is not None:
+        from datetime import datetime
+
+        fecha_key = (fecha or datetime.now().strftime("%Y-%m-%d")).split("T")[0]
+        can_use_cache = cons_id is None and ubic_id is None and not solo_sin_diagnostico
+        cache_key = f"mp:turnos:{target_pre_id}:{fecha_key}:{int(ocultar_turnos_libres)}:{int(ocultar_atendidos_no_recep)}"
+
+        if can_use_cache:
+            cached_agenda = _redis_get_json(cache_key)
+            if isinstance(cached_agenda, list):
+                if serv_id is None:
+                    return cached_agenda
+                return [
+                    item
+                    for item in cached_agenda
+                    if isinstance(item, dict) and (item.get("_serv_id") == serv_id or item.get("servId") == serv_id)
+                ]
+
+        if not can_use_cache and serv_id is not None:
             return geclisa_client.get_mis_pacientes_turnos_por_dia(
                 target_pre_id,
                 token_override=token,
@@ -305,7 +375,7 @@ def obtener_turnos_por_dia(
                 solo_sin_diagnostico=solo_sin_diagnostico,
             )
 
-        # Geclisa Centrovisión devuelve [] si no se especifica servId; consultar servicios del prestador en paralelo
+        # Geclisa Centrovisión devuelve [] si no se especifica servId; consultar servicios del prestador secuencialmente bajo el mamparo
         servicios = _get_servicios_cached(target_pre_id, token)
         serv_ids = [
             int(s["id"])
@@ -324,8 +394,10 @@ def obtener_turnos_por_dia(
                 solo_sin_diagnostico=solo_sin_diagnostico,
             )
 
-        def _fetch_for_serv(sid: int):
-            return sid, geclisa_client.get_mis_pacientes_turnos_por_dia(
+        combined = []
+        seen_keys = set()
+        for sid in serv_ids:
+            chunk = geclisa_client.get_mis_pacientes_turnos_por_dia(
                 target_pre_id,
                 token_override=token,
                 fecha=fecha,
@@ -336,14 +408,10 @@ def obtener_turnos_por_dia(
                 ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
                 solo_sin_diagnostico=solo_sin_diagnostico,
             )
-
-        combined = []
-        seen_keys = set()
-        with ThreadPoolExecutor(max_workers=min(4, len(serv_ids))) as pool:
-            chunks = list(pool.map(_fetch_for_serv, serv_ids))
-        for sid, chunk in chunks:
             if isinstance(chunk, list):
                 for item in chunk:
+                    if isinstance(item, dict):
+                        item.setdefault("_serv_id", sid)
                     tid = item.get("turnoId") if isinstance(item, dict) else None
                     key = (tid, sid) if tid else id(item)
                     if key not in seen_keys:
@@ -354,9 +422,7 @@ def obtener_turnos_por_dia(
         # Enriquecer con turFechaAtendido / turHoraAtendido cuando haya turnos finalizados
         if any(isinstance(t, dict) and t.get("atendido") is True for t in combined):
             try:
-                from datetime import datetime
-                fecha_ref = (fecha or datetime.now().strftime("%Y-%m-%d")).split("T")[0]
-                agenda_det = geclisa_client.obtener_agenda_prestador(target_pre_id, fecha_ref)
+                agenda_det = geclisa_client.obtener_agenda_prestador(target_pre_id, fecha_key)
                 by_tid = {
                     int(a["turno_id"]): (a.get("detalle_geclisa") or {})
                     for a in (agenda_det if isinstance(agenda_det, list) else [])
@@ -378,6 +444,15 @@ def obtener_turnos_por_dia(
                             item["fechaEspera"] = det["turFechaEspera"]
             except Exception as enrich_exc:
                 logger.debug(f"No se pudo enriquecer horaAtendido: {enrich_exc}")
+
+        if can_use_cache:
+            _redis_set_json(cache_key, combined, _TURNOS_CACHE_TTL)
+            if serv_id is not None:
+                return [
+                    item
+                    for item in combined
+                    if isinstance(item, dict) and (item.get("_serv_id") == serv_id or item.get("servId") == serv_id)
+                ]
 
         return combined
 
@@ -469,7 +544,7 @@ def marcar_paciente_en_curso(
     target_pre_id = _assert_same_pre_id(physician, body.pre_id)
     geclisa_body = _build_en_curso_body(body, target_pre_id)
     _require_me_id(geclisa_body.get("meId"), "marcar en consultorio")
-    return _execute_geclisa(
+    res = _execute_geclisa(
         physician,
         "marcar_en_curso",
         "/api/mis-pacientes/marcar-paciente-en-curso",
@@ -477,6 +552,8 @@ def marcar_paciente_en_curso(
         turno_id=geclisa_body.get("turnoId"),
         me_id=geclisa_body.get("meId"),
     )
+    _invalidate_turnos_cache_for_physician(target_pre_id)
+    return res
 
 
 @router.post("/en-curso/cerrar")
@@ -487,12 +564,14 @@ def cerrar_paciente_en_curso(
 ):
     physician, token = ctx
     target_pre_id = _assert_same_pre_id(physician, pre_id)
-    return _execute_geclisa(
+    res = _execute_geclisa(
         physician,
         "cerrar_en_curso",
         f"/api/mis-pacientes/cerrar-paciente-en-curso/{target_pre_id}",
         lambda: geclisa_client.cerrar_paciente_en_curso(target_pre_id, token_override=token),
     )
+    _invalidate_turnos_cache_for_physician(target_pre_id)
+    return res
 
 
 @router.post("/atendido")
@@ -502,10 +581,10 @@ def marcar_paciente_atendido(
     ctx: Tuple[PhysicianContext, str] = Depends(_require_physician_geclisa_session),
 ):
     physician, token = ctx
-    _assert_same_pre_id(physician, body.pre_id)
+    target_pre_id = _assert_same_pre_id(physician, body.pre_id)
     geclisa_body = _build_marcar_atendido_body(body)
     _require_me_id(geclisa_body.get("meId"), "marcar como atendido")
-    return _execute_geclisa(
+    res = _execute_geclisa(
         physician,
         "marcar_atendido",
         "/api/mis-pacientes/marcar-atendido",
@@ -513,6 +592,8 @@ def marcar_paciente_atendido(
         turno_id=geclisa_body["turnoId"],
         me_id=geclisa_body["meId"],
     )
+    _invalidate_turnos_cache_for_physician(target_pre_id)
+    return res
 
 
 @router.post("/no-atendido")
@@ -522,10 +603,10 @@ def marcar_paciente_no_atendido(
     ctx: Tuple[PhysicianContext, str] = Depends(_require_physician_geclisa_session),
 ):
     physician, token = ctx
-    _assert_same_pre_id(physician, body.pre_id)
+    target_pre_id = _assert_same_pre_id(physician, body.pre_id)
     geclisa_body = _build_marcar_atendido_body(body)
     _require_me_id(geclisa_body.get("meId"), "marcar como no atendido")
-    return _execute_geclisa(
+    res = _execute_geclisa(
         physician,
         "marcar_no_atendido",
         "/api/mis-pacientes/marcar-no-atendido",
@@ -533,6 +614,8 @@ def marcar_paciente_no_atendido(
         turno_id=geclisa_body["turnoId"],
         me_id=geclisa_body["meId"],
     )
+    _invalidate_turnos_cache_for_physician(target_pre_id)
+    return res
 
 
 @router.post("/validar-apertura-hc")

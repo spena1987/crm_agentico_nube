@@ -17,6 +17,13 @@ export class ProfileUnlinkedError extends Error {
   }
 }
 
+export class GeclisaDegradedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'GeclisaDegradedError'
+  }
+}
+
 export interface TurnoMisPacientes {
   turnoId?: number
   turId?: number
@@ -107,6 +114,14 @@ async function handleMisPacientesResponse<T>(res: Response): Promise<T> {
       throw new ProfileUnlinkedError(msg)
     }
     throw new Error(msg)
+  }
+
+  if (res.status === 503) {
+    const msg =
+      typeof body?.detail === 'string'
+        ? body.detail
+        : body?.detail?.message || 'Geclisa está respondiendo lento o con alta demanda. Reintentá en unos segundos.'
+    throw new GeclisaDegradedError(msg)
   }
 
   if (!res.ok) {

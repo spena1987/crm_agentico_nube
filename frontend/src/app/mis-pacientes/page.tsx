@@ -13,6 +13,7 @@ import '@/components/mis-pacientes/mis-pacientes.css'
 import { apiFetch } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
 import {
+  GeclisaDegradedError,
   GeclisaSessionError,
   misPacientesApi,
   ProfileUnlinkedError,
@@ -292,6 +293,8 @@ export default function MisPacientesPage() {
         } else if (err instanceof GeclisaSessionError) {
           markSesionInactive()
           setModalSesionOpen(true)
+        } else if (err instanceof GeclisaDegradedError) {
+          setInfoMsg(err.message)
         } else if (!silent) {
           setErrorMsg(err?.message || 'Error cargando turnos de Geclisa.')
         }
@@ -331,8 +334,9 @@ export default function MisPacientesPage() {
   useEffect(() => {
     if (!sesionEstado?.activa || profileUnlinkedMsg) return
     const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
       loadTurnos(true)
-    }, 180000)
+    }, 60000)
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         loadTurnos(true)
