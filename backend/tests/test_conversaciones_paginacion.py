@@ -174,10 +174,10 @@ class TestConversacionesPaginacion(unittest.TestCase):
     def test_mensajes_paginacion_tail_first_y_cursor_compuesto(self):
         store = {
             "mensajes": [
-                {"id": "m1", "conversacion_id": "c1", "created_at": "2026-12-10T10:00:00+00:00", "contenido": "1"},
-                {"id": "m2", "conversacion_id": "c1", "created_at": "2026-12-10T10:01:00+00:00", "contenido": "2"},
-                {"id": "m3", "conversacion_id": "c1", "created_at": "2026-12-10T10:01:00+00:00", "contenido": "3"},
-                {"id": "m4", "conversacion_id": "c1", "created_at": "2026-12-10T10:02:00+00:00", "contenido": "4"},
+                {"id": "m1", "conversacion_id": "c1", "linea": "linea_1", "created_at": "2026-12-10T10:00:00+00:00", "contenido": "1"},
+                {"id": "m2", "conversacion_id": "c1", "linea": "linea_1", "created_at": "2026-12-10T10:01:00+00:00", "contenido": "2"},
+                {"id": "m3", "conversacion_id": "c1", "linea": "linea_1", "created_at": "2026-12-10T10:01:00+00:00", "contenido": "3"},
+                {"id": "m4", "conversacion_id": "c1", "linea": "linea_1", "created_at": "2026-12-10T10:02:00+00:00", "contenido": "4"},
             ]
         }
         fake_sb = _FakeSupabase(store)

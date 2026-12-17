@@ -902,7 +902,7 @@ export default function RecepcionPacientesDia() {
             const esEnEspera = t.estado === 'en_espera'
             const esProgramado = t.estado === 'programado'
             const esCancelado = t.estado === 'cancelado'
-            const tieneConsentimiento = t.consentimiento_estado === 'firmado_digital'
+            const tieneConsentimiento = t.consentimiento_estado === 'firmado_digital' || t.consentimiento_estado === 'firmado_papel'
             const telefonoValido = pac.telefono || t.paciente_telefono
 
             // Determinación de Borde Lateral y Estilo Cromático de Alto Impacto

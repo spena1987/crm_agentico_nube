@@ -115,7 +115,7 @@ const allNavItems: NavItem[] = [
 export default function Navigation() {
   const pathname = usePathname()
   const { user, signOut } = useAuth()
-  const { profile, canAccess, isAdmin } = usePermissions()
+  const { profile, canAccess, isAdmin, loading: permissionsLoading } = usePermissions()
 
   // Estado de colapso para monitores medianos/laptops
   const [isCollapsed, setIsCollapsed] = useState(false)
@@ -190,28 +190,58 @@ export default function Navigation() {
 
   const fetchUnreadMetrics = async () => {
     try {
-      const [resC, resR] = await Promise.all([
-        apiFetch('/api/conversaciones/metricas', { cache: 'no-store' }),
-        apiFetch('/api/pipeline-quirurgico/metricas-recontactos', { cache: 'no-store' })
-      ])
-      if (resC.ok) {
-        const data = await resC.json()
-        setUnreadChatCount(data.no_leidos_count || 0)
+      const canChat = isAdmin || canAccess('chat')
+      const canPipeline = isAdmin || canAccess('pipeline-quirurgico')
+      const canOptica = isAdmin || canAccess('optica-vortix')
+
+      const tasks: Promise<void>[] = []
+
+      if (canChat) {
+        tasks.push(
+          apiFetch('/api/conversaciones/metricas', { cache: 'no-store' })
+            .then(async (resC) => {
+              if (resC.ok) {
+                const data = await resC.json()
+                setUnreadChatCount(data.no_leidos_count || 0)
+              }
+            })
+            .catch(() => {})
+        )
       }
-      if (resR.ok) {
-        const dataR = await resR.json()
-        setRecontactosPendientesCount(dataR.total || 0)
+
+      if (canPipeline) {
+        tasks.push(
+          apiFetch('/api/pipeline-quirurgico/metricas-recontactos', { cache: 'no-store' })
+            .then(async (resR) => {
+              if (resR.ok) {
+                const dataR = await resR.json()
+                setRecontactosPendientesCount(dataR.total || 0)
+              }
+            })
+            .catch(() => {})
+        )
       }
-      try {
-        const { data: optRows } = await (supabase as any)
-          .from('optica_conversaciones')
-          .select('mensajes_no_leidos')
-          .gt('mensajes_no_leidos', 0)
-        if (Array.isArray(optRows)) {
-          const sum = optRows.reduce((acc: number, r: any) => acc + (Number(r.mensajes_no_leidos) || 0), 0)
-          setUnreadOpticaCount(sum)
-        }
-      } catch {}
+
+      if (canOptica) {
+        tasks.push(
+          (async () => {
+            try {
+              const { data: optRows } = await (supabase as any)
+                .from('optica_conversaciones')
+                .select('mensajes_no_leidos')
+                .gt('mensajes_no_leidos', 0)
+              if (Array.isArray(optRows)) {
+                const sum = optRows.reduce((acc: number, r: any) => acc + (Number(r.mensajes_no_leidos) || 0), 0)
+                setUnreadOpticaCount(sum)
+              }
+            } catch {}
+          })()
+        )
+      }
+
+      if (tasks.length > 0) {
+        await Promise.all(tasks)
+      }
     } catch (e) {}
   }
 
@@ -244,7 +274,7 @@ export default function Navigation() {
     } catch (e) {}
   }
 
-  // Cargar preferencia guardada de colapso y auto-colapsar en pantallas medianas
+  // Cargar preferencia guardada de colapso, auto-colapsar en pantallas medianas y branding inicial
   useEffect(() => {
     const saved = localStorage.getItem('crm_sidebar_collapsed')
     if (saved !== null) {
@@ -260,9 +290,33 @@ export default function Navigation() {
     }
     window.addEventListener('resize', handleResize)
 
-    // Cargar branding institucional y métricas iniciales
     fetchClinicBranding()
+
+    return () => {
+      window.removeEventListener('resize', handleResize)
+    }
+  }, [])
+
+  // Cargar métricas de no leídos y suscribirse a Realtime solo cuando los permisos estén resueltos
+  useEffect(() => {
+    if (!user || permissionsLoading) return
+    const canChat = isAdmin || canAccess('chat')
+    const canPipeline = isAdmin || canAccess('pipeline-quirurgico')
+    const canOptica = isAdmin || canAccess('optica-vortix')
+    if (!canChat && !canPipeline && !canOptica) return
+
     fetchUnreadMetrics()
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null
+    const scheduleMetricsRefresh = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(() => {
+        if (typeof document !== 'undefined' && document.hidden) return
+        fetchUnreadMetrics()
+      }, 1500)
+    }
+
     const intervalMetrics = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return
       fetchUnreadMetrics()
@@ -277,54 +331,54 @@ export default function Navigation() {
       document.addEventListener('visibilitychange', handleVisibilityChange)
     }
 
-    // Suscripción Realtime a mensajes y cambios de configuración para actualizar logo en vivo
     let channel: any = null
     try {
       const navChannelName = `nav-unread-realtime-${Math.random().toString(36).slice(2, 8)}`
-      channel = supabase
-        .channel(navChannelName)
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'mensajes' },
-          () => {
-            fetchUnreadMetrics()
-          }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'conversaciones' },
-          () => {
-            fetchUnreadMetrics()
-          }
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'configuracion_sistema' },
-          () => {
-            fetchClinicBranding()
-          }
-        )
-        .on(
+      let builder = supabase.channel(navChannelName)
+      if (canChat) {
+        builder = builder
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'mensajes', filter: 'linea=eq.linea_1' },
+            (payload: any) => {
+              if (payload?.new?.linea === 'linea_2') return
+              scheduleMetricsRefresh()
+            }
+          )
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'conversaciones' },
+            (payload: any) => {
+              if (payload?.new && !payload.new.ultimo_mensaje) return
+              scheduleMetricsRefresh()
+            }
+          )
+      }
+      if (canPipeline) {
+        builder = builder.on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'asesorias_quirurgicas' },
           () => {
-            fetchUnreadMetrics()
+            scheduleMetricsRefresh()
           }
         )
-        .on(
+      }
+      if (canOptica) {
+        builder = builder.on(
           'postgres_changes',
           { event: '*', schema: 'public', table: 'optica_conversaciones' },
           () => {
-            fetchUnreadMetrics()
+            scheduleMetricsRefresh()
           }
         )
-        .subscribe()
+      }
+      channel = builder.subscribe()
     } catch (err) {
       console.warn('Aviso suscribiendo Realtime de navegación:', err)
     }
 
     return () => {
-      window.removeEventListener('resize', handleResize)
+      if (debounceTimer) clearTimeout(debounceTimer)
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange)
       }
@@ -333,7 +387,7 @@ export default function Navigation() {
         void supabase.removeChannel(channel)
       }
     }
-  }, [])
+  }, [user, permissionsLoading, isAdmin, canAccess])
 
   useEffect(() => {
     if (!user || (!isAdmin && !canAccess('prescripciones'))) return

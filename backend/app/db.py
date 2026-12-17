@@ -536,8 +536,11 @@ def guardar_mensaje(
     remitente: Optional[str] = None,
     texto: Optional[str] = None,
     whatsapp_message_id: Optional[str] = None,
-    created_at: Optional[str] = None
+    created_at: Optional[str] = None,
+    linea: str = "linea_1",
 ):
+    if linea not in ("linea_1", "linea_2"):
+        raise ValueError(f"linea inválida: {linea}")
     if not supabase:
         return None
     try:
@@ -559,7 +562,8 @@ def guardar_mensaje(
             "emisor": final_emisor,
             "contenido": final_contenido,
             "metadata_json": meta,
-            "whatsapp_message_id": whatsapp_message_id
+            "whatsapp_message_id": whatsapp_message_id,
+            "linea": linea,
         }
         if created_at:
             data["created_at"] = created_at
@@ -567,16 +571,17 @@ def guardar_mensaje(
         # Insertar mensaje en Supabase
         response = supabase.table("mensajes").insert(data).execute()
         
-        # Actualizar el último mensaje e interacción en la conversación
-        msg_interaction_at = created_at or datetime.now(timezone.utc).isoformat()
-        upd_conv = {
-            "ultimo_mensaje": final_contenido,
-            "ultimo_mensaje_at": msg_interaction_at
-        }
-        if final_emisor == "operador":
-            upd_conv["unread_count"] = 0
+        # Solo Línea 1 actualiza el preview y contador de no leídos en conversaciones (/chat)
+        if linea == "linea_1":
+            msg_interaction_at = created_at or datetime.now(timezone.utc).isoformat()
+            upd_conv = {
+                "ultimo_mensaje": final_contenido,
+                "ultimo_mensaje_at": msg_interaction_at
+            }
+            if final_emisor == "operador":
+                upd_conv["unread_count"] = 0
 
-        supabase.table("conversaciones").update(upd_conv).eq("id", conversacion_id).execute()
+            supabase.table("conversaciones").update(upd_conv).eq("id", conversacion_id).execute()
         
         if response.data:
             return response.data[0]
@@ -1250,13 +1255,19 @@ def obtener_mensajes_conversacion(
                 supabase.table("mensajes")
                 .select("*")
                 .eq("conversacion_id", conversacion_id)
+                .eq("linea", "linea_1")
                 .order("created_at", desc=False)
                 .execute()
             )
             return response.data or []
 
         safe_limit = max(1, min(int(limit or 50), 200))
-        query = supabase.table("mensajes").select("*").eq("conversacion_id", conversacion_id)
+        query = (
+            supabase.table("mensajes")
+            .select("*")
+            .eq("conversacion_id", conversacion_id)
+            .eq("linea", "linea_1")
+        )
         if before:
             before_clean = str(before).strip()
             if before_id:
@@ -8397,6 +8408,20 @@ def es_bot_activo_globalmente() -> bool:
 
 
 
+def _fetch_all_paginated(build_query, page_size: int = 1000) -> List[Dict[str, Any]]:
+    """Pagina resultados de PostgREST con .range() para evitar truncamiento silencioso a 1000 filas."""
+    all_rows: List[Dict[str, Any]] = []
+    offset = 0
+    while True:
+        resp = build_query().range(offset, offset + page_size - 1).execute()
+        batch = resp.data or []
+        all_rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return all_rows
+
+
 def get_pipeline_quirurgico() -> Dict[str, Any]:
     """
     Retorna el tablero global del embudo quirúrgico (Lead-to-Surgery):
@@ -8407,23 +8432,23 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
     if not supabase:
         return {"etapas": {}, "metricas": {}}
     try:
-        # 1. Obtener todas las asesorías con datos de paciente
-        resp = supabase.table("asesorias_quirurgicas") \
-            .select("*, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)") \
-            .order("created_at", desc=True) \
-            .execute()
-            
-        casos = resp.data or []
-        
-        # Enriquecer con todos los turnos no cancelados de quirófano (ordenados cronológicamente) y presupuestos aprobados (en lotes de 80, sin N+1)
+        # 1. Obtener todas las asesorías con datos de paciente (paginado >1000 filas)
+        casos = _fetch_all_paginated(
+            lambda: supabase.table("asesorias_quirurgicas")
+            .select("*, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)")
+            .order("created_at", desc=True)
+        )
+
+        # Enriquecer con todos los turnos no cancelados de quirófano (ordenados cronológicamente) y presupuestos aprobados en una consulta paginada
         turnos_por_asesoria: Dict[str, List[Dict[str, Any]]] = {}
         try:
-            resp_t = supabase.table("turnos_quirofano") \
-                .select("id, asesoria_id, ojo, fecha_cirugia, hora_inicio, quirofano_id, estado, checks_adicionales, quirofanos(nombre, codigo), consentimiento_estado, consentimiento_token, consentimiento_enviado_at, consentimiento_firmado_at, consentimiento_pdf_url") \
-                .neq("estado", "cancelado") \
-                .order("fecha_cirugia", desc=False) \
-                .execute()
-            for t in (resp_t.data or []):
+            turnos_rows = _fetch_all_paginated(
+                lambda: supabase.table("turnos_quirofano")
+                .select("id, asesoria_id, ojo, fecha_cirugia, hora_inicio, quirofano_id, estado, checks_adicionales, quirofanos(nombre, codigo), consentimiento_estado, consentimiento_token, consentimiento_enviado_at, consentimiento_firmado_at, consentimiento_pdf_url")
+                .neq("estado", "cancelado")
+                .order("fecha_cirugia", desc=False)
+            )
+            for t in turnos_rows:
                 as_id = t.get("asesoria_id")
                 if as_id:
                     turnos_por_asesoria.setdefault(as_id, []).append(t)
@@ -8435,22 +8460,16 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
         presupuestos_aprobados_por_id: Dict[str, bool] = {}
         presupuestos_aprobados_por_asesoria: Dict[str, bool] = {}
         try:
-            as_ids_all = [str(c["id"]) for c in casos if c.get("id")]
-            for i in range(0, len(as_ids_all), 80):
-                chunk_as = as_ids_all[i:i + 80]
-                rp_as = supabase.table("presupuestos").select("id, asesoria_id, estado").in_("asesoria_id", chunk_as).eq("estado", "aprobado").execute()
-                for pr in (rp_as.data or []):
-                    if pr.get("id"):
-                        presupuestos_aprobados_por_id[str(pr["id"])] = True
-                    if pr.get("asesoria_id"):
-                        presupuestos_aprobados_por_asesoria[str(pr["asesoria_id"])] = True
-            p_ids_extra = list({str(c["presupuesto_id"]) for c in casos if c.get("presupuesto_id") and str(c["presupuesto_id"]) not in presupuestos_aprobados_por_id})
-            for i in range(0, len(p_ids_extra), 80):
-                chunk_p = p_ids_extra[i:i + 80]
-                rp_id = supabase.table("presupuestos").select("id, estado").in_("id", chunk_p).eq("estado", "aprobado").execute()
-                for pr in (rp_id.data or []):
-                    if pr.get("id"):
-                        presupuestos_aprobados_por_id[str(pr["id"])] = True
+            presupuestos_rows = _fetch_all_paginated(
+                lambda: supabase.table("presupuestos")
+                .select("id, asesoria_id")
+                .eq("estado", "aprobado")
+            )
+            for pr in presupuestos_rows:
+                if pr.get("id"):
+                    presupuestos_aprobados_por_id[str(pr["id"])] = True
+                if pr.get("asesoria_id"):
+                    presupuestos_aprobados_por_asesoria[str(pr["asesoria_id"])] = True
         except Exception as e_pr_pipe:
             logger.warning(f"Aviso enriqueciendo presupuestos aprobados en pipeline: {e_pr_pipe}")
 
@@ -8588,6 +8607,10 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
             if isinstance(chk_ci, dict):
                 if chk_ci.get("estado") in ("firmado_digital", "firmado_papel"):
                     ci_estado = chk_ci["estado"]
+                    if not ci_pdf_url and chk_ci.get("pdf_url"):
+                        ci_pdf_url = chk_ci.get("pdf_url")
+                    if not ci_firmado_at and chk_ci.get("firmado_at"):
+                        ci_firmado_at = chk_ci.get("firmado_at")
                 elif chk_ci.get("estado") in ("enviado", "enviado_whatsapp", "esperando_apertura") and ci_estado == "pendiente":
                     ci_estado = chk_ci["estado"]
                 if chk_ci.get("token") and not ci_token:
@@ -10740,6 +10763,24 @@ def registrar_firma_consentimiento(
                 "updated_at": "now()"
             }
             supabase.table("turnos_quirofano").update(update_payload).eq("id", turno["id"]).execute()
+
+            # Si el turno del token fue reemplazado/cancelado después de enviar el enlace,
+            # propagar la firma digital al turno activo actual de la misma asesoría (y mismo ojo si es escalonada)
+            if turno.get("asesoria_id"):
+                try:
+                    prop_query = (
+                        supabase.table("turnos_quirofano")
+                        .update(update_payload)
+                        .eq("asesoria_id", turno["asesoria_id"])
+                        .neq("id", turno["id"])
+                        .neq("estado", "cancelado")
+                    )
+                    ojo_prop = str(turno.get("ojo") or "").upper()
+                    if bool(turno.get("es_bilateral_escalonada")) and ojo_prop in ("OD", "OI"):
+                        prop_query = prop_query.eq("ojo", ojo_prop)
+                    prop_query.execute()
+                except Exception as prop_err:
+                    logger.warning(f"No se pudo propagar firma de consentimiento a turnos activos de asesoría {turno.get('asesoria_id')}: {prop_err}")
 
         # Actualizar fuente canónica en asesorias_quirurgicas.checklist_prequirurgico (por ojo)
         if turno.get("asesoria_id"):

@@ -764,6 +764,7 @@ export default function ChatInbox() {
           .from('mensajes')
           .select('*')
           .eq('conversacion_id', convId)
+          .eq('linea', 'linea_1')
           .order('created_at', { ascending: false })
           .limit(51)
 
@@ -937,6 +938,7 @@ export default function ChatInbox() {
             .from('mensajes')
             .select('*')
             .eq('conversacion_id', selectedConvId)
+            .eq('linea', 'linea_1')
             .order('created_at', { ascending: false })
             .limit(50)
           if (data && data.length > 0) {

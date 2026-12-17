@@ -1595,8 +1595,11 @@ class HistoriaOftalmoService:
                     emisor="operador",
                     contenido=f"📄 [ÓRDENES DE ESTUDIOS ({len(lote_rows)})]\n{resumen_est}\n📎 {pdf_filename}",
                     whatsapp_message_id=wamid,
+                    linea="linea_2",
                     metadata_json={
                         "tipo": "documento",
+                        "origen": "hce",
+                        "linea_emision": "estudios_informativa",
                         "lote_id": lote_id,
                         "provider": "meta_cloud_api",
                         "line": "estudios",
@@ -2376,8 +2379,23 @@ class HistoriaOftalmoService:
             if not conv_ids:
                 return []
 
-            # 3. Consultar mensajes de las conversaciones encontradas (orden cronológico ascendente)
-            m_res = supabase.table("mensajes").select("*").in_("conversacion_id", list(conv_ids)).order("created_at", desc=False).limit(300).execute()
+            # 3. Consultar mensajes de las conversaciones encontradas con filtro PostgREST HCE/Línea 2
+            m_res = (
+                supabase.table("mensajes")
+                .select("*")
+                .in_("conversacion_id", list(conv_ids))
+                .or_(
+                    "linea.eq.linea_2,"
+                    "metadata_json->>line.eq.estudios,"
+                    "metadata_json->>origen.eq.hce,"
+                    "metadata_json->>modulo.eq.historia_oftalmo,"
+                    "metadata_json->>linea_emision.in.(estudios_informativa,estudios),"
+                    "metadata_json->>tipo_comunicacion.not.is.null"
+                )
+                .order("created_at", desc=False)
+                .limit(300)
+                .execute()
+            )
             if not m_res.data:
                 return []
 
@@ -2404,11 +2422,10 @@ class HistoriaOftalmoService:
                     or meta.get("video_url")
                 )
 
-                # Severidad BAJA: emisor_raw in ['medico', 'doctor'] solo califica como mensaje HCE
-                # si viene de linea_emision asistencial, origen == 'hce', modulo == 'historia_oftalmo',
-                # o tiene campos clínicos explícitos en metadata_json.
                 es_hce = (
-                    origen == "hce"
+                    msg.get("linea") == "linea_2"
+                    or meta.get("line") == "estudios"
+                    or origen == "hce"
                     or modulo == "historia_oftalmo"
                     or tipo_com is not None
                     or linea in ["estudios_informativa", "estudios"]
@@ -2596,13 +2613,11 @@ class HistoriaOftalmoService:
             fecha_param = _sanitizar_parametro_lineal(fecha_cirugia, default="a coordinar", max_chars=30)
             video_param = _sanitizar_parametro_lineal(video_url, default="https://centrovision.com.ar", max_chars=200)
 
-            # 4. Inicializar WhatsAppCloudClient en Línea 2 (Estudios / Transaccional Informativa)
+            # 4. Inicializar WhatsAppCloudClient en Línea 2 (Estudios / Transaccional Informativa) — Fail-Closed
             wa_client = WhatsAppCloudClient(line="estudios")
             linea_usada = "estudios_informativa"
             if not wa_client.phone_number_id:
-                logger.warning("[HCE WhatsApp] Línea de estudios sin Phone ID configurado. Recurriendo a línea principal...")
-                wa_client = WhatsAppCloudClient(line="quirurgico")
-                linea_usada = "principal_fallback"
+                raise ValueError("Línea 2 de WhatsApp (Estudios) no configurada.")
 
             wamid = None
             used_template = template_name
@@ -2937,7 +2952,8 @@ class HistoriaOftalmoService:
                         emisor="operador",
                         contenido=contenido_mensaje_final,
                         whatsapp_message_id=wamid,
-                        metadata_json=meta_json
+                        linea="linea_2",
+                        metadata_json={**meta_json, "line": "estudios"},
                     )
                 except Exception as ex_save:
                     logger.warning(f"Error guardando mensaje en public.mensajes: {ex_save}")

@@ -417,6 +417,7 @@ export type Database = {
           created_at: string
           emisor: string
           id: string
+          linea: string
           metadata_json: Json
         }
         Insert: {
@@ -425,6 +426,7 @@ export type Database = {
           created_at?: string
           emisor: string
           id?: string
+          linea?: string
           metadata_json?: Json
         }
         Update: {
@@ -433,6 +435,7 @@ export type Database = {
           created_at?: string
           emisor?: string
           id?: string
+          linea?: string
           metadata_json?: Json
         }
         Relationships: [
