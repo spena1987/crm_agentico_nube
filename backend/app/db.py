@@ -8607,6 +8607,10 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
             if isinstance(chk_ci, dict):
                 if chk_ci.get("estado") in ("firmado_digital", "firmado_papel"):
                     ci_estado = chk_ci["estado"]
+                    if not ci_pdf_url and chk_ci.get("pdf_url"):
+                        ci_pdf_url = chk_ci.get("pdf_url")
+                    if not ci_firmado_at and chk_ci.get("firmado_at"):
+                        ci_firmado_at = chk_ci.get("firmado_at")
                 elif chk_ci.get("estado") in ("enviado", "enviado_whatsapp", "esperando_apertura") and ci_estado == "pendiente":
                     ci_estado = chk_ci["estado"]
                 if chk_ci.get("token") and not ci_token:
@@ -10759,6 +10763,24 @@ def registrar_firma_consentimiento(
                 "updated_at": "now()"
             }
             supabase.table("turnos_quirofano").update(update_payload).eq("id", turno["id"]).execute()
+
+            # Si el turno del token fue reemplazado/cancelado después de enviar el enlace,
+            # propagar la firma digital al turno activo actual de la misma asesoría (y mismo ojo si es escalonada)
+            if turno.get("asesoria_id"):
+                try:
+                    prop_query = (
+                        supabase.table("turnos_quirofano")
+                        .update(update_payload)
+                        .eq("asesoria_id", turno["asesoria_id"])
+                        .neq("id", turno["id"])
+                        .neq("estado", "cancelado")
+                    )
+                    ojo_prop = str(turno.get("ojo") or "").upper()
+                    if bool(turno.get("es_bilateral_escalonada")) and ojo_prop in ("OD", "OI"):
+                        prop_query = prop_query.eq("ojo", ojo_prop)
+                    prop_query.execute()
+                except Exception as prop_err:
+                    logger.warning(f"No se pudo propagar firma de consentimiento a turnos activos de asesoría {turno.get('asesoria_id')}: {prop_err}")
 
         # Actualizar fuente canónica en asesorias_quirurgicas.checklist_prequirurgico (por ojo)
         if turno.get("asesoria_id"):
