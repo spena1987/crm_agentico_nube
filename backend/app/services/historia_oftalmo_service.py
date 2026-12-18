@@ -2028,7 +2028,7 @@ class HistoriaOftalmoService:
     # ====================================================================
 
     @staticmethod
-    def despachar_resumen_whatsapp(
+    async def despachar_resumen_whatsapp(
         paciente_id: str,
         consulta_id: str,
         texto_mensaje: str,
@@ -2037,9 +2037,11 @@ class HistoriaOftalmoService:
         user_agent: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Despacha directamente el resumen/epicrisis de la consulta médica al WhatsApp del paciente
-        utilizando Meta WhatsApp Cloud API e inyectándolo en el hilo conversacional del CRM.
+        Despacha el resumen/epicrisis de la consulta médica al WhatsApp del paciente
+        vía Meta WhatsApp Cloud API. Si la ventana de 24h está cerrada, despacha
+        automáticamente mediante la plantilla oficial 'comunicacion_asistencial_paciente_v1'.
         """
+        import re
         try:
             # 1. Obtener datos del paciente
             p_res = supabase.table("pacientes").select("id, nombre, telefono, dni").eq("id", paciente_id).limit(1).execute()
@@ -2060,15 +2062,142 @@ class HistoriaOftalmoService:
                 except Exception:
                     pass
 
-            # 2. Despachar mensaje vía Meta WhatsApp Cloud API
-            from app.whatsapp import whatsapp_manager
-            res_wa = whatsapp_manager.enviar_mensaje(
-                telefono_o_jid=telefono,
-                texto=texto_mensaje,
-                emisor="medico",
-                usuario_id=user_id,
-                usuario_nombre=user_name
-            )
+            # 2. Verificar estado real de ventana de 24h en patient_conversations
+            ventana_abierta = False
+            try:
+                pc_res = (
+                    supabase.table("patient_conversations")
+                    .select("window_expires_at")
+                    .eq("paciente_id", paciente_id)
+                    .order("window_expires_at", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                if pc_res.data and pc_res.data[0].get("window_expires_at"):
+                    dt_exp = datetime.fromisoformat(str(pc_res.data[0]["window_expires_at"]).replace("Z", "+00:00"))
+                    if dt_exp.tzinfo is None:
+                        dt_exp = dt_exp.replace(tzinfo=timezone.utc)
+                    ventana_abierta = dt_exp > datetime.now(timezone.utc)
+            except Exception as pc_err:
+                logger.warning(f"No se pudo verificar ventana 24h para {paciente_id}: {pc_err}")
+
+            res_wa: Dict[str, Any] = {}
+            modo_envio = "texto_libre_24h"
+            template_usada: Optional[str] = None
+            usar_plantilla = not ventana_abierta
+
+            if ventana_abierta:
+                from app.whatsapp import whatsapp_manager
+                res_wa = whatsapp_manager.enviar_mensaje(
+                    telefono_o_jid=telefono,
+                    texto=texto_mensaje,
+                    emisor="medico",
+                    usuario_id=user_id,
+                    usuario_nombre=user_name
+                )
+                err_low = str(res_wa.get("error") or "").lower()
+                if res_wa.get("error") and not res_wa.get("enviado_real") and (
+                    "window" in err_low or "131047" in err_low or "re-engagement" in err_low
+                ):
+                    usar_plantilla = True
+
+            if usar_plantilla:
+                from app.services.whatsapp_cloud.client import get_whatsapp_cloud_credentials, WhatsAppCloudClient
+                from app.services.whatsapp_cloud.normalizer import normalize_to_meta_e164
+                from app.services.phone_normalizer import normalize_phone_number
+                from app.db import get_or_create_conversacion
+
+                meta_phone_id, meta_token = get_whatsapp_cloud_credentials()
+                if not meta_phone_id or not meta_token:
+                    res_wa = {"error": "Credenciales de Meta WhatsApp Cloud API no configuradas.", "enviado_real": False}
+                else:
+                    tel_norm = normalize_phone_number(telefono)
+                    meta_phone = normalize_to_meta_e164(tel_norm)
+                    param_nombre = re.sub(r"\s+", " ", str(pac.get("nombre") or "Paciente")).strip()[:80] or "Paciente"
+
+                    # Compactar cuerpo para parámetro {{2}} de comunicacion_asistencial_paciente_v1 (límite Meta 1024 chars, sin saltos excesivos)
+                    cuerpo_limpio = str(texto_mensaje or "").strip()
+                    cuerpo_limpio = re.sub(r"^Hola\s+\*?[^,\n]+\*?,\s*te compartimos el resumen de tu consulta oftalmol[oó]gica de hoy:\s*", "", cuerpo_limpio, flags=re.IGNORECASE)
+                    cuerpo_limpio = re.sub(r"Ante cualquier duda o molestia, estamos a tu disposici[oó]n\..*$", "", cuerpo_limpio, flags=re.IGNORECASE | re.DOTALL)
+                    cuerpo_limpio = re.sub(r"[\r\n\t]+", " | ", cuerpo_limpio)
+                    cuerpo_limpio = re.sub(r"\s{2,}", " ", cuerpo_limpio).strip(" |")
+                    if len(cuerpo_limpio) > 950:
+                        cuerpo_limpio = cuerpo_limpio[:947].rstrip() + "..."
+                    if not cuerpo_limpio:
+                        cuerpo_limpio = "Resumen de tu consulta oftalmológica de hoy disponible."
+
+                    template_usada = "comunicacion_asistencial_paciente_v1"
+                    modo_envio = "plantilla_meta"
+                    wa_client = WhatsAppCloudClient(phone_number_id=meta_phone_id, access_token=meta_token)
+                    try:
+                        tpl_res = await wa_client.send_template(
+                            to_phone=meta_phone,
+                            template_name=template_usada,
+                            language_code="es_AR",
+                            components=[{
+                                "type": "body",
+                                "parameters": [
+                                    {"type": "text", "text": param_nombre},
+                                    {"type": "text", "text": cuerpo_limpio},
+                                ],
+                            }],
+                        )
+                        wamid_tpl = tpl_res.get("wamid") or ""
+                        res_wa = {"wamid": wamid_tpl, "enviado_real": True}
+
+                        # Persistir mensaje en historial CRM + auditoría
+                        contenido_guardado = (
+                            f"[PLANTILLA OFICIAL: {template_usada}]\n"
+                            f"Hola {param_nombre}, le escribimos desde el centro de atención médica de Centrovisión "
+                            f"en relación a su gestión de asesoramiento:\n\n{cuerpo_limpio}"
+                        )
+                        if wamid_tpl:
+                            try:
+                                from app.services.whatsapp_cloud.worker import record_outbound_audit_message
+                                await record_outbound_audit_message(
+                                    wamid=wamid_tpl,
+                                    to_phone=meta_phone,
+                                    message_type="template",
+                                    content_text=contenido_guardado,
+                                    payload={"to": meta_phone, "template": template_usada, "origen": "hce_resumen", "wamid": wamid_tpl},
+                                )
+                            except Exception:
+                                pass
+
+                        try:
+                            conv = get_or_create_conversacion(paciente_id)
+                            if conv and conv.get("id"):
+                                conv_id = conv["id"]
+                                now_msg = datetime.now(timezone.utc).isoformat()
+                                supabase.table("mensajes").insert({
+                                    "conversacion_id": conv_id,
+                                    "emisor": "medico",
+                                    "contenido": contenido_guardado,
+                                    "whatsapp_message_id": wamid_tpl or None,
+                                    "metadata_json": {
+                                        "origen": "hce_resumen",
+                                        "tipo": "template",
+                                        "template_name": template_usada,
+                                        "provider": "meta_cloud_api",
+                                        "wamid": wamid_tpl,
+                                        "whatsapp_message_id": wamid_tpl,
+                                        "delivery_status": "enviado",
+                                        "operador_id": user_id,
+                                        "operador_nombre": user_name,
+                                    },
+                                }).execute()
+                                supabase.table("conversaciones").update({
+                                    "ultimo_mensaje": contenido_guardado[:240],
+                                    "ultimo_mensaje_at": now_msg,
+                                    "updated_at": now_msg,
+                                }).eq("id", conv_id).execute()
+                        except Exception as msg_err:
+                            logger.warning(f"No se pudo guardar plantilla de resumen en chat CRM: {msg_err}")
+                    except Exception as tpl_err:
+                        logger.error(f"Error enviando plantilla {template_usada} para resumen HCE: {tpl_err}")
+                        res_wa = {"error": str(tpl_err), "enviado_real": False}
+                    finally:
+                        await wa_client.close()
 
             wamid = res_wa.get("wamid") or res_wa.get("id") or ""
             error_wa = res_wa.get("error")
@@ -2136,7 +2265,9 @@ class HistoriaOftalmoService:
                 "success": True,
                 "wamid": wamid,
                 "telefono": telefono,
-                "resumen_enviado_at": now_iso
+                "resumen_enviado_at": now_iso,
+                "modo_envio": modo_envio,
+                "template_name": template_usada,
             }
         except Exception as e:
             logger.error(f"Error despachando resumen WhatsApp para paciente {paciente_id}: {e}")

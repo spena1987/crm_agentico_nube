@@ -10824,7 +10824,7 @@ async def despachar_resumen_whatsapp_endpoint(
 
         ip = request.client.host if request.client else None
         ua = request.headers.get("user-agent")
-        return HistoriaOftalmoService.despachar_resumen_whatsapp(
+        return await HistoriaOftalmoService.despachar_resumen_whatsapp(
             paciente_id=paciente_id,
             consulta_id=consulta_id,
             texto_mensaje=texto,

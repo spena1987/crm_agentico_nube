@@ -25,6 +25,7 @@ export default function ModalResumenWhatsApp({
   const [copiado, setCopiado] = useState(false)
   const [enviando, setEnviando] = useState(false)
   const [enviadoExito, setEnviadoExito] = useState(false)
+  const [enviadoPorPlantilla, setEnviadoPorPlantilla] = useState(false)
   const [errorEnvio, setErrorEnvio] = useState<string | null>(null)
   const [requiereWaMe, setRequiereWaMe] = useState(false)
 
@@ -32,6 +33,7 @@ export default function ModalResumenWhatsApp({
     if (!isOpen) return
 
     setEnviadoExito(false)
+    setEnviadoPorPlantilla(false)
     setErrorEnvio(null)
     setRequiereWaMe(false)
 
@@ -118,6 +120,7 @@ export default function ModalResumenWhatsApp({
       const data = await res.json()
       if (res.ok && data.success) {
         setEnviadoExito(true)
+        setEnviadoPorPlantilla(data.modo_envio === 'plantilla_meta')
       } else {
         setErrorEnvio(data.detail || data.error || 'No se pudo despachar el mensaje por WhatsApp Cloud API.')
         if (data.requiere_wa_me) {
@@ -170,7 +173,11 @@ export default function ModalResumenWhatsApp({
         {enviadoExito && (
           <div className="bg-emerald-50 border-b border-emerald-200 px-5 py-2.5 flex items-center gap-2 text-xs text-emerald-800">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>¡Resumen enviado con éxito al WhatsApp del paciente e indexado en el CRM!</span>
+            <span>
+              {enviadoPorPlantilla
+                ? '¡Resumen enviado con éxito mediante Plantilla Oficial de Meta (ventana 24h cerrada) e indexado en el CRM!'
+                : '¡Resumen enviado con éxito al WhatsApp del paciente e indexado en el CRM!'}
+            </span>
           </div>
         )}
 

@@ -637,6 +637,87 @@ def test_normalize_international_e164_preserves_australia_and_others():
     assert normalize_phone_number("2612431231") == "5492612431231"
 
 
+@pytest.mark.asyncio
+async def test_despachar_resumen_whatsapp_usa_plantilla_si_ventana_cerrada():
+    from datetime import datetime, timedelta, timezone
+    from app.services import historia_oftalmo_service as hos_mod
+    from app.services.historia_oftalmo_service import HistoriaOftalmoService
+
+    class _Res:
+        def __init__(self, data):
+            self.data = data
+
+    class _Query:
+        def __init__(self, table_name, window_exp):
+            self.table_name = table_name
+            self.window_exp = window_exp
+
+        def select(self, *_a, **_kw): return self
+        def insert(self, *_a, **_kw): return self
+        def update(self, *_a, **_kw): return self
+        def eq(self, *_a, **_kw): return self
+        def order(self, *_a, **_kw): return self
+        def limit(self, *_a, **_kw): return self
+
+        def execute(self):
+            if self.table_name == "pacientes":
+                return _Res([{"id": "pac-1", "nombre": "MORALES, LILIAN SUSANA", "telefono": "5492616361100", "dni": "12345678"}])
+            if self.table_name == "patient_conversations":
+                return _Res([{"window_expires_at": self.window_exp}] if self.window_exp else [])
+            if self.table_name == "consultas_oftalmo":
+                return _Res([{"tipo": "consulta", "datos_postop": {}, "conducta": {}}])
+            return _Res([])
+
+    class _FakeSB:
+        def __init__(self, window_exp):
+            self.window_exp = window_exp
+
+        def table(self, name):
+            return _Query(name, self.window_exp)
+
+    # Caso 1: Ventana 24h cerrada -> debe usar plantilla comunicacion_asistencial_paciente_v1
+    expired_iso = (datetime.now(timezone.utc) - timedelta(hours=30)).isoformat()
+    mock_wa_client = MagicMock()
+    mock_wa_client.send_template = AsyncMock(return_value={"wamid": "wamid.tpl.1"})
+    mock_wa_client.close = AsyncMock()
+
+    with (
+        patch.object(hos_mod, "supabase", _FakeSB(expired_iso)),
+        patch.object(HistoriaOftalmoService, "registrar_audit_log"),
+        patch("app.services.whatsapp_cloud.client.get_whatsapp_cloud_credentials", return_value=("pid-1", "tok-1")),
+        patch("app.services.whatsapp_cloud.client.WhatsAppCloudClient", return_value=mock_wa_client),
+        patch("app.db.get_or_create_conversacion", return_value={"id": "conv-1"}),
+    ):
+        res_closed = await HistoriaOftalmoService.despachar_resumen_whatsapp(
+            paciente_id="pac-1",
+            consulta_id="cons-1",
+            texto_mensaje="Hola *MORALES, LILIAN SUSANA*, te compartimos el resumen de tu consulta oftalmológica de hoy:\n*Diagnóstico:* Blefaritis",
+        )
+
+    assert res_closed["success"] is True
+    assert res_closed["modo_envio"] == "plantilla_meta"
+    assert res_closed["template_name"] == "comunicacion_asistencial_paciente_v1"
+    mock_wa_client.send_template.assert_awaited_once()
+
+    # Caso 2: Ventana 24h abierta -> debe enviar texto libre
+    open_iso = (datetime.now(timezone.utc) + timedelta(hours=10)).isoformat()
+    with (
+        patch.object(hos_mod, "supabase", _FakeSB(open_iso)),
+        patch.object(HistoriaOftalmoService, "registrar_audit_log"),
+        patch("app.whatsapp.whatsapp_manager.enviar_mensaje", return_value={"wamid": "wamid.free.1", "enviado_real": True}) as mock_free,
+    ):
+        res_open = await HistoriaOftalmoService.despachar_resumen_whatsapp(
+            paciente_id="pac-1",
+            consulta_id="cons-1",
+            texto_mensaje="Hola *MORALES, LILIAN SUSANA*, resumen...",
+        )
+
+    assert res_open["success"] is True
+    assert res_open["modo_envio"] == "texto_libre_24h"
+    mock_free.assert_called_once()
+
+
+
 
 
 
