@@ -117,6 +117,20 @@ async def process_inbox_event(
     except Exception as proc_err:
         logger.error("[WebhookInbox] Error procesando evento %s: %s", event_id or "<inline>", proc_err, exc_info=True)
         if event_id and supabase:
+            if not claim_processing:
+                try:
+                    cur = (
+                        supabase.table(INBOX_TABLE)
+                        .select("attempts, max_attempts")
+                        .eq("id", event_id)
+                        .limit(1)
+                        .execute()
+                    )
+                    if cur and cur.data:
+                        attempts_actual = int(cur.data[0].get("attempts") or 0)
+                        max_attempts = int(cur.data[0].get("max_attempts") or 5)
+                except Exception as read_err:
+                    logger.warning("[WebhookInbox] Error leyendo attempts para %s: %s", event_id, read_err)
             new_attempts = attempts_actual + 1
             delay_sec = 30 * (2 ** min(max(new_attempts - 1, 0), 5))
             next_retry = (datetime.now(timezone.utc) + timedelta(seconds=delay_sec)).isoformat()
