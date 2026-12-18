@@ -23,8 +23,20 @@ MODULOS_VALIDOS = {
     "DATABASE"
 }
 
-# Lista de niveles válidos
+# Lista de niveles válidos y jerarquía de severidad
 NIVELES_VALIDOS = {"INFO", "WARNING", "ERROR", "CRITICAL"}
+_NIVEL_SEVERIDAD = {
+    "INFO": 10,
+    "WARNING": 20,
+    "ERROR": 30,
+    "CRITICAL": 40,
+}
+
+
+def _get_db_min_level() -> str:
+    """Lee SYSTEM_LOGS_DB_MIN_LEVEL (default WARNING) con fallback seguro."""
+    raw = (os.getenv("SYSTEM_LOGS_DB_MIN_LEVEL") or "WARNING").strip().upper()
+    return raw if raw in _NIVEL_SEVERIDAD else "WARNING"
 
 def _write_to_supabase_async(log_data: dict):
     """
@@ -107,12 +119,14 @@ def log_event(
     else:
         logger.info(log_line)
 
-    # 2. Persistencia en Supabase
-    if sync:
-        _write_to_supabase_async(log_entry)
-    else:
-        thread = threading.Thread(target=_write_to_supabase_async, args=(log_entry,), daemon=True)
-        thread.start()
+    # 2. Persistencia en Supabase (filtrada por SYSTEM_LOGS_DB_MIN_LEVEL)
+    min_level = _get_db_min_level()
+    if _NIVEL_SEVERIDAD.get(nivel_norm, 10) >= _NIVEL_SEVERIDAD[min_level]:
+        if sync:
+            _write_to_supabase_async(log_entry)
+        else:
+            thread = threading.Thread(target=_write_to_supabase_async, args=(log_entry,), daemon=True)
+            thread.start()
 
     return log_entry
 

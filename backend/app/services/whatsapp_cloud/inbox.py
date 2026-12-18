@@ -35,7 +35,9 @@ def enqueue_webhook_event(raw_body: bytes, payload: Dict[str, Any]) -> Dict[str,
         return {"event_id": None, "duplicate": False}
 
     try:
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        lease_iso = (now_dt + timedelta(seconds=LEASE_SECONDS)).isoformat()
         res = (
             supabase.table(INBOX_TABLE)
             .insert(
@@ -45,7 +47,7 @@ def enqueue_webhook_event(raw_body: bytes, payload: Dict[str, Any]) -> Dict[str,
                     "status": "pending",
                     "attempts": 0,
                     "max_attempts": 5,
-                    "next_retry_at": now_iso,
+                    "next_retry_at": lease_iso,
                     "received_at": now_iso,
                 }
             )
@@ -61,16 +63,21 @@ def enqueue_webhook_event(raw_body: bytes, payload: Dict[str, Any]) -> Dict[str,
         return {"event_id": None, "duplicate": False}
 
 
-async def process_inbox_event(event_id: Optional[str], payload: Dict[str, Any]) -> bool:
+async def process_inbox_event(
+    event_id: Optional[str],
+    payload: Dict[str, Any],
+    claim_processing: bool = False,
+) -> bool:
     """
-    Ejecuta `process_meta_webhook_payload` trazando estado en `whatsapp_webhook_inbox`
-    (`processing` -> `processed` o `failed` / `dead_letter` con backoff exponencial).
+    Ejecuta `process_meta_webhook_payload` trazando estado en `whatsapp_webhook_inbox`.
+    En ejecución inmediata (`claim_processing=False`) omite el SELECT+UPDATE a `processing`
+    porque `enqueue_webhook_event` ya inicializó `next_retry_at` con el lease.
     """
     attempts_actual = 0
     max_attempts = 5
     now_dt = datetime.now(timezone.utc)
 
-    if event_id and supabase:
+    if claim_processing and event_id and supabase:
         try:
             cur = (
                 supabase.table(INBOX_TABLE)
@@ -89,7 +96,7 @@ async def process_inbox_event(event_id: Optional[str], payload: Dict[str, Any]) 
                     "status": "processing",
                     "next_retry_at": lease_until,
                 }
-            ).eq("id", event_id).execute()
+            ).eq("id", event_id).in_("status", ["pending", "failed", "processing"]).execute()
         except Exception as pre_err:
             logger.warning("[WebhookInbox] Error marcando processing para %s: %s", event_id, pre_err)
 
@@ -156,7 +163,7 @@ async def reprocess_pending_webhook_events(batch_size: int = 20) -> int:
         ev_id = row.get("id")
         ev_payload = row.get("payload")
         if isinstance(ev_payload, dict):
-            await process_inbox_event(ev_id, ev_payload)
+            await process_inbox_event(ev_id, ev_payload, claim_processing=True)
             reprocessed += 1
     return reprocessed
 

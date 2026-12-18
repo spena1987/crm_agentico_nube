@@ -8422,6 +8422,17 @@ def _fetch_all_paginated(build_query, page_size: int = 1000) -> List[Dict[str, A
     return all_rows
 
 
+_PIPELINE_ASESORIAS_COLS = (
+    "id, codigo_caso, ojo, paciente_id, presupuesto_id, "
+    "practica_codigo, practica_nombre, medico_cirujano_nombre, medico_derivador_nombre, "
+    "cobertura_obra_social, monto_extra, moneda_extra, "
+    "fecha_probable_cirugia, fecha_definitiva_cirugia, estado, situacion_paciente, "
+    "motivo_cancelacion, proxima_accion_fecha, proxima_accion_texto, "
+    "ultimo_contacto_at, snooze_hasta, es_critico, checklist_prequirurgico, "
+    "created_at, updated_at"
+)
+
+
 def get_pipeline_quirurgico() -> Dict[str, Any]:
     """
     Retorna el tablero global del embudo quirúrgico (Lead-to-Surgery):
@@ -8432,10 +8443,10 @@ def get_pipeline_quirurgico() -> Dict[str, Any]:
     if not supabase:
         return {"etapas": {}, "metricas": {}}
     try:
-        # 1. Obtener todas las asesorías con datos de paciente (paginado >1000 filas)
+        # 1. Obtener asesorías con proyección explícita (sin lio_calculo_opciones ni blobs)
         casos = _fetch_all_paginated(
             lambda: supabase.table("asesorias_quirurgicas")
-            .select("*, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)")
+            .select(f"{_PIPELINE_ASESORIAS_COLS}, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)")
             .order("created_at", desc=True)
         )
 
@@ -14929,3 +14940,85 @@ def reconciliar_pipeline_programados(dry_run: bool = True, usuario_admin: str = 
     except Exception as e:
         logger.error(f"Error en reconciliar_pipeline_programados: {e}")
         return {"success": False, "error": str(e), "dry_run": dry_run}
+
+
+def _purgar_tabla_por_lotes(
+    tabla: str,
+    col_fecha: str,
+    cutoff_iso: str,
+    estados: Optional[List[str]] = None,
+    batch_size: int = 1000,
+    max_batches: int = 20,
+    sleep_sec: float = 0.2,
+) -> int:
+    """Elimina filas antiguas por lotes (SELECT id + DELETE IN) compatible con PostgREST."""
+    if not supabase:
+        return 0
+    import time
+
+    total_eliminados = 0
+    for idx in range(max_batches):
+        q = supabase.table(tabla).select("id").lt(col_fecha, cutoff_iso)
+        if estados:
+            q = q.in_("status", estados)
+        res = q.limit(batch_size).execute()
+        ids = [r["id"] for r in (res.data or []) if r.get("id")]
+        if not ids:
+            break
+        supabase.table(tabla).delete().in_("id", ids).execute()
+        total_eliminados += len(ids)
+        if len(ids) < batch_size:
+            break
+        if idx + 1 < max_batches and sleep_sec > 0:
+            time.sleep(sleep_sec)
+    return total_eliminados
+
+
+def purgar_logs_y_inbox_antiguos(
+    dias_logs: int = 3,
+    dias_inbox: int = 7,
+    dias_inbox_fallidos: int = 30,
+    batch_size: int = 1000,
+    max_batches: int = 20,
+) -> Dict[str, int]:
+    """
+    Purga registros históricos de `system_logs` (> dias_logs) y `whatsapp_webhook_inbox`
+    (`processed` > dias_inbox; `failed`/`dead_letter` > dias_inbox_fallidos) en lotes acotados.
+    """
+    resultado = {"system_logs": 0, "inbox_processed": 0, "inbox_failed": 0}
+    if not supabase:
+        return resultado
+
+    now_dt = datetime.now(timezone.utc)
+    cutoff_logs = (now_dt - timedelta(days=max(1, int(dias_logs)))).isoformat()
+    cutoff_inbox_ok = (now_dt - timedelta(days=max(1, int(dias_inbox)))).isoformat()
+    cutoff_inbox_err = (now_dt - timedelta(days=max(1, int(dias_inbox_fallidos)))).isoformat()
+
+    try:
+        resultado["system_logs"] = _purgar_tabla_por_lotes(
+            "system_logs", "created_at", cutoff_logs, batch_size=batch_size, max_batches=max_batches
+        )
+    except Exception as e_logs:
+        logger.warning(f"[Purga Auto] Error purgando system_logs: {e_logs}")
+
+    try:
+        resultado["inbox_processed"] = _purgar_tabla_por_lotes(
+            "whatsapp_webhook_inbox",
+            "received_at",
+            cutoff_inbox_ok,
+            estados=["processed"],
+            batch_size=batch_size,
+            max_batches=max_batches,
+        )
+        resultado["inbox_failed"] = _purgar_tabla_por_lotes(
+            "whatsapp_webhook_inbox",
+            "received_at",
+            cutoff_inbox_err,
+            estados=["failed", "dead_letter"],
+            batch_size=batch_size,
+            max_batches=max_batches,
+        )
+    except Exception as e_inbox:
+        logger.warning(f"[Purga Auto] Error purgando whatsapp_webhook_inbox: {e_inbox}")
+
+    return resultado

@@ -28,8 +28,7 @@ import {
   Filter, 
   Terminal, 
   ExternalLink,
-  ShieldAlert,
-  Radio
+  ShieldAlert
 } from 'lucide-react'
 
 interface SystemLog {
@@ -124,7 +123,6 @@ export default function LogsAuditoriaPage() {
   })
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
-  const [realtimeConnected, setRealtimeConnected] = useState(false)
   
   // Filtros
   const [search, setSearch] = useState('')
@@ -179,51 +177,6 @@ export default function LogsAuditoriaPage() {
   useEffect(() => {
     fetchLogsData(true)
   }, [nivelFiltro, moduloFiltro])
-
-  // Suscripción Realtime en Supabase para recibir eventos en vivo
-  useEffect(() => {
-    const channel = supabase
-      .channel('system-logs-realtime')
-      .on(
-        'postgres_changes',
-        { event: 'INSERT', schema: 'public', table: 'system_logs' },
-        (payload) => {
-          const nuevoLog = payload.new as SystemLog
-          setLogs((prev) => {
-            // Verificar si coincide con los filtros actuales
-            const coincideNivel = nivelFiltro === 'ALL' || nuevoLog.nivel === nivelFiltro
-            const coincideModulo = moduloFiltro === 'ALL' || nuevoLog.modulo === moduloFiltro
-            const coincideSearch = !search.trim() || 
-              nuevoLog.mensaje.toLowerCase().includes(search.toLowerCase()) || 
-              nuevoLog.accion.toLowerCase().includes(search.toLowerCase())
-
-            if (coincideNivel && coincideModulo && coincideSearch) {
-              return [nuevoLog, ...prev.slice(0, 99)]
-            }
-            return prev
-          })
-
-          // Actualizar métricas locales en vivo
-          setStats((prev) => ({
-            ...prev,
-            total_24h: prev.total_24h + 1,
-            errores_24h: (nuevoLog.nivel === 'ERROR' || nuevoLog.nivel === 'CRITICAL') ? prev.errores_24h + 1 : prev.errores_24h,
-            warnings_24h: nuevoLog.nivel === 'WARNING' ? prev.warnings_24h + 1 : prev.warnings_24h,
-            por_modulo: {
-              ...prev.por_modulo,
-              [nuevoLog.modulo]: (prev.por_modulo[nuevoLog.modulo] || 0) + 1
-            }
-          }))
-        }
-      )
-      .subscribe((status) => {
-        setRealtimeConnected(status === 'SUBSCRIBED')
-      })
-
-    return () => {
-      supabase.removeChannel(channel)
-    }
-  }, [nivelFiltro, moduloFiltro, search])
 
   // Filtrar en cliente para búsqueda en tiempo real
   const filteredLogs = useMemo(() => {
@@ -340,22 +293,13 @@ ${selectedLog.trace ? `#### 🛑 Stack Trace de Error:\n\`\`\`text\n${selectedLo
             <div>
               <h1 className="text-xl font-bold tracking-tight">Logs & Auditoría del Sistema</h1>
               <p className="text-xs text-[var(--muted)]">
-                Monitoreo en tiempo real de eventos, llamadas a Geclisa, inferencias de Gemini y diagnósticos.
+                Eventos WARNING, ERROR y CRITICAL de los últimos 3 días (métricas 24h sobre DB; trazas INFO en Railway).
               </p>
             </div>
           </div>
         </div>
 
         <div className="flex items-center gap-3">
-          {/* Indicador Realtime */}
-          <div className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border ${
-            realtimeConnected 
-              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400' 
-              : 'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-400'
-          }`}>
-            <Radio size={14} className={realtimeConnected ? 'animate-pulse' : ''} />
-            {realtimeConnected ? 'Tiempo Real Activo' : 'Conectando Realtime...'}
-          </div>
 
           <button
             onClick={() => fetchLogsData(false)}

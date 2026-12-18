@@ -263,6 +263,15 @@ async def cron_limpieza_diaria_media():
             pdfs_purgados = await asyncio.to_thread(_purgar_pdfs_temporales)
             if pdfs_purgados > 0:
                 logger.info(f"🧹 [Purga Auto] Eliminados {pdfs_purgados} archivos temporales/PDF (>24h) de PDF_DIR.")
+
+            try:
+                from app.db import purgar_logs_y_inbox_antiguos
+                purga_res = await asyncio.to_thread(purgar_logs_y_inbox_antiguos)
+                if any(purga_res.values()):
+                    logger.info(f"🧹 [Purga Auto] Retención logs/inbox ejecutada: {purga_res}")
+            except Exception as e_purga:
+                logger.warning(f"Aviso en purga diaria logs/inbox: {e_purga}")
+
             gc.collect()
         except Exception as e:
             logger.error(f"Error en rutina periódica de limpieza de multimedia: {e}")

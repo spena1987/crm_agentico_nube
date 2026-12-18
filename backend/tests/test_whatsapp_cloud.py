@@ -717,6 +717,87 @@ async def test_despachar_resumen_whatsapp_usa_plantilla_si_ventana_cerrada():
     mock_free.assert_called_once()
 
 
+def test_enqueue_webhook_event_sets_lease_next_retry_at():
+    from datetime import datetime
+    from types import SimpleNamespace
+    from app.services.whatsapp_cloud import inbox as inbox_mod
+
+    inserted_rows = []
+
+    class _FakeTable:
+        def insert(self, row):
+            inserted_rows.append(row)
+            return self
+
+        def execute(self):
+            return SimpleNamespace(data=[{"id": "ev-1"}])
+
+    fake_sb = SimpleNamespace(table=lambda name: _FakeTable())
+    with patch.object(inbox_mod, "supabase", fake_sb):
+        res = inbox_mod.enqueue_webhook_event(b'{"entry":[]}', {"entry": []})
+
+    assert res == {"event_id": "ev-1", "duplicate": False}
+    assert len(inserted_rows) == 1
+    row = inserted_rows[0]
+    assert row["status"] == "pending"
+    rec_dt = datetime.fromisoformat(row["received_at"])
+    ret_dt = datetime.fromisoformat(row["next_retry_at"])
+    assert (ret_dt - rec_dt).total_seconds() >= inbox_mod.LEASE_SECONDS - 1
+
+
+@pytest.mark.asyncio
+async def test_process_inbox_event_skips_processing_update_when_immediate():
+    from types import SimpleNamespace
+    from app.services.whatsapp_cloud import inbox as inbox_mod
+
+    updates = []
+
+    class _FakeTable:
+        def update(self, payload):
+            updates.append(payload)
+            return self
+
+        def eq(self, *_args, **_kwargs):
+            return self
+
+        def execute(self):
+            return SimpleNamespace(data=[{"id": "ev-2"}])
+
+    fake_sb = SimpleNamespace(table=lambda name: _FakeTable())
+    with (
+        patch.object(inbox_mod, "supabase", fake_sb),
+        patch.object(inbox_mod, "process_meta_webhook_payload", new_callable=AsyncMock) as mock_proc,
+    ):
+        ok = await inbox_mod.process_inbox_event("ev-2", {"entry": []}, claim_processing=False)
+
+    assert ok is True
+    mock_proc.assert_awaited_once()
+    assert len(updates) == 1
+    assert updates[0]["status"] == "processed"
+
+
+def test_logger_service_filters_info_when_min_level_warning(monkeypatch):
+    from app.services import logger_service
+
+    monkeypatch.setenv("SYSTEM_LOGS_DB_MIN_LEVEL", "WARNING")
+    writes = []
+
+    with (
+        patch.object(logger_service, "_write_to_supabase_async", side_effect=lambda d: writes.append(d)),
+        patch.object(logger_service.logger, "info") as mock_info,
+        patch.object(logger_service.logger, "warning") as mock_warn,
+    ):
+        logger_service.log_event("INFO", "WHATSAPP", "WEBHOOK_META_RECIBIDO", "ok", sync=True)
+        logger_service.log_event("WARNING", "WHATSAPP", "WEBHOOK_WARN", "warn", sync=True)
+
+    mock_info.assert_called_once()
+    mock_warn.assert_called_once()
+    assert len(writes) == 1
+    assert writes[0]["nivel"] == "WARNING"
+    assert writes[0]["accion"] == "WEBHOOK_WARN"
+
+
+
 
 
 

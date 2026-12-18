@@ -347,9 +347,19 @@ export default function PipelineQuirurgicoPage() {
 
       // Fallback transparente a Supabase directo si el backend no respondió
       if (!datosCargados) {
+        const PIPELINE_ASESORIAS_COLS = [
+          'id', 'codigo_caso', 'ojo', 'paciente_id', 'presupuesto_id',
+          'practica_codigo', 'practica_nombre', 'medico_cirujano_nombre', 'medico_derivador_nombre',
+          'cobertura_obra_social', 'monto_extra', 'moneda_extra',
+          'fecha_probable_cirugia', 'fecha_definitiva_cirugia', 'estado', 'situacion_paciente',
+          'motivo_cancelacion', 'proxima_accion_fecha', 'proxima_accion_texto',
+          'ultimo_contacto_at', 'snooze_hasta', 'es_critico', 'checklist_prequirurgico',
+          'created_at', 'updated_at',
+        ].join(', ')
+
         const { data: casosData, error: sbErr } = await (supabase as any)
           .from('asesorias_quirurgicas')
-          .select('*, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)')
+          .select(`${PIPELINE_ASESORIAS_COLS}, pacientes(id, nombre, dni, telefono, obra_social, email, nro_afiliado, direccion)`)
           .order('created_at', { ascending: false })
 
         if (sbErr) throw sbErr
