@@ -1,211 +1,126 @@
 # Goldfish Annotated Review Report
 
-**Status:** resolved
-**Target:** `docs/designs/categorias_nomenclador_correlacion_geclisa_filtrado_lio.md` (`1-492`)
+**Status:** resolved  
+**Target:** `docs/designs/mis_pacientes_geclisa_medicos.md` (`full file: 1..213`)
 
 ## Prioritized Findings & AI Suggestions
 
-### `[M1]` [`egm-zoom-out, egm-inventive-catalyst, egm-design, egm-structural`] - Severity: Major
-*   **Affected Scope:** `Lines 44, 118–120, 178–181, 208–210, 396`
-*   **Discrepancy Description:** El `CHECK` actual (`NOT (es_lio_comercial AND permite_requiere_lente) AND NOT (es_lio_comercial AND es_insumo)`) permite `permite_requiere_lente = true` y `es_insumo = true` simultáneamente, violando la exclusividad de roles de `G1`.
-*   **Rationale:** Impide que una categoría de insumos habilite `requiere_lente`.
+### 1. Incorrect source table for `geclisa_pre_id` (`usuarios_perfil` vs. `prestadores`) and missing `auth.py` refactor [`egm-codebase-details`, `egm-implementation-readiness`] - Severity: Blocker
+*   **Affected Scope:** [Lines 150-174](docs/designs/mis_pacientes_geclisa_medicos.md#L150-L174) (`Non-Functional Requirements`, `Detailed Implementation Plan`)
+*   **Discrepancy Description:** The plan states that `mis_pacientes_router.py` resolves `geclisa_pre_id` from `usuarios_perfil.geclisa_pre_id`. In `backend/app/auth.py` (lines 428–475), `usuarios_perfil` does not store `geclisa_pre_id`; it lives in `prestadores` (linked by `usuario_perfil_id`) and is resolved by `resolve_authenticated_physician()`, which hardcodes `("prescripciones", "firmar_emitir")`. `backend/app/auth.py` is omitted from Target Files.
+*   **Rationale:** Querying `usuarios_perfil.geclisa_pre_id` fails against the Supabase schema, and reusing `resolve_authenticated_physician()` as-is returns HTTP 403 for doctors without `prescripciones:firmar_emitir`.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se mantiene el modelo de 3 flags booleanos acordado con el frontend y la API, pero corrigiendo la restricción a exclusividad total `(es_lio_comercial::int + permite_requiere_lente::int + es_insumo::int) <= 1` tanto en SQL como en `CategoriaNomencladorPayload`, aclarando que `(false, false, false)` corresponde a `General`.
+*   ***Justification:*** Verified directly in `backend/app/auth.py` lines 428–475. Adding `backend/app/auth.py` to Target Files and updating table references to `prestadores.geclisa_pre_id` resolves the blocker.
+*   ***Proposed Edit:***
+    *   Location: Lines 51, 150, 166, 174 and new Target File entry in `Detailed Implementation Plan`
+    *   Change: Replace `usuarios_perfil.geclisa_pre_id` with `prestadores.geclisa_pre_id` (linked by `usuario_perfil_id`) and add `backend/app/auth.py (Modify)` to extract/parameterize `resolve_authenticated_physician(required_module, required_action)`.
 
----
+### 2. Unresolved `Q1` (`validar-carga/{meId}`) baked into Detailed Implementation Plan [`egm-zoom-out`, `egm-implementation-readiness`] - Severity: Blocker
+*   **Affected Scope:** [Lines 43, 65, 98, 162-174](docs/designs/mis_pacientes_geclisa_medicos.md#L43-L174) (`Open Questions`, `CUJ 3`, `Technical Plan`, `Detailed Implementation Plan`)
+*   **Discrepancy Description:** Targets #1, #2, and #4 commit to implementing and testing `validar-carga/{meId}` while `Q1` leaves unverified whether `turnos-por-dia` returns `meId <= 0` before reception, whether `marcar-paciente-en-curso` generates it, and whether `validar-carga` blocks or warns. No BFF route or frontend call site is defined for it.
+*   **Rationale:** Implementing conditional clinical gates without knowing the upstream Centrovisión contract risks blocking doctors from opening patient records.
+*   ***AI Suggestion:*** ESCALATE
+*   ***Justification:*** Confirming the real payload of `turnos-por-dia` / `validar-carga/{meId}` in Centrovisión (or deciding to defer `validar-carga/{meId}` behind a follow-up) requires external trace/stakeholder input outside the repo.
+*   ***Proposed Edit:***
+    *   Location: `Open Questions` Q1, `Technical Plan` line 98, `Detailed Implementation Plan`
+    *   Change: Either defer `validar-carga/{meId}` out of v1 or provide the Centrovisión payload behavior and exact BFF route.
 
-### `[M2]` [`egm-zoom-out, egm-design, egm-structural`] - Severity: Major
-*   **Affected Scope:** `Lines 215, 220, 240–241, 409`
-*   **Discrepancy Description:** `L240` redacta *"Se bloquea desactivar una categoría (`activo = false`)"* sin acotar a categorías con prácticas activas; falta bloquear `PUT .../categorias/{id}` ante transiciones de rol incompatibles con prácticas activas (p. ej. activar `es_lio_comercial = true` sobre `General`/`Anestesia` o desactivarlo si ya tiene `familias_lio_ids`); y si `'General'` queda con 0 prácticas activas podría desactivarse rompiendo el fallback del trigger.
-*   **Rationale:** Evita desactivar categorías de sistema necesarias y bloquea cambios de rol inconsistentes.
+### 3. In-RAM session store (`Q2`) vs. multi-worker / restart topology in Railway [`egm-zoom-out`, `egm-design`] - Severity: Blocker
+*   **Affected Scope:** [Lines 28, 44, 75, 115, 150, 166, 206](docs/designs/mis_pacientes_geclisa_medicos.md#L28-L206) (`Goals`, `Open Questions`, `Technical Plan`, `NFRs`)
+*   **Discrepancy Description:** `Q2` leaves unresolved whether production Railway runs 1 worker or multiple workers while committing to `GeclisaPhysicianSessionManager` in Python process RAM.
+*   **Rationale:** Multi-worker routing or container restarts mid-shift will intermittently break both `/mis-pacientes` and prescription signing with `401 GECLISA_SESSION_EXPIRED`.
+*   ***AI Suggestion:*** ESCALATE
+*   ***Justification:*** Production Railway worker count (`WEB_CONCURRENCY`) and choice between single-worker invariant vs. ephemeral encrypted Redis/cookie store is an infrastructure/ops decision outside the codebase.
+*   ***Proposed Edit:***
+    *   Location: `Open Questions` Q2 & `Non-Functional Requirements`
+    *   Change: Record the chosen deployment invariant (`WEB_CONCURRENCY=1` vs. shared ephemeral encrypted store).
+
+### 4. Unresolved `Q3` (debt blocking), `en-curso` conflict handling, and post-401 mutation recovery [`egm-zoom-out`, `egm-comprehension`, `egm-design`] - Severity: Blocker
+*   **Affected Scope:** [Lines 31, 45, 58-59, 81, 94-98, 151, 186, 194](docs/designs/mis_pacientes_geclisa_medicos.md#L31-L194) (`Q3`, `CUJ 2`, `Technical Plan`, `page.tsx`)
+*   **Discrepancy Description:** `Q3` leaves open whether pending debt is informational or blocking and omits latency thresholds; `page.tsx` (line 194) adds preventive confirmation for concurrent `en-curso` without specifying auto-close vs. abort in `CUJ 2`; and post-`401` behavior with `allow_retry=False` is unspecified.
+*   **Rationale:** Doctors need deterministic behavior on debt alerts, concurrent `en-curso` switching, and `401` mid-mutation.
+*   ***AI Suggestion:*** ESCALATE
+*   ***Justification:*** Whether pending debt blocks consultation/HCE or only displays a badge is a clinic product rule that cannot be inferred from the codebase.
+*   ***Proposed Edit:***
+    *   Location: `Open Questions` Q3, `CUJ 2`, `Technical Plan`, `NFRs`
+    *   Change: Specify debt policy (badge vs. block), latency SLO, `en-curso` conflict auto-close flow, and post-`401` 1-click retry prompt.
+
+### 5. Hidden coupling of `ModalSesionGeclisa` to `/api/prescripciones/sesion-geclisa/*` and `prescripciones:firmar_emitir` [`egm-codebase-details`, `egm-implementation-readiness`] - Severity: Major
+*   **Affected Scope:** [Lines 186, 194](docs/designs/mis_pacientes_geclisa_medicos.md#L186-L194) (`Detailed Implementation Plan` Targets #7, #9)
+*   **Discrepancy Description:** `ModalSesionGeclisa.tsx` calls `prescripcionesApi.loginSesionGeclisa()` / `logoutSesionGeclisa()` (`/api/prescripciones/sesion-geclisa/*`), which require `prescripciones:firmar_emitir`, display `"Ley 27.553"` copy, and do not sync `username` if `sesionEstado` loads asynchronously.
+*   **Rationale:** Reusing `ModalSesionGeclisa` as-is will fail with 403 for doctors without `prescripciones:firmar_emitir` and show prescription-only copy on `/mis-pacientes`.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se acota `409` al existir prácticas activas asociadas, se protege la categoría del sistema `slug = 'general'` frente a desactivación y se validan todas las transiciones de rol en `PUT .../categorias/{id}`.
+*   ***Justification:*** Add `ModalSesionGeclisa.tsx` and `backend/app/routers/prescripciones.py` (or a shared `/api/geclisa/sesion` dependency) to Target Files so session login/status/logout are decoupled from `prescripciones:firmar_emitir` and support generic clinical copy.
+*   ***Proposed Edit:***
+    *   Location: `Detailed Implementation Plan`
+    *   Change: Add `frontend/src/components/prescripciones/ModalSesionGeclisa.tsx (Modify)` and `backend/app/routers/prescripciones.py (Modify)` (or shared `/api/geclisa/sesion` routes) to Target Files.
 
----
-
-### `[M3]` [`egm-zoom-out, egm-design`] - Severity: Major
-*   **Affected Scope:** `Lines 63, 256, 279, 286, 296–297, 379`
-*   **Discrepancy Description:** `Expand` (`requiere_biometria = false`) se siembra sin fila en `modelos_lio_elementos_geclisa`, pero Nivel 2A no define el payload de retorno ni la UX cuando falta elemento; además falta explicitar `ambito` cuando `condicion_toricidad == 'ambos'` con `es_torico` omitido/falso y cómo se deduce `ambito` en Nivel 2B (`requiere_biometria = true`).
-*   **Rationale:** Garantiza comportamiento determinista en producción para `Expand` y para lentes tóricos/ambivalentes.
+### 6. `apiFetch()` automatically retries HTTP 401 responses, conflicting with `allow_retry=False` [`egm-codebase-details`] - Severity: Major
+*   **Affected Scope:** [Line 186](docs/designs/mis_pacientes_geclisa_medicos.md#L186) (`Detailed Implementation Plan` Target #7)
+*   **Discrepancy Description:** `frontend/src/lib/api.ts` intercepts every HTTP 401 in `apiFetch()`, refreshes the Supabase session, and retries the request once—even for `POST` mutations—before `misPacientesApi.ts` can inspect `detail.code` (`GECLISA_SESSION_REQUIRED` / `GECLISA_SESSION_EXPIRED`).
+*   **Rationale:** Automatic retry on `POST` violates `allow_retry=False` and triggers unnecessary Supabase token refreshes on Geclisa 401s.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se define el retorno explícito de Nivel 2A sin elemento (`mapeado = False`, `resolucion_tipo = "elemento_generico_pendiente"`, `geclisa_ele_id = None`, `biometria_pendiente = False`, permitiendo confirmar en UI con aviso `"Sin correlación Geclisa"`) y se documenta la precedencia de `ambito` (`'torico'` si `es_torico == True` o `condicion_toricidad == 'torico'`, si no `'esferico'` con fallback `'general'`) tanto en Nivel 2A como en Nivel 2B.
+*   ***Justification:*** `misPacientesApi.ts` must either bypass `apiFetch` 401 auto-retry or pass an option to `frontend/src/lib/api.ts` to skip Supabase refresh/retry when `detail.code` is a Geclisa session error.
+*   ***Proposed Edit:***
+    *   Location: `Detailed Implementation Plan` Target #7 (and add `frontend/src/lib/api.ts` if modified)
+    *   Change: Specify bypassing `apiFetch()` 401 auto-retry for `/api/mis-pacientes/*` when `detail.code` starts with `GECLISA_SESSION_`.
 
----
-
-### `[M4]` [`egm-design, egm-structural, egm-implementation-readiness`] - Severity: Major
-*   **Affected Scope:** `Lines 293, 297, 421`
-*   **Discrepancy Description:** `L293` mezcla `ResolverSkuPayload` con `OpcionLioItemPayload` bajo el paréntesis de `guardar_calculo_lio_endpoint`, y `L421` restringe `ResolverSkuPayload`/`ResolverSkuItemPayload` a `Optional[float] = None` contradiciendo `Optional[Union[str, float]] = None` en `L293`. Tampoco indica el código HTTP (`400`) cuando `guardar_calculo_lio_endpoint` rechaza `dioptria = None` con `requiere_biometria = true`.
-*   **Rationale:** Elimina ambigüedad entre consulta de stock y guardado biométrico.
+### 7. Contradiction between strict `preId` isolation and `profesionales` / `prestador` filter [`egm-zoom-out`, `egm-comprehension`, `egm-design`] - Severity: Major
+*   **Affected Scope:** [Lines 29, 76, 85, 150, 162, 174, 190](docs/designs/mis_pacientes_geclisa_medicos.md#L29-L190) (`Goals`, `Technical Plan`, `NFRs`, `Detailed Implementation Plan`)
+*   **Discrepancy Description:** `Identidad` and `NFRs` lock queries to the authenticated physician's `geclisa_pre_id` and block cross-provider queries, while `G3`, `Capa Backend`, and `MisPacientesFiltros.tsx` expose `profesionales`, `simpleporfiltro`, and a `prestador` filter.
+*   **Rationale:** Exposing a `prestador` selector when the backend rejects any other `preId` creates dead UI or 403 errors.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se separan ambos contratos explícitamente, se unifica `dioptria: Optional[Union[str, float]] = None` (normalizando `"" -> None`) en `ResolverSkuPayload` y `ResolverSkuItemPayload`, y se fija `HTTP 400` en `guardar_calculo_lio_endpoint` si `dioptria is None` y `requiere_biometria = true`.
+*   ***Justification:*** Remove `profesionales`, `simpleporfiltro`, and the `prestador` filter from `/mis-pacientes` for the locked 1:1 medical profile so UI, BFF, and security invariants match.
+*   ***Proposed Edit:***
+    *   Location: Lines 29, 85, 162, 190
+    *   Change: Remove `profesionales`, `simpleporfiltro`, and the `prestador` filter from `/mis-pacientes`, keeping only `servicios/{preId}`, `consultorios/{preId}`, `ubicaciones-por-profesional/{preId}`, and `prestadores-cronogramas-vigentes`.
 
----
-
-### `[M5]` [`egm-implementation-readiness`] - Severity: Major
-*   **Affected Scope:** `Lines 414, 419`
-*   **Discrepancy Description:** `L414` indica eliminación por ID en `modelos_lio_elementos_geclisa`, pero `L419` omite `/{elemento_id}` en la firma de `DELETE /api/modelos-lio/{modelo_id}/elementos-geclisa`.
-*   **Rationale:** Evita desajuste entre FastAPI y `LioSettingsCard.tsx`.
+### 8. Missing fallback UX when `prestadores.geclisa_pre_id` is unconfigured on medical landing page [`egm-zoom-out`, `egm-design`] - Severity: Major
+*   **Affected Scope:** [Lines 51, 107, 152, 174](docs/designs/mis_pacientes_geclisa_medicos.md#L51-L174) (`CUJ 1`, `Frontend y RBAC`, `Rollout`, `test_mis_pacientes.py`)
+*   **Discrepancy Description:** `/mis-pacientes` becomes the medical role's `landing_page`, but there is no defined UI state if a doctor logs in without a linked `prestadores.geclisa_pre_id`.
+*   **Rationale:** A missing `geclisa_pre_id` would trap the doctor on a broken 403/401 screen immediately after login.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se explicita la ruta `DELETE /api/modelos-lio/{modelo_id}/elementos-geclisa/{elemento_id}` en `L310` y `L419`.
+*   ***Justification:*** Define an explicit empty/onboarding state in `CUJ 1` and `mis-pacientes/page.tsx` instructing the user/admin to link `geclisa_pre_id` in `prestadores`.
+*   ***Proposed Edit:***
+    *   Location: `CUJ 1` and Target #9 (`frontend/src/app/mis-pacientes/page.tsx`)
+    *   Change: Add handling for unlinked `prestadores` / `geclisa_pre_id` showing a clear onboarding message instead of a generic error.
 
----
-
-### `[M6]` [`egm-codebase-details, egm-implementation-readiness`] - Severity: Major
-*   **Affected Scope:** `Lines 301, 427`
-*   **Discrepancy Description:** `validar_lente_blister_contra_turno(turno, datos_gs1)` actualmente no lee `modelo_lio_id` ni devuelve `requiere_confirmacion_manual`; falta detallar cómo se deduce `ambito` desde `turno`, qué ocurre si `modelo_lio_id` es `None` en turnos heredados y el valor por defecto de `requiere_confirmacion_manual` en los demás estados.
-*   **Rationale:** Deja el contrato de `gs1_lio_validator.py` completamente implementable sin suposiciones.
+### 9. BFF vs. upstream route ambiguity, missing `importar` idempotency/contract, and incomplete Mermaid [`egm-design`, `egm-structural`, `egm-implementation-readiness`] - Severity: Major
+*   **Affected Scope:** [Lines 23, 83-98, 102, 112-122, 162, 166, 186, 194](docs/designs/mis_pacientes_geclisa_medicos.md#L23-L194) (`Technical Plan`, `Detailed Implementation Plan`)
+*   **Discrepancy Description:** Section 2 mixes BFF `/api/mis-pacientes/*` paths with upstream Geclisa paths without Pydantic request/response schemas; `POST /api/geclisa/pacientes/importar` lacks contract, concurrency/upsert idempotency, and missing-DNI handling; and Mermaid omits `validar-carga/{meId}` and the backend boundary.
+*   **Rationale:** Implementers need unambiguous BFF routes, schemas, and safe concurrent patient import behavior.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se especifica `ambito = 'torico' if turno.get('es_torico') else 'esferico'` (con fallback `'general'`), fallback a `GTIN_NO_CATALOGADO` si `modelo_lio_id` es `None` o no tiene elemento mapeado, y `requiere_confirmacion_manual: False` por defecto en los demás estados.
+*   ***Justification:*** Standardize all BFF routes under `/api/mis-pacientes/*` mapped cleanly to upstream `GeclisaClient` calls, document `importar` idempotency/payload, and update the Mermaid diagram.
+*   ***Proposed Edit:***
+    *   Location: `Technical Plan` Sections 2–3, `Flujo de Datos`, and Targets #2, #7
+    *   Change: Add a BFF-to-Geclisa mapping table with request/response shapes, document `importar` idempotency (`geclisa_ficha_id` / `dni`), and update Mermaid.
 
----
-
-### `[M7]` [`egm-zoom-out`] - Severity: Major
-*   **Affected Scope:** `Lines 214–216, 368`
-*   **Discrepancy Description:** En un `UPDATE` desde un backend FastAPI revertido (rollback), `NEW.categoria_id` hereda `OLD.categoria_id` (no es `NULL`), por lo que el trigger sobrescribiría `NEW.categoria` con el nombre viejo descartando el cambio; además falta guarda anti-recursión con `trg_propagar_nombre_categoria`.
-*   **Rationale:** Garantiza compatibilidad bidireccional real en `INSERT` y `UPDATE` durante un rollback.
+### 10. Underspecified `rol_permisos` migration, unbacked `G5` audit logging, and missing RBAC/frontend tests [`egm-structural`, `egm-implementation-readiness`, `egm-codebase-details`] - Severity: Major
+*   **Affected Scope:** [Lines 31, 150, 166, 196-209](docs/designs/mis_pacientes_geclisa_medicos.md#L31-L209) (`Goals`, `NFRs`, `Target #10`, `Verification Plan`)
+*   **Discrepancy Description:** Target #10 names a directory (`database/migrations/`) instead of a concrete SQL file/checklist and omits `rol_permisos` rows (`ver`, `gestionar_estado`, `configurar_filtros`); `G5` promises traceability without defining backend audit log fields; and `Verification Plan` lacks RBAC 403 tests, concrete Python check command, and frontend `401`/import tests.
+*   **Rationale:** Without `rol_permisos` rows, `require_module_permission("mis-pacientes", "ver")` returns 403 for all non-admin doctors.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se agrega manejo explícito en `trg_sync_nomenclador_practica_categoria` para `TG_OP = 'UPDATE' AND NEW.categoria IS DISTINCT FROM OLD.categoria AND NEW.categoria_id IS NOT DISTINCT FROM OLD.categoria_id` con guarda `pg_trigger_depth() = 1`.
+*   ***Justification:*** Verified `rol_permisos` requirement in `backend/app/auth.py` lines 450–459.
+*   ***Proposed Edit:***
+    *   Location: `NFRs`, Target #4, Target #10, `Verification Plan`
+    *   Change: Add structured audit logging fields (no JWT), specify `rol_permisos` + `roles.landing_page` SQL/checklist, add RBAC 403 tests, `python -m py_compile` check, and frontend `misPacientesApi.ts` 401 tests.
 
----
-
-### `[M8]` [`egm-zoom-out`] - Severity: Major
-*   **Affected Scope:** `Lines 91, 250, 263, 311, 413, 458`
-*   **Discrepancy Description:** En `asesorias_quirurgicas`, si cambia la práctica quirúrgica manteniendo el mismo código LIO previo, la exención histórica omitiría validar el nuevo protocolo; además `obtener_lios_comerciales` filtra `activo = true`, por lo que un LIO histórico desactivado (`activo = false`) no llegaría a `CasoFormularioActivo.tsx` en `solo_habilitados=false`.
-*   **Rationale:** Protege cambios de cirugía en expedientes existentes y preserva la visualización de LIOs históricos desactivados.
+### 11. Domain glossary and `RecepcionPacientesDia` -> `asesoramiento-recepcion` mapping [`egm-comprehension`, `egm-zoom-out`] - Severity: Nit
+*   **Affected Scope:** [Lines 11, 27, 29, 38-39, 43, 86-88, 97, 107, 198](docs/designs/mis_pacientes_geclisa_medicos.md#L11-L198)
+*   **Discrepancy Description:** Terms like `Geclisa`/`Centrovisión`, `meId` vs. `turnoId` vs. `fichaId`, `HCE`, `niveles-privacidad`, `prestadores-cronogramas-vigentes`, `ocultarAtendidosNoRecep`, `soloSinDiagnostico`, `otras-atenciones-del-dia`, and the link between `RecepcionPacientesDia` and module code `asesoramiento-recepcion` are left implicit.
+*   **Rationale:** A brief glossary makes the design self-contained for any engineer or reviewer.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se acota la exención histórica a `(practica_sin_cambio AND lio_sin_cambio)` por cada uno de los 3 campos de lateralidad, y se especifica que `CasoFormularioActivo.tsx` sintetiza una opción fallback (`"Histórico / Deshabilitado"`) si el código guardado no figura en la lista activa.
+*   ***Justification:*** Worth adding a concise 6–8 bullet domain glossary and clarifying `asesoramiento-recepcion` (`RecepcionPacientesDia.tsx`).
+*   ***Proposed Edit:***
+    *   Location: `Overview` (or dedicated `Domain Glossary` subsection) and `RBAC` lines 107, 198
+    *   Change: Add brief definitions and state `asesoramiento-recepcion` (`RecepcionPacientesDia.tsx`).
 
----
-
-### `[M9]` [`egm-zoom-out, egm-design, egm-structural`] - Severity: Major
-*   **Affected Scope:** `Lines 217, 259–261, 289, 354–357, 411`
-*   **Discrepancy Description:** Exigir `lios_habilitados` y `familias_lio_ids` en `bulk_import_practicas_aranceles` bloquearía importaciones Excel estándar de aranceles que solo traen código, nombre, categoría y precio; además falta verificar en pre-vuelo los LIOs comerciales activos existentes sin `familias_lio_ids`.
-*   **Rationale:** Evita romper importaciones de precios y previene bloqueos inesperados tras migrar datos reales.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se aclara que `bulk_import_practicas_aranceles` preserva `requiere_lente`, `lios_habilitados` y `familias_lio_ids` existentes en actualizaciones parciales sin esas columnas, y se agrega auditoría pre-migración en Fase 1 para confirmar que todos los LIOs comerciales activos poseen al menos 1 familia válida en `familias_lio_ids`.
-
----
-
-### `[M10]` [`egm-comprehension, egm-zoom-out`] - Severity: Major
-*   **Affected Scope:** `Lines 422, 457`
-*   **Discrepancy Description:** `L422` menciona reemplazar `requiere_calculo_lio` (`backend/app/main.py:9051`) y `L457` pide ajustar `handleAdoptarLioDelPresupuesto` (`CasoFormularioActivo.tsx:1259`), pero ninguno detalla su lógica actual ni la regla estructurada de reemplazo.
-*   **Rationale:** Permite implementar ambos cambios sin tener que inferir contratos.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se especifica que `requiere_calculo_lio` pasa a consultar el flag estructurado `requiere_lente` de `nomenclador_practicas` (o LIO ya asignado en `asesorias_quirurgicas` / `lio_preview`) eliminando la lista de palabras clave, y que `handleAdoptarLioDelPresupuesto` reemplaza la búsqueda textual (`'lente'`/`'clareon'`/`'trifocal'`/`'vivity'`) por coincidencia contra `es_lio_comercial === true` / catálogo comercial cargado.
-
----
-
-### `[M11]` [`egm-inventive-catalyst`] - Severity: Major
-*   **Affected Scope:** `Lines 262, 342–348, 380–382`
-*   **Discrepancy Description:** Al mantener `lios_habilitados` (`text[]`) y `familias_lio_ids` (`jsonb`) sin FK SQL, las guardias `409` en Python dejan una ventana TOCTOU residual ante escrituras concurrentes.
-*   **Rationale:** Documentar explícitamente la ventana residual y la mitigación operativa completa el análisis de riesgos.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se documenta la ventana TOCTOU residual en `Risks & Mitigations` junto con la mitigación mediante indicador visual de prácticas incompletas en `NomencladorSettingsCard.tsx`.
-
----
-
-### `[M12]` [`egm-zoom-out`] - Severity: Major
-*   **Affected Scope:** `Lines 354–357, 389–470`
-*   **Discrepancy Description:** El documento agrupa la corrección urgente de `34031`/`CasoFormularioActivo.tsx` con la entrega completa de categorías CRUD y `modelos_lio_elementos_geclisa`.
-*   **Rationale:** Explicitar que la corrección de filtrado puede desplegarse de forma desacoplada si el resto del rollout requiere más tiempo evita retrasos innecesarios.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Se añade una nota operativa en `Detailed Implementation Plan` aclarando que, aunque la especificación cubre las 3 fases integradas, la limpieza de `"34091"` + `obtener_lios_comerciales` + `CasoFormularioActivo.tsx` puede liberarse como entrega incremental temprana sin bloquear el resto.
-
----
-
-### `[N1]` [`egm-comprehension`] - Severity: Nit
-*   **Affected Scope:** `Lines 1, 11, 16`
-*   **Discrepancy Description:** `Geclisa` aparece desde el título sin glosa breve de qué sistema es en primera mención.
-*   **Rationale:** Mejora la auto-contención para un lector nuevo.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Agregar `(sistema externo de stock, depósito y facturación quirúrgica en MySQL)` en su primera mención en `Overview`.
-
----
-
-### `[N2]` [`egm-style`] - Severity: Nit
-*   **Affected Scope:** `Line 253`
-*   **Discrepancy Description:** Redundancia en `"informa configuracion_lio_incompleta = bool(...) con configuracion_lio_incompleta = True"`.
-*   **Rationale:** Limpieza editorial menor.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Simplificar la redacción eliminando la repetición final.
-
----
-
-### `[N3]` [`egm-style, egm-structural`] - Severity: Nit
-*   **Affected Scope:** `Lines 27, 229`
-*   **Discrepancy Description:** En la tabla de normalización, la fila `Antiangiogénicos` muestra el nombre destino antes de `(ANTIGEOGENICO / Antigeogenico)`.
-*   **Rationale:** Alinea 1:1 las 13 variantes observadas en `L27` con la primera columna de la tabla.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Listar `ANTIGEOGENICO / Antigeogenico` en la columna *Valor Actual Observado*.
-
----
-
-### `[N4]` [`egm-structural, egm-style`] - Severity: Nit
-*   **Affected Scope:** `Lines 259–260`
-*   **Discrepancy Description:** `L259–260` atribuyen `familias_lio_ids` y `condicion_toricidad` a todos los escritores incluyendo `guardar_lios_habilitados_practica`, que solo muta `lios_habilitados`.
-*   **Rationale:** Precisa la responsabilidad real de cada función.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Separar explícitamente qué validaciones aplica `guardar_lios_habilitados_practica` frente a los escritores completos de práctica.
-
----
-
-### `[N5]` [`egm-style`] - Severity: Nit
-*   **Affected Scope:** `Line 310`
-*   **Discrepancy Description:** Falta especificar los verbos HTTP de `/api/modelos-lio/{id}/elementos-geclisa` en la tabla de la Sección 5.
-*   **Rationale:** Consistencia documental.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Indicar `GET/POST/DELETE /api/modelos-lio/{id}/elementos-geclisa/{elemento_id}`.
-
----
-
-### `[N6]` [`egm-inventive-catalyst, egm-zoom-out`] - Severity: Nit
-*   **Affected Scope:** `Lines 284–285, 301, 427`
-*   **Discrepancy Description:** `ICL Miópico (EVO)` e `ICL Hipermetrópico (EVO)` comparten `39437`/`39438`; la conciliación manual en quirófano debe indicar verificar el signo dióptrico (`-` vs `+`).
-*   **Rationale:** Reduce riesgo de error humano al conciliar `ICL`/`ICLT` en quirófano.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Agregar recordatorio en la guía UI de `CONCILIACION_ELEMENTO_GENERICO` para verificar el signo `-`/`+` en el blíster físico.
-
----
-
-### `[N7]` [`egm-zoom-out, egm-comprehension, egm-implementation-readiness`] - Severity: Nit
-*   **Affected Scope:** `Lines 401, 458`
-*   **Discrepancy Description:** En `L401`, el paréntesis `(fijando condicion_toricidad = 'esferico')` parece aplicar también a `ICLT`/`ICLHT`; no se aclara que `MA60AC` no tiene código comercial activo aún en `nomenclador_practicas`; y en `L458` falta mencionar explícitamente no llamar `lios-comerciales` cuando `targetCod` está vacío.
-*   **Rationale:** Evita interpretaciones erróneas durante la migración SQL y el fetch en frontend.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Aclarar ambos detalles en `L401` y `L458`.
-
----
-
-### `[N8]` [`egm-comprehension, egm-implementation-readiness`] - Severity: Nit
-*   **Affected Scope:** `Line 436`
-*   **Discrepancy Description:** Falta explicar brevemente los fallbacks legacy `'Oftalmología'` / badge `'6'` e incluir `es_insumo` en la lista de flags gestionados en `NomencladorSettingsCard.tsx`.
-*   **Rationale:** Auto-contención y paridad con el esquema de `nomenclador_categorias`.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Precisar que `'Oftalmología'` era el string por defecto y `'6'` el badge fijo de la pestaña `6. LIOs & Precios`, e incluir `es_insumo`.
-
----
-
-### `[N9]` [`egm-codebase-details`] - Severity: Nit
-*   **Affected Scope:** `Line 441`
-*   **Discrepancy Description:** En `LioSettingsCard.tsx:69`, `ModeloLio.constante_a` es `number` no nullable, mientras las familias no biométricas usan `constante_a = NULL`.
-*   **Rationale:** Evita errores de TypeScript en `npm run build`.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Incluir la actualización de `ModeloLio.constante_a?: number | null` en `L441`.
-
----
-
-### `[N10]` [`egm-zoom-out`] - Severity: Nit
-*   **Affected Scope:** `Line 463`
-*   **Discrepancy Description:** El fallback directo a Supabase en `ModalCrearPresupuestoPaciente.tsx` duplica reglas de filtrado de `obtener_lios_comerciales` en el navegador.
-*   **Rationale:** Evita divergencia futura entre frontend y backend.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Indicar que, si el fallback directo a Supabase se conserva para resiliencia ante caída de FastAPI, consulte estrictamente `es_lio_comercial = true` vía `nomenclador_categorias`, o se retire si no es requerido.
-
----
-
-### `[N11]` [`egm-style, egm-implementation-readiness`] - Severity: Nit
-*   **Affected Scope:** `Lines 465–469, 478, 480`
-*   **Discrepancy Description:** `L478` redacta validaciones SQL en prosa y falta confirmar en `L465–469` si `test_calculo_lio.py` y `test_gs1_pausa_oms.py` requieren ajustes o pasan sin modificaciones.
-*   **Rationale:** Uniformidad en `Verification Plan` y claridad en el alcance de tests.
-*   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Expresar `L478` con consultas SQL verificables y confirmar que `test_calculo_lio.py` y `test_gs1_pausa_oms.py` permanecen compatibles sin cambios.
+### 12. Minor style, heading language, Lucide icon, and component props formatting [`egm-style`, `egm-codebase-details`] - Severity: Nit
+*   **Affected Scope:** [Lines 29, 65, 86, 94-95, 110, 182, 188-190](docs/designs/mis_pacientes_geclisa_medicos.md#L29-L190)
+*   **Discrepancy Description:** `### Flujo de Datos` mixes Spanish under English headings; `G3` lists 16 endpoint names; Target #6 uses `...` instead of a Lucide icon; Target #8 groups 4 components under one heading.
+*   **Rationale:** Minor cosmetic/formatting nits.
+*   ***AI Suggestion:*** DECLINE
+*   ***Justification:*** Cosmetic formatting nits that do not block comprehension or implementation; can be cleaned up opportunistically if other edits touch those lines.
+*   ***Proposed Edit:***
+    *   Location: N/A (Declined)
+    *   Change: None required.

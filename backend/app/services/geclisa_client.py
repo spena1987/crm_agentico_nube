@@ -1,5 +1,7 @@
 import os
+import json
 import time
+import threading
 from datetime import datetime, date, timedelta, timezone
 import logging
 import requests
@@ -19,9 +21,85 @@ logger = logging.getLogger(__name__)
 
 GECLISA_INT32_MAX = 2_147_483_647
 
+_redis_client_lock = threading.Lock()
+_redis_client_instance: Any = None
+_redis_client_initialized: bool = False
+
+# Mamparo no bloqueante para lecturas de Mis Pacientes hacia Geclisa (máx 3 llamadas concurrentes por worker)
+_geclisa_bulkhead = threading.Semaphore(3)
+_CIRCUIT_REDIS_KEY = "geclisa:circuit_open_until"
+
+
+def get_geclisa_redis_client() -> Any:
+    """Retorna un cliente Redis compartido con timeouts cortos (0.5 s) o None si no está disponible."""
+    global _redis_client_instance, _redis_client_initialized
+    if _redis_client_initialized:
+        return _redis_client_instance
+    with _redis_client_lock:
+        if _redis_client_initialized:
+            return _redis_client_instance
+        redis_url = (os.getenv("REDIS_URL") or "").strip()
+        if not redis_url:
+            _redis_client_initialized = True
+            return None
+        try:
+            import redis
+
+            client = redis.Redis.from_url(
+                redis_url,
+                decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+            )
+            client.ping()
+            _redis_client_instance = client
+        except Exception as exc:
+            logger.warning(f"[GeclisaRedis] No disponible ({exc}); operando en modo pass-through local.")
+            _redis_client_instance = None
+        _redis_client_initialized = True
+        return _redis_client_instance
+
+
+def _redis_get_json(key: str) -> Any:
+    client = get_geclisa_redis_client()
+    if client is None:
+        return None
+    try:
+        raw = client.get(key)
+        if not raw:
+            return None
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _redis_set_json(key: str, value: Any, ttl_seconds: int) -> None:
+    client = get_geclisa_redis_client()
+    if client is None:
+        return
+    try:
+        client.setex(key, max(1, int(ttl_seconds)), json.dumps(value, default=str))
+    except Exception:
+        pass
+
+
+def _redis_delete_keys(*keys: str) -> None:
+    client = get_geclisa_redis_client()
+    if client is None or not keys:
+        return
+    try:
+        client.delete(*keys)
+    except Exception:
+        pass
+
 
 class GeclisaUnauthorizedError(Exception):
     """Se lanza cuando Geclisa rechaza un token de médico con HTTP 401."""
+    pass
+
+
+class GeclisaBulkheadFull(Exception):
+    """Se lanza de inmediato cuando el mamparo de concurrencia hacia Geclisa está saturado."""
     pass
 
 
@@ -84,6 +162,35 @@ class GeclisaClient:
         self._pe_frecuencias_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_cache_ttl: float = 600.0
 
+    def _is_circuit_open(self) -> bool:
+        now_cb = time.time()
+        if now_cb < getattr(self, "_circuit_open_until", 0.0):
+            return True
+        client = get_geclisa_redis_client()
+        if client is not None:
+            try:
+                val = client.get(_CIRCUIT_REDIS_KEY)
+                if val and float(val) > now_cb:
+                    self._circuit_open_until = float(val)
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _set_circuit_open(self, until_ts: float) -> None:
+        self._circuit_open_until = until_ts
+        client = get_geclisa_redis_client()
+        if client is not None:
+            try:
+                ttl = max(1, int(until_ts - time.time()))
+                client.setex(_CIRCUIT_REDIS_KEY, ttl, str(until_ts))
+            except Exception:
+                pass
+
+    def _reset_circuit(self) -> None:
+        self._circuit_open_until = 0.0
+        _redis_delete_keys(_CIRCUIT_REDIS_KEY)
+
     def _do_request(self, method: str, url: str, **kwargs) -> requests.Response:
         """
         Ejecuta una petición HTTP contra Geclisa con reintento automático, connect timeout acotado,
@@ -92,8 +199,10 @@ class GeclisaClient:
         y restringe el fallback IP estrictamente a errores DNS previos a la conexión.
         """
         allow_retry = kwargs.pop("allow_retry", True)
-        now_cb = time.time()
-        if allow_retry and now_cb < getattr(self, "_circuit_open_until", 0.0):
+        use_bulkhead = bool(kwargs.pop("use_bulkhead", False))
+        max_attempts_override = kwargs.pop("max_attempts", None)
+
+        if allow_retry and self._is_circuit_open():
             raise requests.exceptions.ConnectionError(
                 "Geclisa temporalmente inalcanzable (circuit breaker activo)."
             )
@@ -112,59 +221,71 @@ class GeclisaClient:
             fallback_timeout = timeout
         headers = kwargs.pop("headers", {}) or {}
 
-        max_attempts = 2 if allow_retry else 1
-        for intento in range(max_attempts):
-            try:
-                resp = self.session.request(method, url, headers=headers, timeout=req_timeout, **kwargs)
-                if allow_retry:
-                    self._circuit_open_until = 0.0
-                return resp
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as err:
-                err_str = str(err)
-                logger.warning(f"Intento {intento + 1}/{max_attempts} falló para {url} ({err_str}).")
-
-                # Nunca reintentar ni hacer fallback tras ReadTimeout en uploads o escrituras sin reintento
-                if isinstance(err, requests.exceptions.ReadTimeout) and (is_file_upload or not allow_retry):
-                    raise
-
-                err_lower = err_str.lower()
-                is_dns_failure = any(
-                    k in err_lower
-                    for k in ("getaddrinfo", "nameresolution", "failed to resolve", "name or service not known")
+        if use_bulkhead:
+            if not _geclisa_bulkhead.acquire(blocking=False):
+                raise GeclisaBulkheadFull(
+                    "Geclisa alcanzó el límite de concurrencia del mamparo; reintente en unos segundos."
                 )
-                should_try_ip_fallback = is_dns_failure if (is_file_upload or not allow_retry) else True
 
-                # Fallback por IP si falla DNS o (en consultas con allow_retry=True) timeout en hostname
-                if should_try_ip_fallback and "apigeclisa.centrovision.com.ar" in url:
-                    fallback_url = url.replace("apigeclisa.centrovision.com.ar", "190.231.99.200")
-                    headers_copy = dict(headers)
-                    headers_copy["Host"] = "apigeclisa.centrovision.com.ar"
-                    try:
-                        logger.warning(f"Reintentando por IP directa Centro Visión: {fallback_url}")
-                        resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
-                        if allow_retry:
-                            self._circuit_open_until = 0.0
-                        return resp_fb
-                    except Exception:
-                        pass
-                elif should_try_ip_fallback and "creogeclisa.fertilidadmendoza.com.ar" in url:
-                    fallback_url = url.replace("creogeclisa.fertilidadmendoza.com.ar", "190.15.197.191")
-                    headers_copy = dict(headers)
-                    headers_copy["Host"] = "creogeclisa.fertilidadmendoza.com.ar"
-                    try:
-                        logger.warning(f"Reintentando por IP directa CREO: {fallback_url}")
-                        resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
-                        if allow_retry:
-                            self._circuit_open_until = 0.0
-                        return resp_fb
-                    except Exception:
-                        pass
+        try:
+            max_attempts = int(max_attempts_override) if max_attempts_override is not None else (2 if allow_retry else 1)
+            for intento in range(max_attempts):
+                try:
+                    resp = self.session.request(method, url, headers=headers, timeout=req_timeout, **kwargs)
+                    if allow_retry:
+                        self._reset_circuit()
+                    return resp
+                except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as err:
+                    err_str = str(err)
+                    logger.warning(f"Intento {intento + 1}/{max_attempts} falló para {url} ({err_str}).")
 
-                if intento == max_attempts - 1:
-                    if allow_retry and not is_file_upload:
-                        self._circuit_open_until = time.time() + 15.0
-                    raise
-                time.sleep(1.0 if is_file_upload else 0.4)
+                    # Nunca reintentar ni hacer fallback tras ReadTimeout en uploads, escrituras o lecturas acotadas (max_attempts==1)
+                    if isinstance(err, requests.exceptions.ReadTimeout) and (is_file_upload or not allow_retry or max_attempts == 1):
+                        if allow_retry and not is_file_upload and intento == max_attempts - 1:
+                            self._set_circuit_open(time.time() + 15.0)
+                        raise
+
+                    err_lower = err_str.lower()
+                    is_dns_failure = any(
+                        k in err_lower
+                        for k in ("getaddrinfo", "nameresolution", "failed to resolve", "name or service not known")
+                    )
+                    should_try_ip_fallback = is_dns_failure if (is_file_upload or not allow_retry) else True
+
+                    # Fallback por IP si falla DNS o (en consultas con allow_retry=True) timeout en hostname
+                    if should_try_ip_fallback and "apigeclisa.centrovision.com.ar" in url:
+                        fallback_url = url.replace("apigeclisa.centrovision.com.ar", "190.231.99.200")
+                        headers_copy = dict(headers)
+                        headers_copy["Host"] = "apigeclisa.centrovision.com.ar"
+                        try:
+                            logger.warning(f"Reintentando por IP directa Centro Visión: {fallback_url}")
+                            resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
+                            if allow_retry:
+                                self._reset_circuit()
+                            return resp_fb
+                        except Exception:
+                            pass
+                    elif should_try_ip_fallback and "creogeclisa.fertilidadmendoza.com.ar" in url:
+                        fallback_url = url.replace("creogeclisa.fertilidadmendoza.com.ar", "190.15.197.191")
+                        headers_copy = dict(headers)
+                        headers_copy["Host"] = "creogeclisa.fertilidadmendoza.com.ar"
+                        try:
+                            logger.warning(f"Reintentando por IP directa CREO: {fallback_url}")
+                            resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
+                            if allow_retry:
+                                self._reset_circuit()
+                            return resp_fb
+                        except Exception:
+                            pass
+
+                    if intento == max_attempts - 1:
+                        if allow_retry and not is_file_upload:
+                            self._set_circuit_open(time.time() + 15.0)
+                        raise
+                    time.sleep(1.0 if is_file_upload else 0.4)
+        finally:
+            if use_bulkhead:
+                _geclisa_bulkhead.release()
 
     def _obtener_token(self) -> str:
         """
@@ -2248,9 +2369,10 @@ class GeclisaClient:
             return []
 
     def limpiar_cache_stock(self, ele_id: Optional[int] = None):
-        """Limpia la caché de stock en memoria para un elemento específico o toda la caché."""
+        """Limpia la caché de stock en memoria y Redis para un elemento específico o toda la caché."""
         if ele_id is not None:
             self._stock_lotes_cache.pop(ele_id, None)
+            _redis_delete_keys(f"geclisa:stock_lotes:{ele_id}")
         else:
             self._stock_lotes_cache.clear()
 
@@ -2260,10 +2382,15 @@ class GeclisaClient:
         Utiliza ThreadPoolExecutor para consultar los 3 depósitos y lotes en paralelo y caché TTL de 45 segundos.
         """
         now = time.time()
-        if not forzar_refresco and ele_id in self._stock_lotes_cache:
-            ts, cached_data = self._stock_lotes_cache[ele_id]
-            if (now - ts) < self._stock_cache_ttl:
-                return cached_data
+        redis_key = f"geclisa:stock_lotes:{ele_id}"
+        if not forzar_refresco:
+            cached_redis = _redis_get_json(redis_key)
+            if isinstance(cached_redis, dict):
+                return cached_redis
+            if ele_id in self._stock_lotes_cache:
+                ts, cached_data = self._stock_lotes_cache[ele_id]
+                if (now - ts) < self._stock_cache_ttl:
+                    return cached_data
 
         from concurrent.futures import ThreadPoolExecutor
 
@@ -2310,6 +2437,7 @@ class GeclisaClient:
             if len(self._stock_lotes_cache) > 200:
                 self._stock_lotes_cache.clear()
         self._stock_lotes_cache[ele_id] = (now, resumen)
+        _redis_set_json(redis_key, resumen, int(self._stock_cache_ttl))
         return resumen
 
     # ====================================================================
@@ -2536,12 +2664,12 @@ class GeclisaClient:
 
     def listar_duraciones_medicacion(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
-        if (
-            not force_refresh
-            and self._pe_duraciones_cache["data"] is not None
-            and now < self._pe_duraciones_cache["expires_at"]
-        ):
-            return self._pe_duraciones_cache["data"]
+        if not force_refresh:
+            cached_redis = _redis_get_json("geclisa:pe:duraciones")
+            if isinstance(cached_redis, list) and len(cached_redis) > 0:
+                return cached_redis
+            if self._pe_duraciones_cache["data"] is not None and now < self._pe_duraciones_cache["expires_at"]:
+                return self._pe_duraciones_cache["data"]
         try:
             url = f"{self.base_url}/api/MedicacionActiva/duraciones"
             resp = self._do_request("GET", url, headers=self._get_headers(), timeout=15)
@@ -2549,6 +2677,7 @@ class GeclisaClient:
             data = resp.json() or []
             if isinstance(data, list) and len(data) > 0:
                 self._pe_duraciones_cache = {"data": data, "expires_at": now + 900.0}
+                _redis_set_json("geclisa:pe:duraciones", data, 900)
                 return data
         except Exception as exc:
             logger.warning(f"No se pudo consultar catálogo de duraciones Geclisa; usando fallback estándar: {exc}")
@@ -2563,12 +2692,12 @@ class GeclisaClient:
 
     def listar_frecuencias_medicacion(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
-        if (
-            not force_refresh
-            and self._pe_frecuencias_cache["data"] is not None
-            and now < self._pe_frecuencias_cache["expires_at"]
-        ):
-            return self._pe_frecuencias_cache["data"]
+        if not force_refresh:
+            cached_redis = _redis_get_json("geclisa:pe:frecuencias")
+            if isinstance(cached_redis, list) and len(cached_redis) > 0:
+                return cached_redis
+            if self._pe_frecuencias_cache["data"] is not None and now < self._pe_frecuencias_cache["expires_at"]:
+                return self._pe_frecuencias_cache["data"]
         try:
             url = f"{self.base_url}/api/Taxonomy/frecuencias-amb"
             resp = self._do_request("GET", url, headers=self._get_headers(), timeout=15)
@@ -2576,6 +2705,7 @@ class GeclisaClient:
             data = resp.json() or []
             if isinstance(data, list) and len(data) > 0:
                 self._pe_frecuencias_cache = {"data": data, "expires_at": now + 900.0}
+                _redis_set_json("geclisa:pe:frecuencias", data, 900)
                 return data
         except Exception as exc:
             logger.warning(f"No se pudo consultar catálogo de frecuencias Geclisa; usando fallback estándar: {exc}")
@@ -2587,8 +2717,12 @@ class GeclisaClient:
         force_refresh: bool = False,
     ) -> List[Dict[str, Any]]:
         now = time.time()
-        if not force_refresh and not search and self._pe_prestadores_cache["data"] is not None and now < self._pe_prestadores_cache["expires_at"]:
-            return self._pe_prestadores_cache["data"]
+        if not force_refresh and not search:
+            cached_redis = _redis_get_json("geclisa:pe:prestadores")
+            if isinstance(cached_redis, list):
+                return cached_redis
+            if self._pe_prestadores_cache["data"] is not None and now < self._pe_prestadores_cache["expires_at"]:
+                return self._pe_prestadores_cache["data"]
         url = f"{self.base_url}/api/Prestadores/prescripcion-electronica"
         resp = self._do_request(
             "GET",
@@ -2601,12 +2735,17 @@ class GeclisaClient:
         data = resp.json() or []
         if not search:
             self._pe_prestadores_cache = {"data": data, "expires_at": now + self._pe_cache_ttl}
+            _redis_set_json("geclisa:pe:prestadores", data, int(self._pe_cache_ttl))
         return data
 
     def obtener_componentes_receta_os(self, force_refresh: bool = False) -> Dict[str, Any]:
         now = time.time()
-        if not force_refresh and self._pe_componentes_cache["data"] is not None and now < self._pe_componentes_cache["expires_at"]:
-            return self._pe_componentes_cache["data"]
+        if not force_refresh:
+            cached_redis = _redis_get_json("geclisa:pe:componentes")
+            if isinstance(cached_redis, dict):
+                return cached_redis
+            if self._pe_componentes_cache["data"] is not None and now < self._pe_componentes_cache["expires_at"]:
+                return self._pe_componentes_cache["data"]
         headers = self._get_headers()
         r_status = self._do_request(
             "GET",
@@ -2631,17 +2770,23 @@ class GeclisaClient:
 
         combined = {"status": status_data, "componentes": componentes}
         self._pe_componentes_cache = {"data": combined, "expires_at": now + self._pe_cache_ttl}
+        _redis_set_json("geclisa:pe:componentes", combined, int(self._pe_cache_ttl))
         return combined
 
     def obtener_config_plantillas_prescripcion(self, force_refresh: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
-        if not force_refresh and self._pe_plantillas_cache["data"] is not None and now < self._pe_plantillas_cache["expires_at"]:
-            return self._pe_plantillas_cache["data"]
+        if not force_refresh:
+            cached_redis = _redis_get_json("geclisa:pe:plantillas")
+            if isinstance(cached_redis, list):
+                return cached_redis
+            if self._pe_plantillas_cache["data"] is not None and now < self._pe_plantillas_cache["expires_at"]:
+                return self._pe_plantillas_cache["data"]
         url = f"{self.base_url}/api/IndicacionesMedicas/plantillas-prescripcion-indicacion-config"
         resp = self._do_request("GET", url, headers=self._get_headers(), timeout=15)
         resp.raise_for_status()
         data = resp.json() or []
         self._pe_plantillas_cache = {"data": data, "expires_at": now + self._pe_cache_ttl}
+        _redis_set_json("geclisa:pe:plantillas", data, int(self._pe_cache_ttl))
         return data
 
     def crear_receta(self, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
@@ -2838,6 +2983,218 @@ class GeclisaClient:
         if resp.status_code in (200, 204):
             return {"success": True, "status_code": resp.status_code}
         return {"success": False, "status_code": resp.status_code, "error": resp.text[:400] or f"HTTP {resp.status_code}"}
+
+    # ====================================================================
+    # MÓDULO MIS PACIENTES (AUTENTICACIÓN MÉDICA INDIVIDUAL OBLIGATORIA)
+    # ====================================================================
+
+    def _request_with_physician_token(
+        self,
+        method: str,
+        path: str,
+        token_override: str,
+        *,
+        allow_retry: bool = True,
+        allow_404_none: bool = False,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        timeout: Optional[Any] = None,
+    ) -> Any:
+        """
+        Ejecuta una petición contra Geclisa exigiendo el token del médico (sin fallback
+        al token técnico) y traduce HTTP 401 en GeclisaUnauthorizedError.
+        Las lecturas GET usan el mamparo no bloqueante (max 3/worker) y timeouts (3.0, 7.0) con 0 reintentos.
+        """
+        clean_token = (token_override or "").strip()
+        if not clean_token:
+            raise GeclisaUnauthorizedError("Se requiere token activo de médico en Geclisa.")
+
+        is_read = method.upper() == "GET"
+        effective_timeout = timeout if timeout is not None else ((3.0, 7.0) if is_read else 15)
+        url = f"{self.base_url}{path}"
+        headers = self._get_headers(token_override=clean_token)
+        resp = self._do_request(
+            method,
+            url,
+            headers=headers,
+            params=params,
+            json=json_body,
+            timeout=effective_timeout,
+            allow_retry=allow_retry,
+            use_bulkhead=is_read,
+            max_attempts=1 if is_read else None,
+        )
+        if resp.status_code == 401:
+            raise GeclisaUnauthorizedError("La sesión Geclisa del médico expiró o fue rechazada (HTTP 401).")
+        if allow_404_none and resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        if resp.status_code == 204 or not (resp.text or "").strip():
+            return {"success": True, "status_code": resp.status_code}
+        try:
+            return resp.json()
+        except Exception:
+            return {"raw": resp.text, "status_code": resp.status_code}
+
+    def get_mis_pacientes_datos_iniciales(self, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", "/api/mis-pacientes/datos-iniciales", token_override)
+
+    def get_mis_pacientes_servicios(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", f"/api/mis-pacientes/servicios/{pre_id}", token_override)
+
+    def get_mis_pacientes_consultorios(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", f"/api/mis-pacientes/consultorios/{pre_id}", token_override)
+
+    def get_mis_pacientes_ubicaciones(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET", f"/api/mis-pacientes/ubicaciones-por-profesional/{pre_id}", token_override
+        )
+
+    def get_prestadores_cronogramas_vigentes(self, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET", "/api/mis-pacientes/prestadores-cronogramas-vigentes", token_override
+        )
+
+    def get_niveles_privacidad(self, token_override: str) -> Any:
+        return self._request_with_physician_token("GET", "/api/Taxonomy/niveles-privacidad", token_override)
+
+    def get_mis_pacientes_turnos_por_dia(
+        self,
+        pre_id: int,
+        token_override: str,
+        *,
+        fecha: Optional[str] = None,
+        serv_id: Optional[int] = None,
+        cons_id: Optional[int] = None,
+        ubic_id: Optional[int] = None,
+        ocultar_turnos_libres: bool = False,
+        ocultar_atendidos_no_recep: bool = False,
+        solo_sin_diagnostico: bool = False,
+    ) -> Any:
+        params: Dict[str, Any] = {
+            "preId": pre_id,
+            "ocultarTurnosLibres": ocultar_turnos_libres,
+            "ocultarAtendidosNoRecep": ocultar_atendidos_no_recep,
+            "soloSinDiagnostico": solo_sin_diagnostico,
+        }
+        if fecha:
+            params["fecha"] = fecha
+        if serv_id is not None:
+            params["servId"] = serv_id
+        if cons_id is not None:
+            params["consId"] = cons_id
+        if ubic_id is not None:
+            params["ubicId"] = ubic_id
+        return self._request_with_physician_token(
+            "GET", "/api/mis-pacientes/turnos-por-dia", token_override, params=params
+        )
+
+    def get_paciente_en_curso(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            f"/api/mis-pacientes/paciente-en-curso/{pre_id}",
+            token_override,
+            allow_404_none=True,
+        )
+
+    def guardar_config_turnos_profesional(
+        self,
+        pre_id: int,
+        oculta_turnos_libres: bool,
+        oculta_turnos_aten_y_no_recep: bool,
+        token_override: str,
+    ) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/Prestadores/config-turnos-patient-per-day-by-profesional",
+            token_override,
+            allow_retry=False,
+            params={
+                "preId": pre_id,
+                "OcultaTurnosLibres": oculta_turnos_libres,
+                "OcultaTurnosAtenyNoRecep": oculta_turnos_aten_y_no_recep,
+            },
+        )
+
+    def actualizar_nivel_privacidad(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/actualizar-nivel-privacidad",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def marcar_paciente_en_curso(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/marcar-paciente-en-curso",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def cerrar_paciente_en_curso(self, pre_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            f"/api/mis-pacientes/cerrar-paciente-en-curso/{pre_id}",
+            token_override,
+            allow_retry=False,
+        )
+
+    def marcar_atendido(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/marcar-atendido",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def marcar_no_atendido(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/marcar-no-atendido",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def verificar_deuda_atencion(self, me_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET", f"/api/mis-pacientes/verificar-deuda-atencion/{me_id}", token_override
+        )
+
+    def verificar_deuda_turno(self, payload: Dict[str, Any], token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/mis-pacientes/verificar-deuda-turno",
+            token_override,
+            allow_retry=False,
+            json_body=payload,
+        )
+
+    def validar_carga_atencion(
+        self,
+        me_id: int,
+        token_override: str,
+        *,
+        turno_id: Optional[int] = None,
+        es_copia: bool = False,
+        origen_atencion: str = "MIS_PACIENTES",
+    ) -> Any:
+        params: Dict[str, Any] = {
+            "esCopia": es_copia,
+            "origenAtencion": origen_atencion,
+        }
+        if turno_id is not None:
+            params["turnoId"] = int(turno_id)
+        return self._request_with_physician_token(
+            "GET",
+            f"/api/Atenciones/validar-carga/{me_id}",
+            token_override,
+            params=params,
+        )
 
 # Instancia global reutilizable
 geclisa_client = GeclisaClient()

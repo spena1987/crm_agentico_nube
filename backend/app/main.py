@@ -581,6 +581,13 @@ try:
 except Exception as e:
     logger.warning(f"Aviso al cargar router de prescripciones electrónicas: {e}")
 
+# Módulo Mis Pacientes (Perfil Profesional Médico)
+try:
+    from app.routers.mis_pacientes_router import router as mis_pacientes_router
+    app.include_router(mis_pacientes_router)
+except Exception as e:
+    logger.warning(f"Aviso al cargar router de Mis Pacientes: {e}")
+
 # ====================================================================
 # SERVIDOR INTELIGENTE DE ESTÁTICOS Y PDFs ON-DEMAND (CON AUTO-REGENERACIÓN)
 # ====================================================================

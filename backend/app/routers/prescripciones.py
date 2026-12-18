@@ -150,9 +150,18 @@ def _get_actor_uid(request: Request) -> str:
 # Sesión Geclisa por médico
 # ------------------------------------------------------------------
 
+_SHARED_PHYSICIAN_SESSION_PERMS = [
+    ("prescripciones", "firmar_emitir"),
+    ("mis-pacientes", "ver"),
+]
+
+
 @router.post("/sesion-geclisa/login")
 def login_sesion_geclisa(payload: SesionGeclisaLoginRequest, request: Request):
-    physician = resolve_authenticated_physician(request)
+    physician = resolve_authenticated_physician(
+        request,
+        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS,
+    )
     try:
         return geclisa_physician_session_manager.login(
             usuario_perfil_id=physician.usuario_perfil_id,
@@ -167,13 +176,19 @@ def login_sesion_geclisa(payload: SesionGeclisaLoginRequest, request: Request):
 
 @router.get("/sesion-geclisa/estado")
 def estado_sesion_geclisa(request: Request):
-    physician = resolve_authenticated_physician(request)
+    physician = resolve_authenticated_physician(
+        request,
+        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS,
+    )
     return geclisa_physician_session_manager.get_session_status(physician.usuario_perfil_id)
 
 
 @router.post("/sesion-geclisa/logout")
 def logout_sesion_geclisa(request: Request):
-    physician = resolve_authenticated_physician(request)
+    physician = resolve_authenticated_physician(
+        request,
+        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS,
+    )
     geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
     return {"activa": False}
 

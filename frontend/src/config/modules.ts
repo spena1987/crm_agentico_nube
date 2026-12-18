@@ -265,6 +265,18 @@ export const SYSTEM_MODULES: ModuleDefinition[] = [
       { code: 'firmar_emitir', label: 'Firmar, Emitir y Anular', description: 'Emitir y anular prescripciones electrónicas bajo sesión Geclisa médica' },
     ],
   },
+  {
+    code: 'mis-pacientes',
+    name: 'Mis Pacientes (Médicos)',
+    description: 'Tablero diario de consultorio conectado a Geclisa con apertura directa de Historia Clínica.',
+    icon: 'Stethoscope',
+    order: 18,
+    actions: [
+      { code: 'ver', label: 'Ver Mis Pacientes', description: 'Consultar grilla diaria de turnos, paciente en curso y deuda' },
+      { code: 'gestionar_estado', label: 'Gestionar Estado', description: 'Marcar paciente en curso, atendido, no atendido y cerrar atención' },
+      { code: 'configurar_filtros', label: 'Configurar Filtros y Privacidad', description: 'Guardar filtros por prestador y actualizar nivel de privacidad' },
+    ],
+  },
 ]
 
 export interface LandingPageOption {
@@ -276,6 +288,7 @@ export interface LandingPageOption {
 export const LANDING_PAGE_OPTIONS: LandingPageOption[] = [
   { route: '/', label: 'Dashboard General', moduleCode: 'dashboard' },
   { route: '/agenda-geclisa', label: 'Agenda Geclisa', moduleCode: 'agenda-geclisa' },
+  { route: '/mis-pacientes', label: 'Mis Pacientes (Médicos)', moduleCode: 'mis-pacientes' },
   { route: '/historias-clinicas', label: 'Historias Clínicas', moduleCode: 'historias-clinicas' },
   { route: '/chat', label: 'Chats / WhatsApp', moduleCode: 'chat' },
   { route: '/pipeline-quirurgico', label: 'Asesoramiento / Pipeline', moduleCode: 'pipeline-quirurgico' },

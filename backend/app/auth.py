@@ -3,7 +3,7 @@ import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple, Sequence
 from fastapi import Request, HTTPException, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
@@ -405,11 +405,16 @@ class PhysicianContext:
     matricula: str
 
 
-def resolve_authenticated_physician(request: Request) -> PhysicianContext:
+def resolve_authenticated_physician(
+    request: Request,
+    allowed_permissions: Optional[Sequence[Tuple[str, str]]] = None,
+) -> PhysicianContext:
     """
-    Valida que el usuario autenticado posea permiso 'prescripciones:firmar_emitir'
-    y un vínculo activo en public.prestadores (sin bypass para 'admin').
+    Valida que el usuario autenticado posea alguno de los permisos médicos indicados
+    en `rol_permisos` (por defecto `prescripciones:firmar_emitir`) y un vínculo activo
+    en `public.prestadores` (sin bypass para 'admin').
     """
+    permissions_to_check = list(allowed_permissions or [("prescripciones", "firmar_emitir")])
     user_state = getattr(request.state, "user", None) or {}
     uid = (user_state.get("sub") or user_state.get("id") or "").strip()
     jwt_role = (user_state.get("role") or "").strip().lower()
@@ -447,20 +452,27 @@ def resolve_authenticated_physician(request: Request) -> PhysicianContext:
     if not rol_id:
         raise HTTPException(status_code=403, detail="Tu usuario no tiene un rol asignado.")
 
-    perm_res = (
-        supabase.table("rol_permisos")
-        .select("modulo_codigo, accion, permitido")
-        .eq("rol_id", str(rol_id))
-        .eq("modulo_codigo", "prescripciones")
-        .eq("accion", "firmar_emitir")
-        .eq("permitido", True)
-        .limit(1)
-        .execute()
-    )
-    if not perm_res.data:
+    has_permission = False
+    for mod_code, action_code in permissions_to_check:
+        perm_res = (
+            supabase.table("rol_permisos")
+            .select("modulo_codigo, accion, permitido")
+            .eq("rol_id", str(rol_id))
+            .eq("modulo_codigo", mod_code)
+            .eq("accion", action_code)
+            .eq("permitido", True)
+            .limit(1)
+            .execute()
+        )
+        if perm_res.data:
+            has_permission = True
+            break
+
+    if not has_permission:
+        perms_label = ", ".join(f"'{m}:{a}'" for m, a in permissions_to_check)
         raise HTTPException(
             status_code=403,
-            detail="Solo médicos habilitados con permiso 'prescripciones:firmar_emitir' pueden firmar, emitir o anular prescripciones.",
+            detail=f"Solo médicos habilitados con permiso ({perms_label}) pueden acceder a esta operación.",
         )
 
     prest_res = (
