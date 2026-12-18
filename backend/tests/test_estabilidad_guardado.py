@@ -242,7 +242,6 @@ def test_get_pipeline_quirurgico_projects_explicit_columns_and_preserves_checkli
         "proxima_accion_texto": None,
         "ultimo_contacto_at": None,
         "snooze_hasta": None,
-        "es_critico": False,
         "checklist_prequirurgico": {"_recordatorio_qx": {"estado": "enviado", "enviado_at": "2026-12-18T10:00:00Z"}},
         "created_at": "2026-12-18T09:00:00Z",
         "updated_at": "2026-12-18T09:00:00Z",
@@ -282,6 +281,7 @@ def test_get_pipeline_quirurgico_projects_explicit_columns_and_preserves_checkli
 
     assert len(select_exprs) == 1
     assert not select_exprs[0].startswith("*")
+    assert "es_critico" not in select_exprs[0]
     assert "checklist_prequirurgico" in select_exprs[0]
     assert "lio_calculo_opciones" not in select_exprs[0]
     casos_etapa = out["etapas"]["en_asesoramiento"]

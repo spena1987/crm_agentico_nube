@@ -348,12 +348,14 @@ export default function PipelineQuirurgicoPage() {
       // Fallback transparente a Supabase directo si el backend no respondió
       if (!datosCargados) {
         const PIPELINE_ASESORIAS_COLS = [
-          'id', 'codigo_caso', 'ojo', 'paciente_id', 'presupuesto_id',
+          'id', 'codigo_caso', 'ojo', 'modalidad_bilateral', 'paciente_id', 'presupuesto_id',
           'practica_codigo', 'practica_nombre', 'medico_cirujano_nombre', 'medico_derivador_nombre',
-          'cobertura_obra_social', 'monto_extra', 'moneda_extra',
+          'cobertura_obra_social', 'monto_extra', 'moneda_extra', 'monto_sena', 'estado_pago', 'medio_pago',
           'fecha_probable_cirugia', 'fecha_definitiva_cirugia', 'estado', 'situacion_paciente',
-          'motivo_cancelacion', 'proxima_accion_fecha', 'proxima_accion_texto',
-          'ultimo_contacto_at', 'snooze_hasta', 'es_critico', 'checklist_prequirurgico',
+          'motivo_cancelacion', 'categoria_causa', 'motivo_demora', 'canal_resolucion',
+          'proxima_accion_fecha', 'proxima_accion_texto', 'ultimo_contacto_at', 'snooze_hasta',
+          'seguimiento_auto_activo', 'seguimiento_estado_actual', 'lio_calculado',
+          'indicaciones_pdf_url', 'parte_quirurgico_pdf_url', 'checklist_prequirurgico',
           'created_at', 'updated_at',
         ].join(', ')
 
