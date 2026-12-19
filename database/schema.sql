@@ -820,9 +820,9 @@ create table if not exists public.modelos_lio_items (
 
 create table if not exists public.catalogo_maestro_gtin (
     id uuid primary key default gen_random_uuid(),
-    gtin_14 varchar not null,
+    gtin_14 varchar unique,
     gtin_12 varchar,
-    marca varchar default 'Alcon' not null,
+    marca varchar not null,
     nombre_producto text not null,
     internacional varchar,
     categoria varchar default 'LIO' not null,
@@ -832,19 +832,26 @@ create table if not exists public.catalogo_maestro_gtin (
     dioptria numeric,
     es_torico boolean default false not null,
     torico_valor varchar,
-    constante_a numeric default 118.9,
-    acd_estimado numeric default 5.0,
-    geclisa_ele_id integer,
+    constante_a numeric,
+    acd_estimado numeric,
+    geclisa_ele_id integer unique,
     geclisa_ele_cod varchar,
+    geclisa_te_id integer,
+    codigo_raw text,
+    estado_validacion varchar default 'VALIDO' not null check (estado_validacion in ('VALIDO', 'PENDIENTE_REVISION', 'PENDIENTE_DATOS_CLINICOS', 'DESCARTADO')),
+    motivo_rechazo varchar,
     origen varchar default 'MANUAL' not null,
     observaciones text,
     activo boolean default true not null,
     created_at timestamp with time zone default now() not null,
-    updated_at timestamp with time zone default now() not null
+    updated_at timestamp with time zone default now() not null,
+    constraint chk_catalogo_gtin_14_mod10 check (gtin_14 is null or public.fn_es_gtin14_mod10_valido(gtin_14)),
+    constraint chk_catalogo_gtin_req_activo check (estado_validacion not in ('VALIDO', 'PENDIENTE_DATOS_CLINICOS') or gtin_14 is not null)
 );
 
 create index if not exists idx_catalogo_gtin_14 on public.catalogo_maestro_gtin(gtin_14);
 create index if not exists idx_catalogo_gtin_dioptria on public.catalogo_maestro_gtin(dioptria);
+create index if not exists idx_catalogo_estado_categoria_activo on public.catalogo_maestro_gtin(estado_validacion, categoria, activo);
 
 -- ====================================================================
 -- RLS POLICIES PARA LAS NUEVAS TABLAS

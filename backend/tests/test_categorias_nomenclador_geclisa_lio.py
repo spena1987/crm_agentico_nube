@@ -553,7 +553,7 @@ def test_gs1_conciliacion_elemento_generico_y_requiere_calculo_lio(fake_db, monk
             "requiere_biometria": False,
             "naturaleza_clinica": "faquico_icl",
         },
-        {"gtin_14": "00000000000001", "esta_vencido": False},
+        {"gtin_14": "00000000000001", "vencimiento": "2031-05-24", "vencimiento_origen": "GS1_DIRECTO", "esta_vencido": False},
     )
     assert res["estado_validacion"] == "CONCILIACION_ELEMENTO_GENERICO"
     assert res["requiere_confirmacion_manual"] is True

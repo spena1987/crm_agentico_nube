@@ -13714,6 +13714,8 @@ def get_catalogo_maestro(
     marca: Optional[str] = None,
     categoria: Optional[str] = None,
     solo_activos: bool = True,
+    estado_validacion: Optional[str] = None,
+    geclisa_te_id: Optional[int] = None,
     limit: int = 50,
     offset: int = 0
 ) -> Dict[str, Any]:
@@ -13734,10 +13736,16 @@ def get_catalogo_maestro(
         if categoria and categoria.upper() != "ALL":
             q = q.eq("categoria", categoria)
 
+        if estado_validacion and estado_validacion.upper() != "ALL":
+            q = q.eq("estado_validacion", estado_validacion.upper())
+
+        if geclisa_te_id is not None:
+            q = q.eq("geclisa_te_id", int(geclisa_te_id))
+
         if busqueda and busqueda.strip():
             b = busqueda.strip()
-            # Búsqueda por GTIN, internacional o nombre_producto
-            q = q.or_(f"gtin_14.ilike.%{b}%,internacional.ilike.%{b}%,nombre_producto.ilike.%{b}%,familia_nombre.ilike.%{b}%")
+            # Búsqueda por GTIN, codigo_raw, internacional o nombre_producto
+            q = q.or_(f"gtin_14.ilike.%{b}%,codigo_raw.ilike.%{b}%,internacional.ilike.%{b}%,nombre_producto.ilike.%{b}%,familia_nombre.ilike.%{b}%")
 
         q = q.order("marca").order("nombre_producto").range(offset, offset + limit - 1)
         res = q.execute()
@@ -13750,21 +13758,53 @@ def get_catalogo_maestro(
         logger.error(f"Error consultando catalogo maestro: {e}")
         return {"items": [], "total": 0}
 
+def _lio_tiene_datos_clinicos_completos(row: Dict[str, Any]) -> bool:
+    """Verifica si un ítem LIO cumple el mínimo clínico para estado_validacion = 'VALIDO'."""
+    if str(row.get("categoria") or "LIO").upper() != "LIO":
+        return True
+    if not row.get("modelo_lio_id") or row.get("dioptria") is None:
+        return False
+    if row.get("constante_a") is not None:
+        return True
+    tipo = str(row.get("tipo_optica") or "").lower()
+    return any(k in tipo for k in ("icl", "fáquic", "faquic", "sulcus"))
+
+
 def crear_item_catalogo_maestro(datos: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Crea un nuevo SKU / Insumo en el catálogo maestro.
+    Crea o actualiza un SKU / Insumo en el catálogo maestro (fuente única de verdad).
+    Valida GTIN-14 con dígito verificador Mod-10 GS1 y evita defaults clínicos ficticios.
     """
     if not supabase:
         return {}
     try:
-        gtin_14 = str(datos.get("gtin_14", "")).strip().zfill(14)
-        if not gtin_14 or len(gtin_14) != 14:
-            raise ValueError("El código GTIN debe contener exactamente 14 dígitos numéricos.")
+        from app.services.gs1_lio_validator import validar_gtin_14_mod10
+
+        raw_gtin = str(datos.get("gtin_14") or "").strip()
+        es_gtin_ok, gtin_14, motivo_rechazo, _ = validar_gtin_14_mod10(raw_gtin)
+        if not es_gtin_ok or not gtin_14:
+            raise ValueError(
+                f"Código GTIN-14 inválido ({motivo_rechazo or 'FORMATO_INVALIDO'}): '{raw_gtin}'. "
+                "Debe contener exactamente 14 dígitos numéricos con dígito verificador Mod-10 válido."
+            )
+
+        constante_a_raw = datos.get("constante_a")
+        constante_a = (
+            float(constante_a_raw)
+            if constante_a_raw is not None and str(constante_a_raw).strip() != ""
+            else None
+        )
+        acd_raw = datos.get("acd_estimado")
+        acd_estimado = (
+            float(acd_raw)
+            if acd_raw is not None and str(acd_raw).strip() != ""
+            else None
+        )
 
         payload = {
             "gtin_14": gtin_14,
             "gtin_12": str(datos.get("gtin_12", "")).strip() or gtin_14.lstrip("0"),
-            "marca": datos.get("marca") or "Alcon",
+            "marca": str(datos.get("marca") or "").strip() or "Sin marca",
             "nombre_producto": str(datos.get("nombre_producto", "")).strip(),
             "internacional": str(datos.get("internacional", "")).strip() or None,
             "categoria": datos.get("categoria") or "LIO",
@@ -13774,10 +13814,13 @@ def crear_item_catalogo_maestro(datos: Dict[str, Any]) -> Dict[str, Any]:
             "dioptria": float(datos.get("dioptria")) if datos.get("dioptria") is not None and str(datos.get("dioptria")).strip() != "" else None,
             "es_torico": bool(datos.get("es_torico", False)),
             "torico_valor": datos.get("torico_valor") if datos.get("es_torico") else None,
-            "constante_a": float(datos.get("constante_a", 118.9)) if datos.get("constante_a") is not None else 118.9,
-            "acd_estimado": float(datos.get("acd_estimado", 5.0)) if datos.get("acd_estimado") is not None else 5.0,
+            "constante_a": constante_a,
+            "acd_estimado": acd_estimado,
             "geclisa_ele_id": int(datos.get("geclisa_ele_id")) if datos.get("geclisa_ele_id") else None,
             "geclisa_ele_cod": str(datos.get("geclisa_ele_cod", "")).strip() or None,
+            "geclisa_te_id": int(datos.get("geclisa_te_id")) if datos.get("geclisa_te_id") is not None else None,
+            "codigo_raw": str(datos.get("codigo_raw") or raw_gtin).strip() or None,
+            "motivo_rechazo": None,
             "activo": bool(datos.get("activo", True)),
             "origen": datos.get("origen") or "MANUAL",
             "observaciones": datos.get("observaciones") or None,
@@ -13801,30 +13844,23 @@ def crear_item_catalogo_maestro(datos: Dict[str, Any]) -> Dict[str, Any]:
                     payload["modelo_lio_id"] = fam_resuelta["id"]
                     payload["familia_nombre"] = fam_resuelta.get("modelo") or payload.get("familia_nombre")
             except Exception as e_fam:
-                logger.debug(f"Aviso resolución familia canónica en catalogo maestro: {e_fam}")
+                logger.warning(f"Aviso resolución familia canónica en catalogo maestro: {e_fam}")
+
+        payload["estado_validacion"] = (
+            "VALIDO" if _lio_tiene_datos_clinicos_completos(payload) else "PENDIENTE_DATOS_CLINICOS"
+        )
 
         res = supabase.table("catalogo_maestro_gtin").upsert(payload, on_conflict="gtin_14").execute()
         item_creado = res.data[0] if res.data else {}
 
-        # Sincronización automática con modelos_lio_items si está vinculado a familia LIO
-        if payload.get("categoria") == "LIO" and payload.get("modelo_lio_id") and payload.get("dioptria") is not None:
+        if payload.get("categoria") == "LIO" and payload.get("modelo_lio_id") and payload.get("es_torico"):
             try:
-                crear_modelo_lio_item({
-                    "modelo_lio_id": payload["modelo_lio_id"],
-                    "geclisa_ele_id": payload.get("geclisa_ele_id"),
-                    "geclisa_ele_cod": payload.get("geclisa_ele_cod") or payload["gtin_14"],
-                    "geclisa_nombre": payload["nombre_producto"],
-                    "dioptria": payload["dioptria"],
-                    "es_torico": payload.get("es_torico", False),
-                    "torico_valor": payload.get("torico_valor")
-                })
-                if payload.get("es_torico"):
-                    supabase.table("modelos_lio").update({
-                        "admite_toricos": True,
-                        "updated_at": "now()"
-                    }).eq("id", payload["modelo_lio_id"]).execute()
+                supabase.table("modelos_lio").update({
+                    "admite_toricos": True,
+                    "updated_at": "now()"
+                }).eq("id", payload["modelo_lio_id"]).execute()
             except Exception as e_m:
-                logger.debug(f"Aviso sync modelos_lio_items en crear catalogo maestro: {e_m}")
+                logger.warning(f"No se pudo actualizar admite_toricos en modelos_lio: {e_m}")
 
         return item_creado
     except Exception as e:
@@ -13834,39 +13870,49 @@ def crear_item_catalogo_maestro(datos: Dict[str, Any]) -> Dict[str, Any]:
 def actualizar_item_catalogo_maestro(item_id: str, datos: Dict[str, Any]) -> Dict[str, Any]:
     """
     Actualiza los datos de un ítem en el catálogo maestro.
+    Promueve automáticamente PENDIENTE_DATOS_CLINICOS -> VALIDO cuando los datos
+    clínicos requeridos y el GTIN-14 válido están completos.
     """
     if not supabase or not item_id:
         return {}
     try:
+        from app.services.gs1_lio_validator import validar_gtin_14_mod10
+
+        actual_res = supabase.table("catalogo_maestro_gtin").select("*").eq("id", item_id).limit(1).execute()
+        if not actual_res.data:
+            raise ValueError(f"Ítem #{item_id} no encontrado en catálogo maestro.")
+        actual = actual_res.data[0]
+
         payload = {**datos, "updated_at": "now()"}
-        # Eliminar id si viene en datos para evitar conflictos
         payload.pop("id", None)
         payload.pop("created_at", None)
 
-        if "dioptria" in payload and payload["dioptria"] is not None and str(payload["dioptria"]).strip() != "":
-            payload["dioptria"] = float(payload["dioptria"])
-        if "constante_a" in payload and payload["constante_a"] is not None:
-            payload["constante_a"] = float(payload["constante_a"])
+        if "dioptria" in payload:
+            payload["dioptria"] = (
+                float(payload["dioptria"])
+                if payload["dioptria"] is not None and str(payload["dioptria"]).strip() != ""
+                else None
+            )
+        if "constante_a" in payload:
+            payload["constante_a"] = (
+                float(payload["constante_a"])
+                if payload["constante_a"] is not None and str(payload["constante_a"]).strip() != ""
+                else None
+            )
+        if "gtin_14" in payload and payload["gtin_14"] is not None and str(payload["gtin_14"]).strip() != "":
+            ok_gtin, g14_norm, motivo, _ = validar_gtin_14_mod10(payload["gtin_14"])
+            if not ok_gtin:
+                raise ValueError(f"GTIN-14 inválido ({motivo}): '{payload['gtin_14']}'")
+            payload["gtin_14"] = g14_norm
+
+        merged = {**actual, **payload}
+        if merged.get("estado_validacion") == "PENDIENTE_DATOS_CLINICOS" and merged.get("gtin_14"):
+            if _lio_tiene_datos_clinicos_completos(merged):
+                payload["estado_validacion"] = "VALIDO"
+                payload["motivo_rechazo"] = None
 
         res = supabase.table("catalogo_maestro_gtin").update(payload).eq("id", item_id).execute()
-        item_act = res.data[0] if res.data else {}
-
-        # Sincronización automática con modelos_lio_items si está vinculado a familia LIO
-        if item_act and item_act.get("categoria") == "LIO" and item_act.get("modelo_lio_id") and item_act.get("dioptria") is not None:
-            try:
-                crear_modelo_lio_item({
-                    "modelo_lio_id": item_act["modelo_lio_id"],
-                    "geclisa_ele_id": item_act.get("geclisa_ele_id"),
-                    "geclisa_ele_cod": item_act.get("geclisa_ele_cod") or item_act.get("gtin_14"),
-                    "geclisa_nombre": item_act.get("nombre_producto") or f"LIO {item_act.get('gtin_14')}",
-                    "dioptria": item_act["dioptria"],
-                    "es_torico": item_act.get("es_torico", False),
-                    "torico_valor": item_act.get("torico_valor")
-                })
-            except Exception as e_m:
-                logger.debug(f"Aviso sync modelos_lio_items en actualizar catalogo maestro: {e_m}")
-
-        return item_act
+        return res.data[0] if res.data else {}
     except Exception as e:
         logger.error(f"Error al actualizar item #{item_id} en catalogo maestro: {e}")
         raise e
