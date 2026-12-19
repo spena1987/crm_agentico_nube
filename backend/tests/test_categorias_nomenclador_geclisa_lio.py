@@ -44,6 +44,7 @@ class _FakeQuery:
         self._or_expr = None
         self._order = []
         self._limit = None
+        self._range = None
         self._on_conflict = None
 
     def select(self, *_args, **_kwargs):
@@ -102,6 +103,10 @@ class _FakeQuery:
         self._limit = n
         return self
 
+    def range(self, start, end):
+        self._range = (start, end)
+        return self
+
     def _matches(self, row):
         for kind, col, val in self._filters:
             rv = row.get(col)
@@ -145,7 +150,10 @@ class _FakeQuery:
             matched = [copy.deepcopy(r) for r in rows if self._matches(r)]
             for col, desc in reversed(self._order):
                 matched.sort(key=lambda r: (r.get(col) is None, r.get(col) or ""), reverse=bool(desc))
-            if self._limit is not None:
+            if self._range is not None:
+                start, end = self._range
+                matched = matched[start : end + 1]
+            elif self._limit is not None:
                 matched = matched[: self._limit]
             if self.table_name == "modelos_lio":
                 items = self.store.get("modelos_lio_items", [])

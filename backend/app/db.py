@@ -12010,14 +12010,22 @@ def normalizar_familias_modelos_lio() -> Dict[str, Any]:
             supabase.table("modelos_lio").update({"activo": False, "updated_at": "now()"}).eq("id", dup_id).execute()
             resumen["familias_consolidadas"] += 1
 
-        # 2. Vincular / re-apuntar catalogo_maestro_gtin huérfanos o con alias/duplicados
-        cat_rows = (
-            supabase.table("catalogo_maestro_gtin")
-            .select("id, modelo_lio_id, familia_nombre, nombre_producto, ref_fabricante, marca, es_torico")
-            .execute()
-            .data
-            or []
-        )
+        # 2. Vincular / re-apuntar catalogo_maestro_gtin huérfanos o con alias/duplicados (paginado en lotes de 1000)
+        cat_rows = []
+        offset = 0
+        while True:
+            batch = (
+                supabase.table("catalogo_maestro_gtin")
+                .select("id, modelo_lio_id, familia_nombre, nombre_producto, internacional, marca, es_torico")
+                .range(offset, offset + 999)
+                .execute()
+                .data
+                or []
+            )
+            cat_rows.extend(batch)
+            if len(batch) < 1000:
+                break
+            offset += 1000
         toricos_detectados_por_fam: set = set()
         for row in cat_rows:
             mid = row.get("modelo_lio_id")
@@ -12034,7 +12042,7 @@ def normalizar_familias_modelos_lio() -> Dict[str, Any]:
                 cod = (
                     _extraer_codigo_canonico_lio(row.get("familia_nombre"))
                     or _extraer_codigo_canonico_lio(row.get("nombre_producto"))
-                    or _extraer_codigo_canonico_lio(row.get("ref_fabricante"))
+                    or _extraer_codigo_canonico_lio(row.get("internacional"))
                 )
                 surv = sobrevivientes_por_codigo.get(cod) if cod else None
                 if surv and (mid != surv["id"] or row.get("familia_nombre") != surv["modelo"]):
@@ -13787,7 +13795,7 @@ def crear_item_catalogo_maestro(datos: Dict[str, Any]) -> Dict[str, Any]:
                     familias_act,
                     payload.get("marca") or "",
                     payload.get("familia_nombre") or "",
-                    f"{payload.get('nombre_producto') or ''} {datos.get('ref_fabricante') or ''}",
+                    f"{payload.get('nombre_producto') or ''} {datos.get('internacional') or datos.get('ref_fabricante') or ''}",
                 )
                 if fam_resuelta:
                     payload["modelo_lio_id"] = fam_resuelta["id"]

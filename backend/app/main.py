@@ -9262,7 +9262,7 @@ def sincronizar_catalogo_maestro_con_geclisa_endpoint():
         todos_items = []
         offset = 0
         while True:
-            cat_res = supabase.table("catalogo_maestro_gtin").select("id, gtin_14, gtin_12, modelo_lio_id, familia_nombre, dioptria, es_torico, torico_valor, nombre_producto, ref_fabricante, geclisa_ele_id, geclisa_ele_cod").range(offset, offset + 999).execute()
+            cat_res = supabase.table("catalogo_maestro_gtin").select("id, gtin_14, gtin_12, modelo_lio_id, familia_nombre, dioptria, es_torico, torico_valor, nombre_producto, internacional, geclisa_ele_id, geclisa_ele_cod").range(offset, offset + 999).execute()
             rows = cat_res.data or []
             todos_items.extend(rows)
             if len(rows) < 1000:
@@ -9297,7 +9297,7 @@ def sincronizar_catalogo_maestro_con_geclisa_endpoint():
                     cod_canon = (
                         _extraer_codigo_canonico_lio(it.get("familia_nombre"))
                         or _extraer_codigo_canonico_lio(it.get("nombre_producto"))
-                        or _extraer_codigo_canonico_lio(it.get("ref_fabricante"))
+                        or _extraer_codigo_canonico_lio(it.get("internacional"))
                     )
                     if cod_canon:
                         cands_cod = [f for f in familias_crm if f.get("activo", True) and _extraer_codigo_canonico_lio(f.get("modelo")) == cod_canon]
