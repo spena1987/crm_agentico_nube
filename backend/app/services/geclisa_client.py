@@ -28,6 +28,8 @@ _redis_client_initialized: bool = False
 # Mamparo no bloqueante para lecturas de Mis Pacientes hacia Geclisa (máx 3 llamadas concurrentes por worker)
 _geclisa_bulkhead = threading.Semaphore(3)
 _CIRCUIT_REDIS_KEY = "geclisa:circuit_open_until"
+_CATALOG_SYNC_CIRCUIT_REDIS_KEY = "geclisa:catalog_sync_circuit_open_until"
+_ELEMENTOS_TIPOS_CACHE_KEY = "geclisa:elementos_tipos:v1"
 
 
 def get_geclisa_redis_client() -> Any:
@@ -149,6 +151,7 @@ class GeclisaClient:
         import threading
         self._token_lock = threading.Lock()
         self._circuit_open_until: float = 0.0
+        self._catalog_circuit_open_until: float = 0.0
 
         # Caché en memoria para stock de LIOs (TTL 45 segundos)
         self._stock_lotes_cache: Dict[int, Any] = {}
@@ -162,34 +165,42 @@ class GeclisaClient:
         self._pe_frecuencias_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
         self._pe_cache_ttl: float = 600.0
 
-    def _is_circuit_open(self) -> bool:
+    def _circuit_keys(self, circuit_scope: str = "default"):
+        if circuit_scope == "catalog_sync":
+            return "_catalog_circuit_open_until", _CATALOG_SYNC_CIRCUIT_REDIS_KEY
+        return "_circuit_open_until", _CIRCUIT_REDIS_KEY
+
+    def _is_circuit_open(self, circuit_scope: str = "default") -> bool:
+        attr_name, redis_key = self._circuit_keys(circuit_scope)
         now_cb = time.time()
-        if now_cb < getattr(self, "_circuit_open_until", 0.0):
+        if now_cb < getattr(self, attr_name, 0.0):
             return True
         client = get_geclisa_redis_client()
         if client is not None:
             try:
-                val = client.get(_CIRCUIT_REDIS_KEY)
+                val = client.get(redis_key)
                 if val and float(val) > now_cb:
-                    self._circuit_open_until = float(val)
+                    setattr(self, attr_name, float(val))
                     return True
             except Exception:
                 pass
         return False
 
-    def _set_circuit_open(self, until_ts: float) -> None:
-        self._circuit_open_until = until_ts
+    def _set_circuit_open(self, until_ts: float, circuit_scope: str = "default") -> None:
+        attr_name, redis_key = self._circuit_keys(circuit_scope)
+        setattr(self, attr_name, until_ts)
         client = get_geclisa_redis_client()
         if client is not None:
             try:
                 ttl = max(1, int(until_ts - time.time()))
-                client.setex(_CIRCUIT_REDIS_KEY, ttl, str(until_ts))
+                client.setex(redis_key, ttl, str(until_ts))
             except Exception:
                 pass
 
-    def _reset_circuit(self) -> None:
-        self._circuit_open_until = 0.0
-        _redis_delete_keys(_CIRCUIT_REDIS_KEY)
+    def _reset_circuit(self, circuit_scope: str = "default") -> None:
+        attr_name, redis_key = self._circuit_keys(circuit_scope)
+        setattr(self, attr_name, 0.0)
+        _redis_delete_keys(redis_key)
 
     def _do_request(self, method: str, url: str, **kwargs) -> requests.Response:
         """
@@ -201,10 +212,11 @@ class GeclisaClient:
         allow_retry = kwargs.pop("allow_retry", True)
         use_bulkhead = bool(kwargs.pop("use_bulkhead", False))
         max_attempts_override = kwargs.pop("max_attempts", None)
+        circuit_scope = str(kwargs.pop("circuit_scope", "default") or "default")
 
-        if allow_retry and self._is_circuit_open():
+        if allow_retry and self._is_circuit_open(circuit_scope):
             raise requests.exceptions.ConnectionError(
-                "Geclisa temporalmente inalcanzable (circuit breaker activo)."
+                f"Geclisa temporalmente inalcanzable (circuit breaker '{circuit_scope}' activo)."
             )
 
         is_file_upload = bool(kwargs.get("files"))
@@ -233,7 +245,7 @@ class GeclisaClient:
                 try:
                     resp = self.session.request(method, url, headers=headers, timeout=req_timeout, **kwargs)
                     if allow_retry:
-                        self._reset_circuit()
+                        self._reset_circuit(circuit_scope)
                     return resp
                 except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as err:
                     err_str = str(err)
@@ -242,7 +254,7 @@ class GeclisaClient:
                     # Nunca reintentar ni hacer fallback tras ReadTimeout en uploads, escrituras o lecturas acotadas (max_attempts==1)
                     if isinstance(err, requests.exceptions.ReadTimeout) and (is_file_upload or not allow_retry or max_attempts == 1):
                         if allow_retry and not is_file_upload and intento == max_attempts - 1:
-                            self._set_circuit_open(time.time() + 15.0)
+                            self._set_circuit_open(time.time() + 15.0, circuit_scope)
                         raise
 
                     err_lower = err_str.lower()
@@ -261,7 +273,7 @@ class GeclisaClient:
                             logger.warning(f"Reintentando por IP directa Centro Visión: {fallback_url}")
                             resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
                             if allow_retry:
-                                self._reset_circuit()
+                                self._reset_circuit(circuit_scope)
                             return resp_fb
                         except Exception:
                             pass
@@ -273,14 +285,14 @@ class GeclisaClient:
                             logger.warning(f"Reintentando por IP directa CREO: {fallback_url}")
                             resp_fb = self.session.request(method, fallback_url, headers=headers_copy, timeout=fallback_timeout, **kwargs)
                             if allow_retry:
-                                self._reset_circuit()
+                                self._reset_circuit(circuit_scope)
                             return resp_fb
                         except Exception:
                             pass
 
                     if intento == max_attempts - 1:
                         if allow_retry and not is_file_upload:
-                            self._set_circuit_open(time.time() + 15.0)
+                            self._set_circuit_open(time.time() + 15.0, circuit_scope)
                         raise
                     time.sleep(1.0 if is_file_upload else 0.4)
         finally:
@@ -2328,6 +2340,59 @@ class GeclisaClient:
         except Exception as e:
             logger.error(f"Error al buscar elementos en Geclisa con término '{search_term}': {e}")
             return []
+
+    def listar_tipos_elementos(self, solo_vigentes: bool = True) -> List[Dict[str, Any]]:
+        """
+        Lista las categorías/tipos de elementos de Geclisa vía /api/Taxonomy/tipos-elementos.
+        Usa circuit_scope='catalog_sync' y caché Redis con TTL de 600 s.
+        """
+        cache_key = f"{_ELEMENTOS_TIPOS_CACHE_KEY}:{int(bool(solo_vigentes))}"
+        cached = _redis_get_json(cache_key)
+        if isinstance(cached, list) and cached:
+            return cached
+
+        token = self._obtener_token()
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        url = f"{self.base_url}/api/Taxonomy/tipos-elementos"
+        res = self._do_request(
+            "GET",
+            url,
+            params={"soloVigentes": bool(solo_vigentes)},
+            headers=headers,
+            timeout=10,
+            circuit_scope="catalog_sync",
+        )
+        res.raise_for_status()
+        data = res.json()
+        resultado = [
+            {"te_id": item.get("id"), "nombre": str(item.get("value") or "").strip()}
+            for item in (data if isinstance(data, list) else [])
+            if item.get("id") is not None
+        ]
+        if resultado:
+            _redis_set_json(cache_key, resultado, ttl_seconds=600)
+        return resultado
+
+    def buscar_elementos_por_tipo(self, te_id: int, search: str = "") -> List[Dict[str, Any]]:
+        """
+        Lista elementos de una categoría de Geclisa vía /api/Elementos/autocomplete-por-tipo.
+        Verificado en OQ1: acepta search='' y devuelve la categoría completa sin truncar.
+        Usa circuit_scope='catalog_sync' para aislar el breaker clínico global.
+        """
+        token = self._obtener_token()
+        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        url = f"{self.base_url}/api/Elementos/autocomplete-por-tipo"
+        res = self._do_request(
+            "GET",
+            url,
+            params={"search": str(search or "").strip(), "teId": int(te_id)},
+            headers=headers,
+            timeout=15,
+            circuit_scope="catalog_sync",
+        )
+        res.raise_for_status()
+        data = res.json()
+        return data if isinstance(data, list) else []
 
     def obtener_stock_elemento(self, ele_id: int, dep_id: int = 1) -> float:
         """

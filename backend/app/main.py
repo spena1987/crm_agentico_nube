@@ -174,6 +174,9 @@ from app.db import (
     crear_item_catalogo_maestro,
     actualizar_item_catalogo_maestro,
     eliminar_item_catalogo_maestro,
+    previsualizar_importacion_geclisa_catalogo_maestro,
+    importar_items_geclisa_catalogo_maestro,
+    resolver_revision_catalogo_maestro,
     cambiar_estado_turno_quirofano,
     revertir_turno_operado,
     suspender_o_reprogramar_turno_quirofano,
@@ -9157,20 +9160,129 @@ class ActualizarItemCatalogoMaestroPayload(BaseModel):
     activo: Optional[bool] = None
     observaciones: Optional[str] = None
 
+class GeclisaPreviewPayload(BaseModel):
+    te_id: int
+    search: Optional[str] = None
+    page: int = 1
+    page_size: int = 50
+
+class GeclisaImportarItemPayload(BaseModel):
+    ele_id: int
+    ele_cod: Optional[str] = None
+    ele_nombre: Optional[str] = None
+    marca: Optional[str] = None
+    familia_nombre: Optional[str] = None
+    modelo_lio_id: Optional[str] = None
+    tipo_optica: Optional[str] = None
+    dioptria: Optional[float] = None
+    es_torico: Optional[bool] = None
+    torico_valor: Optional[str] = None
+    constante_a: Optional[float] = None
+
+class GeclisaImportarPayload(BaseModel):
+    te_id: int
+    items: List[GeclisaImportarItemPayload]
+
+class ResolverRevisionCatalogoPayload(BaseModel):
+    accion: str
+    gtin_14: Optional[str] = None
+    nota: Optional[str] = None
+
+@app.get("/api/geclisa/elementos/tipos")
+def listar_tipos_elementos_geclisa_endpoint(
+    solo_vigentes: bool = True,
+    _user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "ver"), ("ajustes", "editar")])),
+):
+    try:
+        from app.services.geclisa_client import geclisa_client
+        tipos = geclisa_client.listar_tipos_elementos(solo_vigentes=solo_vigentes)
+        return {"success": True, "tipos": tipos}
+    except Exception as e:
+        logger.error(f"Error al listar tipos de elementos de Geclisa: {e}")
+        raise HTTPException(status_code=503, detail=str(e))
+
+@app.post("/api/catalogo-maestro/geclisa-preview")
+def preview_importacion_geclisa_endpoint(
+    payload: GeclisaPreviewPayload,
+    _user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "ver"), ("ajustes", "editar")])),
+):
+    try:
+        from app.services.geclisa_client import geclisa_client
+        elementos = geclisa_client.buscar_elementos_por_tipo(payload.te_id, search="")
+        preview = previsualizar_importacion_geclisa_catalogo_maestro(
+            te_id=payload.te_id,
+            elementos_geclisa=elementos,
+            search=payload.search,
+            page=payload.page,
+            page_size=payload.page_size,
+        )
+        return {"success": True, **preview}
+    except Exception as e:
+        logger.error(f"Error en preview Geclisa te_id={payload.te_id}: {e}")
+        raise HTTPException(status_code=503, detail=str(e))
+
+@app.post("/api/catalogo-maestro/geclisa-importar")
+def importar_geclisa_catalogo_endpoint(
+    payload: GeclisaImportarPayload,
+    current_user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar")])),
+):
+    try:
+        usuario = current_user.get("email") or current_user.get("id") or "sistema"
+        resumen = importar_items_geclisa_catalogo_maestro(
+            te_id=payload.te_id,
+            items=[it.dict() for it in payload.items],
+            usuario=str(usuario),
+        )
+        return {"success": True, **resumen}
+    except Exception as e:
+        logger.error(f"Error importando items Geclisa te_id={payload.te_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/catalogo-maestro/{item_id}/resolver-revision")
+def resolver_revision_catalogo_endpoint(
+    item_id: str,
+    payload: ResolverRevisionCatalogoPayload,
+    current_user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar")])),
+):
+    try:
+        usuario = current_user.get("email") or current_user.get("id") or "sistema"
+        nuevo = resolver_revision_catalogo_maestro(
+            item_id=item_id,
+            accion=payload.accion,
+            gtin_14=payload.gtin_14,
+            nota=payload.nota,
+            usuario=str(usuario),
+        )
+        return {"success": True, "item": nuevo}
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except FileExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error resolviendo revision de item #{item_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.get("/api/catalogo-maestro")
 def listar_catalogo_maestro_endpoint(
     busqueda: Optional[str] = None,
     marca: Optional[str] = "ALL",
     categoria: Optional[str] = "ALL",
+    estado_validacion: Optional[str] = "ALL",
+    geclisa_te_id: Optional[int] = None,
     solo_activos: bool = True,
     limit: int = 50,
-    offset: int = 0
+    offset: int = 0,
+    _user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "ver"), ("ajustes", "editar")])),
 ):
     try:
         data = get_catalogo_maestro(
             busqueda=busqueda,
             marca=marca,
             categoria=categoria,
+            estado_validacion=estado_validacion,
+            geclisa_te_id=geclisa_te_id,
             solo_activos=solo_activos,
             limit=limit,
             offset=offset
@@ -9181,7 +9293,10 @@ def listar_catalogo_maestro_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/catalogo-maestro")
-def crear_item_catalogo_maestro_endpoint(payload: ItemCatalogoMaestroPayload):
+def crear_item_catalogo_maestro_endpoint(
+    payload: ItemCatalogoMaestroPayload,
+    _user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar")])),
+):
     try:
         nuevo = crear_item_catalogo_maestro(payload.dict())
         return {"success": True, "item": nuevo}
@@ -9190,7 +9305,11 @@ def crear_item_catalogo_maestro_endpoint(payload: ItemCatalogoMaestroPayload):
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.put("/api/catalogo-maestro/{item_id}")
-def actualizar_item_catalogo_maestro_endpoint(item_id: str, payload: ActualizarItemCatalogoMaestroPayload):
+def actualizar_item_catalogo_maestro_endpoint(
+    item_id: str,
+    payload: ActualizarItemCatalogoMaestroPayload,
+    _user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar")])),
+):
     try:
         datos = {k: v for k, v in payload.dict().items() if v is not None}
         act = actualizar_item_catalogo_maestro(item_id, datos)
@@ -9200,7 +9319,11 @@ def actualizar_item_catalogo_maestro_endpoint(item_id: str, payload: ActualizarI
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.delete("/api/catalogo-maestro/{item_id}")
-def eliminar_item_catalogo_maestro_endpoint(item_id: str, fisico: bool = False):
+def eliminar_item_catalogo_maestro_endpoint(
+    item_id: str,
+    fisico: bool = False,
+    _user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar")])),
+):
     try:
         ok = eliminar_item_catalogo_maestro(item_id, fisico=fisico)
         return {"success": ok}
@@ -9377,6 +9500,7 @@ def sincronizar_catalogo_maestro_con_geclisa_endpoint():
                 sincronizados += 1
 
         # Ejecutar batch updates a catalogo_maestro_gtin en lotes de 100
+        errores_actualizacion = 0
         for i in range(0, len(batch_updates), 100):
             chunk = batch_updates[i:i + 100]
             for ch in chunk:
@@ -9392,20 +9516,25 @@ def sincronizar_catalogo_maestro_con_geclisa_endpoint():
                         upd_cat["familia_nombre"] = ch["familia_nombre"]
                     supabase.table("catalogo_maestro_gtin").update(upd_cat).eq("id", ch["id"]).execute()
                 except Exception as e_up:
-                    logger.debug(f"Aviso actualizando item {ch['id']}: {e_up}")
+                    errores_actualizacion += 1
+                    logger.warning(f"Error actualizando item {ch['id']} en sincronizacion maestro: {e_up}")
 
-        # Sincronizar en modelos_lio_items
+        # Sincronizar en modelos_lio_items (temporal mientras dure expand-and-contract)
+        errores_legacy = 0
         for item_lio in items_lio_sync:
             try:
                 crear_modelo_lio_item(item_lio)
-            except Exception:
-                pass
+            except Exception as e_lio:
+                errores_legacy += 1
+                logger.warning(f"Error replicando item en modelos_lio_items: {e_lio}")
 
         return {
             "success": True,
             "total_geclisa": len(elementos_geclisa),
             "total_catalogo": len(todos_items),
             "total_sincronizados": sincronizados,
+            "errores_actualizacion": errores_actualizacion,
+            "errores_legacy": errores_legacy,
             "normalizacion_familias": norm_pre,
         }
     except Exception as e:

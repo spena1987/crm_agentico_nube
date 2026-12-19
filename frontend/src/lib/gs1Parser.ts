@@ -60,12 +60,13 @@ export function parseGs1Date(yymmdd: string): { iso: string; estaVencido: boolea
 }
 
 /**
- * Normaliza un código GTIN a 14 dígitos con ceros a la izquierda.
+ * Normaliza un código GTIN a 14 dígitos con ceros a la izquierda únicamente si tiene <= 14 dígitos.
+ * Rechaza códigos de 15+ dígitos (ej. cero extra) devolviendo null.
  */
 export function normalizarGtin14(gtin: string | null | undefined): string | null {
   if (!gtin) return null
   const limpio = gtin.replace(/\D/g, '')
-  if (limpio.length === 0) return null
+  if (limpio.length === 0 || limpio.length > 14) return null
   return limpio.padStart(14, '0')
 }
 
@@ -571,5 +572,167 @@ export function clasificarLecturaEscaneo(rawInput: string): TipoClasificacionEsc
   }
 
   return { tipo: 'DESCONOCIDO', raw }
+}
+
+/**
+ * Acumulador en memoria (sin tabla de sesiones) para cajas con doble código GS1-128 separado
+ * (ej. Rayner RayOne EMV: barra 1 = (01) GTIN-14, barra 2 = (21) serie + (17) vencimiento).
+ * La validación autoritativa (Mod-10, serie duplicada, vencimiento) la ejecuta el backend.
+ */
+export const SCAN_BUFFER_TIMEOUT_MS = 25000
+
+export type DualScanStatus = 'IDLE' | 'HAS_GTIN' | 'HAS_TRACKING' | 'COMPLETE'
+
+export interface DualScanBuffer {
+  status: DualScanStatus
+  gtin14: string | null
+  serie: string | null
+  lote: string | null
+  vencimientoRaw: string | null
+  vencimiento: string | null
+  rawScans: string[]
+  updatedAt: number
+  turnoKey: string | null
+}
+
+export function crearBufferEscaneoDual(turnoKey: string | null = null): DualScanBuffer {
+  return {
+    status: 'IDLE',
+    gtin14: null,
+    serie: null,
+    lote: null,
+    vencimientoRaw: null,
+    vencimiento: null,
+    rawScans: [],
+    updatedAt: Date.now(),
+    turnoKey
+  }
+}
+
+export function acumularLecturaDualGs1(
+  prev: DualScanBuffer,
+  rawInput: string,
+  turnoKey: string | null = null,
+  ahoraMs: number = Date.now()
+): { buffer: DualScanBuffer; aviso: string | null; expirado: boolean } {
+  const expirado = prev.status !== 'IDLE' && ahoraMs - prev.updatedAt > SCAN_BUFFER_TIMEOUT_MS
+  const cambioTurno = prev.turnoKey !== null && turnoKey !== null && prev.turnoKey !== turnoKey
+  const base = expirado || cambioTurno ? crearBufferEscaneoDual(turnoKey) : { ...prev, rawScans: [...prev.rawScans] }
+
+  const rawNorm = normalizarDistorsionTecladoEscaner((rawInput || '').replace(/[\r\n\t]/g, '').trim())
+  if (!rawNorm) {
+    return { buffer: base, aviso: expirado ? 'Lectura parcial expirada' : null, expirado }
+  }
+
+  // Ignorar re-escaneo idéntico
+  if (base.rawScans.includes(rawNorm)) {
+    return {
+      buffer: { ...base, updatedAt: ahoraMs },
+      aviso: 'Código ya capturado en esta lectura.',
+      expirado
+    }
+  }
+
+  const parsed = parseGs1Code(rawNorm)
+  const gtin = parsed.gtin14
+  const tieneTracking = Boolean(parsed.vencimientoRaw || parsed.serie || parsed.lote)
+
+  // También aceptar barra 2 independiente con paréntesis o stream (21)...(17)...
+  let serie = parsed.serie
+  let lote = parsed.lote
+  let vtoRaw = parsed.vencimientoRaw
+  let vto = parsed.vencimiento
+  if (!tieneTracking) {
+    const mSer = rawNorm.match(/\(21\)\s*([^()]+)/)
+    const mLot = rawNorm.match(/\(10\)\s*([^()]+)/)
+    const mVto = rawNorm.match(/\(17\)\s*(\d{6})/)
+    if (mSer) serie = mSer[1].trim()
+    if (mLot) lote = mLot[1].trim()
+    if (mVto) {
+      vtoRaw = mVto[1]
+      vto = parseGs1Date(vtoRaw)?.iso || null
+    }
+  }
+
+  const trackDetectado = Boolean(vtoRaw || serie || lote)
+
+  if (gtin && trackDetectado) {
+    return {
+      buffer: {
+        status: 'COMPLETE',
+        gtin14: gtin,
+        serie,
+        lote,
+        vencimientoRaw: vtoRaw,
+        vencimiento: vto,
+        rawScans: [rawNorm],
+        updatedAt: ahoraMs,
+        turnoKey
+      },
+      aviso: null,
+      expirado
+    }
+  }
+
+  if (gtin) {
+    // Si entra un (01) distinto estando en HAS_GTIN, reiniciar buffer con el nuevo GTIN
+    const reiniciaPorNuevoGtin = base.status === 'HAS_GTIN' && base.gtin14 && base.gtin14 !== gtin
+    const next: DualScanBuffer = reiniciaPorNuevoGtin
+      ? {
+          status: 'HAS_GTIN',
+          gtin14: gtin,
+          serie: null,
+          lote: null,
+          vencimientoRaw: null,
+          vencimiento: null,
+          rawScans: [rawNorm],
+          updatedAt: ahoraMs,
+          turnoKey
+        }
+      : {
+          ...base,
+          gtin14: gtin,
+          rawScans: [...base.rawScans, rawNorm],
+          updatedAt: ahoraMs,
+          turnoKey,
+          status: base.serie || base.lote || base.vencimientoRaw ? 'COMPLETE' : 'HAS_GTIN'
+        }
+    return {
+      buffer: next,
+      aviso:
+        next.status === 'COMPLETE'
+          ? '2/2 completo — listo para validar en servidor.'
+          : '1/2 leído — falta serie/lote y vencimiento.',
+      expirado
+    }
+  }
+
+  if (trackDetectado) {
+    const next: DualScanBuffer = {
+      ...base,
+      serie: serie ?? base.serie,
+      lote: lote ?? base.lote,
+      vencimientoRaw: vtoRaw ?? base.vencimientoRaw,
+      vencimiento: vto ?? base.vencimiento,
+      rawScans: [...base.rawScans, rawNorm],
+      updatedAt: ahoraMs,
+      turnoKey,
+      status: base.gtin14 ? 'COMPLETE' : 'HAS_TRACKING'
+    }
+    return {
+      buffer: next,
+      aviso:
+        next.status === 'COMPLETE'
+          ? '2/2 completo — listo para validar en servidor.'
+          : '1/2 leído — falta código GTIN.',
+      expirado
+    }
+  }
+
+  return {
+    buffer: base,
+    aviso: expirado ? 'Lectura parcial expirada' : 'Código no reconocido como fragmento GS1.',
+    expirado
+  }
 }
 

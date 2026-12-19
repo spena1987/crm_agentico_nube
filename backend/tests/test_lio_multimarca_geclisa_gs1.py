@@ -202,3 +202,57 @@ def test_validar_blister_inferido_sin_fnc1_exige_confirmacion(monkeypatch):
     assert res["estado_validacion"] == "INFERIDO_SIN_FNC1"
     assert res["coincide"] is False
     assert res["requiere_confirmacion_manual"] is True
+
+
+def test_circuit_scope_aislado_en_geclisa_client():
+    import time
+    from app.services.geclisa_client import GeclisaClient
+
+    cli = GeclisaClient()
+    cli._reset_circuit("default")
+    cli._reset_circuit("catalog_sync")
+    cli._set_circuit_open(time.time() + 30.0, circuit_scope="catalog_sync")
+
+    assert cli._is_circuit_open("catalog_sync") is True
+    assert cli._is_circuit_open("default") is False
+
+    cli._reset_circuit("catalog_sync")
+    assert cli._is_circuit_open("catalog_sync") is False
+
+
+def test_preview_importacion_geclisa_clasifica_y_respeta_descartado(monkeypatch):
+    from app import db as db_mod
+
+    monkeypatch.setattr(
+        db_mod,
+        "_cargar_catalogo_indexado",
+        lambda: (
+            {
+                200: {
+                    "id": "loc-desc",
+                    "gtin_14": None,
+                    "codigo_raw": "99999",
+                    "geclisa_ele_id": 200,
+                    "geclisa_te_id": 12,
+                    "estado_validacion": "DESCARTADO",
+                    "marca": "Rayner",
+                    "familia_nombre": None,
+                    "dioptria": None,
+                }
+            },
+            {},
+        ),
+    )
+
+    elementos = [
+        {"eleId": 100, "eleCod": "050298670006203", "eleNombre": "RayOne EMV +22.50"},
+        {"eleId": 101, "eleCod": "05029867006203", "eleNombre": "RayOne EMV +22.50 OK"},
+        {"eleId": 200, "eleCod": "99999", "eleNombre": "RayOne EMV Nombre Cambiado"},
+    ]
+    prev = db_mod.previsualizar_importacion_geclisa_catalogo_maestro(te_id=12, elementos_geclisa=elementos)
+    by_id = {it["ele_id"]: it for it in prev["items"]}
+
+    assert by_id[100]["clasificacion"] == "NUEVO_CODIGO_INVALIDO"
+    assert by_id[100]["sugerencia_gtin"] == "05029867006203"
+    assert by_id[101]["clasificacion"] == "NUEVO_PENDIENTE_DATOS"
+    assert by_id[200]["clasificacion"] == "DESCARTADO_IGNORADO"

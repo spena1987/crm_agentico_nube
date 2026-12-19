@@ -13933,6 +13933,328 @@ def eliminar_item_catalogo_maestro(item_id: str, fisico: bool = False) -> bool:
         logger.error(f"Error al eliminar item #{item_id} de catalogo maestro: {e}")
         return False
 
+
+def _cargar_catalogo_indexado() -> tuple:
+    """Carga catalogo_maestro_gtin paginado y devuelve (por_ele_id, por_gtin_14)."""
+    por_ele_id: Dict[int, Dict[str, Any]] = {}
+    por_gtin: Dict[str, Dict[str, Any]] = {}
+    if not supabase:
+        return por_ele_id, por_gtin
+    offset = 0
+    while True:
+        rows = (
+            supabase.table("catalogo_maestro_gtin")
+            .select("id, gtin_14, codigo_raw, geclisa_ele_id, geclisa_te_id, nombre_producto, estado_validacion, modelo_lio_id, dioptria, constante_a, tipo_optica, marca, familia_nombre")
+            .range(offset, offset + 999)
+            .execute()
+            .data
+            or []
+        )
+        for r in rows:
+            if r.get("geclisa_ele_id") is not None:
+                por_ele_id[int(r["geclisa_ele_id"])] = r
+            if r.get("gtin_14"):
+                por_gtin[str(r["gtin_14"]).strip()] = r
+        if len(rows) < 1000:
+            break
+        offset += 1000
+    return por_ele_id, por_gtin
+
+
+def previsualizar_importacion_geclisa_catalogo_maestro(
+    te_id: int,
+    elementos_geclisa: List[Dict[str, Any]],
+    search: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> Dict[str, Any]:
+    """
+    Clasifica los elementos de una categoría de Geclisa contra catalogo_maestro_gtin
+    sin escribir en BD. Devuelve lista paginada con diff canónico.
+    """
+    from app.services.gs1_lio_validator import validar_gtin_14_mod10
+    from app.services.alcon_catalog_service import alcon_catalog_service
+
+    por_ele_id, por_gtin = _cargar_catalogo_indexado()
+    filtro = str(search or "").strip().lower()
+    clasificados: List[Dict[str, Any]] = []
+
+    for el in elementos_geclisa:
+        ele_id = el.get("eleId")
+        if ele_id is None:
+            continue
+        ele_id_int = int(ele_id)
+        ele_cod = str(el.get("eleCod") or "").strip()
+        ele_nom = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(el.get("eleNombre") or "")).strip()
+
+        if filtro and filtro not in ele_nom.lower() and filtro not in ele_cod.lower():
+            continue
+
+        ok_gtin, g14_norm, motivo, sugerencia = validar_gtin_14_mod10(ele_cod)
+        match_local = por_ele_id.get(ele_id_int) or (por_gtin.get(g14_norm) if g14_norm else None)
+        match_alcon = alcon_catalog_service.buscar_por_gtin(g14_norm) if g14_norm else None
+
+        if match_local:
+            est_local = match_local.get("estado_validacion") or "VALIDO"
+            cod_local = str(match_local.get("codigo_raw") or match_local.get("gtin_14") or "").strip()
+            if est_local == "DESCARTADO" and cod_local == ele_cod:
+                clasificacion = "DESCARTADO_IGNORADO"
+            elif cod_local != ele_cod or match_local.get("geclisa_te_id") != int(te_id):
+                clasificacion = "CAMBIO_EN_GECLISA"
+            else:
+                clasificacion = "EXISTE_SIN_CAMBIOS"
+        elif not ok_gtin:
+            clasificacion = "NUEVO_CODIGO_INVALIDO"
+        elif match_alcon and match_alcon.get("dioptria") is not None and match_alcon.get("constante_a") is not None:
+            clasificacion = "NUEVO_VALIDO"
+        else:
+            clasificacion = "NUEVO_PENDIENTE_DATOS"
+
+        clasificados.append({
+            "ele_id": ele_id_int,
+            "ele_cod": ele_cod,
+            "ele_nombre": ele_nom,
+            "te_id": int(te_id),
+            "clasificacion": clasificacion,
+            "gtin_14_valido": g14_norm if ok_gtin else None,
+            "motivo_rechazo": None if ok_gtin else motivo,
+            "sugerencia_gtin": sugerencia,
+            "local_id": match_local.get("id") if match_local else None,
+            "estado_validacion_local": match_local.get("estado_validacion") if match_local else None,
+            "marca_sugerida": (match_local.get("marca") if match_local else None) or (match_alcon.get("marca") if match_alcon else None),
+            "familia_sugerida": (match_local.get("familia_nombre") if match_local else None) or (match_alcon.get("familia_nombre") if match_alcon else None),
+            "dioptria_sugerida": match_local.get("dioptria") if match_local else (match_alcon.get("dioptria") if match_alcon else None),
+        })
+
+    total = len(clasificados)
+    p = max(1, int(page or 1))
+    ps = max(1, min(200, int(page_size or 50)))
+    ini = (p - 1) * ps
+    return {
+        "items": clasificados[ini : ini + ps],
+        "total": total,
+        "page": p,
+        "page_size": ps,
+        "resultado_posiblemente_truncado": False,
+    }
+
+
+def importar_items_geclisa_catalogo_maestro(
+    te_id: int,
+    items: List[Dict[str, Any]],
+    usuario: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Importa los ítems seleccionados por el usuario desde Geclisa hacia catalogo_maestro_gtin.
+    Respeta precedencia campo por campo:
+    - Geclisa actualiza solo identidad externa (geclisa_ele_id, codigo_raw, geclisa_te_id).
+    - Nunca sobrescribe campos clínicos del CRM (marca, modelo_lio_id, dioptria, constante_a, etc.).
+    - Un ítem DESCARTADO solo se reabre a PENDIENTE_REVISION si cambia codigo_raw.
+    """
+    from app.services.gs1_lio_validator import validar_gtin_14_mod10
+    from app.services.alcon_catalog_service import alcon_catalog_service
+    from app.services.logger_service import log_event
+
+    resumen: Dict[str, Any] = {
+        "importados": 0,
+        "actualizados": 0,
+        "en_revision": 0,
+        "pendiente_datos": 0,
+        "errores": [],
+    }
+    if not supabase:
+        return resumen
+
+    por_ele_id, por_gtin = _cargar_catalogo_indexado()
+    familias_act = get_modelos_lio(solo_activos=False)
+
+    for it in items:
+        ele_id = it.get("ele_id")
+        ele_cod = str(it.get("ele_cod") or "").strip()
+        ele_nom = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(it.get("ele_nombre") or "")).strip()
+        if ele_id is None:
+            resumen["errores"].append({"ele_id": None, "codigo": "ELE_ID_VACIO", "mensaje": "Falta ele_id."})
+            continue
+        ele_id_int = int(ele_id)
+
+        try:
+            ok_gtin, g14_norm, motivo, _ = validar_gtin_14_mod10(ele_cod)
+            existente = por_ele_id.get(ele_id_int) or (por_gtin.get(g14_norm) if g14_norm else None)
+
+            if existente:
+                est_actual = existente.get("estado_validacion") or "VALIDO"
+                cod_previo = str(existente.get("codigo_raw") or existente.get("gtin_14") or "").strip()
+                upd: Dict[str, Any] = {
+                    "geclisa_ele_id": ele_id_int,
+                    "geclisa_te_id": int(te_id),
+                    "codigo_raw": ele_cod or None,
+                    "geclisa_ele_cod": ele_cod or None,
+                    "updated_at": "now()",
+                }
+                if est_actual == "DESCARTADO" and cod_previo != ele_cod:
+                    upd["estado_validacion"] = "PENDIENTE_REVISION"
+                    upd["motivo_rechazo"] = None if ok_gtin else motivo
+                    resumen["en_revision"] += 1
+                elif not ok_gtin and cod_previo != ele_cod and not existente.get("gtin_14"):
+                    upd["estado_validacion"] = "PENDIENTE_REVISION"
+                    upd["motivo_rechazo"] = motivo
+                    resumen["en_revision"] += 1
+                supabase.table("catalogo_maestro_gtin").update(upd).eq("id", existente["id"]).execute()
+                resumen["actualizados"] += 1
+                continue
+
+            if not ok_gtin:
+                payload = {
+                    "gtin_14": None,
+                    "gtin_12": None,
+                    "codigo_raw": ele_cod or None,
+                    "motivo_rechazo": motivo,
+                    "estado_validacion": "PENDIENTE_REVISION",
+                    "marca": str(it.get("marca") or "").strip() or "Sin marca",
+                    "nombre_producto": ele_nom or f"Elemento Geclisa #{ele_id_int}",
+                    "categoria": "LIO",
+                    "geclisa_ele_id": ele_id_int,
+                    "geclisa_ele_cod": ele_cod or None,
+                    "geclisa_te_id": int(te_id),
+                    "origen": "GECLISA",
+                    "activo": True,
+                }
+                supabase.table("catalogo_maestro_gtin").insert(payload).execute()
+                resumen["en_revision"] += 1
+                continue
+
+            match_alcon = alcon_catalog_service.buscar_por_gtin(g14_norm) or {}
+            marca = str(it.get("marca") or match_alcon.get("marca") or "").strip() or "Sin marca"
+            familia_nombre = it.get("familia_nombre") or match_alcon.get("familia_nombre") or None
+            modelo_lio_id = it.get("modelo_lio_id") or None
+            if not modelo_lio_id and familia_nombre:
+                fam_res = _buscar_familia_existente_por_nombre_o_codigo(
+                    familias_act, marca, familia_nombre, ele_nom
+                )
+                if fam_res:
+                    modelo_lio_id = fam_res["id"]
+                    familia_nombre = fam_res.get("modelo") or familia_nombre
+
+            dioptria_raw = it.get("dioptria") if it.get("dioptria") is not None else match_alcon.get("dioptria")
+            constante_a_raw = it.get("constante_a") if it.get("constante_a") is not None else match_alcon.get("constante_a")
+
+            payload = {
+                "gtin_14": g14_norm,
+                "gtin_12": g14_norm.lstrip("0"),
+                "codigo_raw": ele_cod,
+                "motivo_rechazo": None,
+                "marca": marca,
+                "nombre_producto": ele_nom or match_alcon.get("nombre_producto") or f"LIO {g14_norm}",
+                "internacional": match_alcon.get("internacional") or None,
+                "categoria": "LIO",
+                "familia_nombre": familia_nombre,
+                "modelo_lio_id": modelo_lio_id,
+                "tipo_optica": it.get("tipo_optica") or match_alcon.get("tipo_optica") or None,
+                "dioptria": float(dioptria_raw) if dioptria_raw is not None and str(dioptria_raw).strip() != "" else None,
+                "es_torico": bool(it.get("es_torico") if it.get("es_torico") is not None else match_alcon.get("es_torico", False)),
+                "torico_valor": it.get("torico_valor") or match_alcon.get("torico_valor") or None,
+                "constante_a": float(constante_a_raw) if constante_a_raw is not None and str(constante_a_raw).strip() != "" else None,
+                "geclisa_ele_id": ele_id_int,
+                "geclisa_ele_cod": ele_cod,
+                "geclisa_te_id": int(te_id),
+                "origen": "GECLISA",
+                "activo": True,
+            }
+            if _lio_tiene_datos_clinicos_completos(payload):
+                payload["estado_validacion"] = "VALIDO"
+                resumen["importados"] += 1
+            else:
+                payload["estado_validacion"] = "PENDIENTE_DATOS_CLINICOS"
+                resumen["pendiente_datos"] += 1
+
+            supabase.table("catalogo_maestro_gtin").insert(payload).execute()
+        except Exception as e_it:
+            logger.error(f"Error importando ele_id={ele_id_int}: {e_it}")
+            resumen["errores"].append({"ele_id": ele_id_int, "codigo": "IMPORT_ERROR", "mensaje": str(e_it)})
+
+    log_event(
+        modulo="GECLISA",
+        accion="IMPORTACION_CATALOGO_POR_CATEGORIA",
+        nivel="INFO" if not resumen["errores"] else "WARNING",
+        mensaje=f"Importación Geclisa teId={te_id}: {resumen['importados']} válidos, {resumen['pendiente_datos']} pendientes datos, {resumen['en_revision']} en revisión, {len(resumen['errores'])} errores.",
+        detalles={"te_id": int(te_id), "usuario": usuario, **resumen},
+    )
+    return resumen
+
+
+def resolver_revision_catalogo_maestro(
+    item_id: str,
+    accion: str,
+    gtin_14: Optional[str] = None,
+    nota: Optional[str] = None,
+    usuario: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Resuelve un ítem de la cola PENDIENTE_REVISION / DESCARTADO.
+    Acciones permitidas: CORREGIR_GTIN | DESCARTAR | REABRIR.
+    """
+    from app.services.gs1_lio_validator import validar_gtin_14_mod10
+    from app.services.logger_service import log_event
+
+    if not supabase or not item_id:
+        raise ValueError("item_id requerido.")
+
+    act_res = supabase.table("catalogo_maestro_gtin").select("*").eq("id", item_id).limit(1).execute()
+    if not act_res.data:
+        raise LookupError(f"Ítem #{item_id} no encontrado.")
+    actual = act_res.data[0]
+    accion_up = str(accion or "").strip().upper()
+    upd: Dict[str, Any] = {"updated_at": "now()"}
+    if nota:
+        upd["observaciones"] = nota
+
+    if accion_up == "CORREGIR_GTIN":
+        ok_gtin, g14_norm, motivo, _ = validar_gtin_14_mod10(gtin_14)
+        if not ok_gtin or not g14_norm:
+            raise ValueError(f"GTIN-14 inválido ({motivo}): '{gtin_14}'")
+        dup_res = (
+            supabase.table("catalogo_maestro_gtin")
+            .select("id")
+            .eq("gtin_14", g14_norm)
+            .neq("id", item_id)
+            .limit(1)
+            .execute()
+        )
+        if dup_res.data:
+            raise FileExistsError(f"El GTIN-14 '{g14_norm}' ya existe en el catálogo maestro.")
+        upd["gtin_14"] = g14_norm
+        upd["gtin_12"] = g14_norm.lstrip("0")
+        upd["motivo_rechazo"] = None
+        merged = {**actual, **upd}
+        upd["estado_validacion"] = "VALIDO" if _lio_tiene_datos_clinicos_completos(merged) else "PENDIENTE_DATOS_CLINICOS"
+    elif accion_up == "DESCARTAR":
+        upd["estado_validacion"] = "DESCARTADO"
+    elif accion_up == "REABRIR":
+        if actual.get("estado_validacion") != "DESCARTADO":
+            raise ValueError("Solo se pueden reabrir ítems en estado DESCARTADO.")
+        upd["estado_validacion"] = "PENDIENTE_REVISION"
+    else:
+        raise ValueError(f"Acción inválida: '{accion}'. Use CORREGIR_GTIN, DESCARTAR o REABRIR.")
+
+    res = supabase.table("catalogo_maestro_gtin").update(upd).eq("id", item_id).execute()
+    nuevo = res.data[0] if res.data else {}
+
+    log_event(
+        modulo="DATABASE",
+        accion="CATALOGO_RESOLVER_REVISION",
+        nivel="INFO",
+        mensaje=f"Revisión resuelta ({accion_up}) en item {item_id}.",
+        detalles={
+            "item_id": item_id,
+            "accion": accion_up,
+            "usuario": usuario,
+            "valor_anterior": {"gtin_14": actual.get("gtin_14"), "estado_validacion": actual.get("estado_validacion")},
+            "valor_nuevo": {"gtin_14": nuevo.get("gtin_14"), "estado_validacion": nuevo.get("estado_validacion")},
+            "nota": nota,
+        },
+    )
+    return nuevo
+
 # ====================================================================
 # TRAZABILIDAD QUIRÚRGICA INEQUÍVOCA Y PULSERAS TÉRMICAS QR
 # ====================================================================
