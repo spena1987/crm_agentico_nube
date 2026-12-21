@@ -26,7 +26,13 @@ import {
 } from 'lucide-react'
 import { BACKEND_URL, apiFetch } from '@/lib/api'
 import dynamic from 'next/dynamic'
-import { parseGs1Code, Gs1ParsedData } from '@/lib/gs1Parser'
+import {
+  parseGs1Code,
+  Gs1ParsedData,
+  DualScanBuffer,
+  crearBufferEscaneoDual,
+  acumularLecturaDualGs1
+} from '@/lib/gs1Parser'
 const ModalEscanearCamara = dynamic(() => import('@/components/quirofano/ModalEscanearCamara'), { ssr: false })
 import { useSmartScannerEngine } from '@/hooks/useSmartScannerEngine'
 import { reproducirBeepExito, reproducirBeepAlerta } from '@/lib/audioFeedback'
@@ -66,6 +72,10 @@ export default function ModalPausaQuirurgicaOms({
   const [justificacionCambio, setJustificacionCambio] = useState('')
   const [autorizadoPorCirujano, setAutorizadoPorCirujano] = useState(false)
 
+  // Acumulador en memoria para cajas con doble código GS1-128 separado (ej. Rayner RayOne EMV)
+  const [dualBuffer, setDualBuffer] = useState<DualScanBuffer>(() => crearBufferEscaneoDual(null))
+  const [avisoEscaneoDual, setAvisoEscaneoDual] = useState<string | null>(null)
+
   // Modo de verificación visual asistencial en quirófano (sin lector 2D físico)
   const [mostrandoVerificacionVisual, setMostrandoVerificacionVisual] = useState(false)
   const [visualLote, setVisualLote] = useState('')
@@ -85,6 +95,8 @@ export default function ModalPausaQuirurgicaOms({
     setMostrandoVerificacionVisual(false)
     setVisualLote(turno.lente_lote || '')
     setVisualSerie(turno.lente_serie || '')
+    setDualBuffer(crearBufferEscaneoDual(`${turno.id}:${turno.ojo || 'OD'}`))
+    setAvisoEscaneoDual(null)
 
     // Si no lleva lente (ej. cirugía de párpado, pterigión), el check de LIO no es requerido
     if (!turno.lleva_lente) {
@@ -157,27 +169,43 @@ export default function ModalPausaQuirurgicaOms({
   const ojo = turno.ojo || 'OD'
   const ojoDesc = ojo === 'OD' ? 'OJO DERECHO (OD)' : ojo === 'OI' ? 'OJO IZQUIERDO (OI)' : 'AMBOS OJOS (AO)'
 
-  // Procesa y valida el código escaneado contra el backend y el catálogo
+  // Procesa y valida el código escaneado (DataMatrix completo o doble barra GS1-128 separada)
   const procesarCodigoBlister = async (rawCode: string) => {
     if (!rawCode || !rawCode.trim()) return
+
+    const turnoKey = `${turno.id}:${turno.ojo || 'OD'}`
+    const { buffer: nextBuf, aviso } = acumularLecturaDualGs1(dualBuffer, rawCode.trim(), turnoKey)
+    setDualBuffer(nextBuf)
+    setAvisoEscaneoDual(aviso)
+
+    // Si es solo la primera barra (1/2 leído), esperar la segunda barra sin bloquear con error
+    if (nextBuf.status === 'HAS_GTIN' || nextBuf.status === 'HAS_TRACKING') {
+      setErrorValidacion(null)
+      reproducirBeepExito()
+      return
+    }
+
+    if (nextBuf.status !== 'COMPLETE') {
+      setErrorValidacion(aviso || 'Código no reconocido como formato GS1.')
+      reproducirBeepAlerta()
+      return
+    }
 
     try {
       setValidandoLio(true)
       setErrorValidacion(null)
 
-      // 1. Pre-análisis en frontend con el parser GS1
       const localParsed: Gs1ParsedData = parseGs1Code(rawCode.trim())
 
-      // 2. Validación cruzada profunda en el backend
       const res = await apiFetch(`/api/turnos-quirofano/${turno.id}/validar-lente-gs1`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          raw_code: rawCode.trim(),
-          gtin: localParsed.gtin14 || localParsed.gtin,
-          lote: localParsed.lote,
-          vencimiento: localParsed.vencimiento,
-          serie: localParsed.serie
+          raw_code: nextBuf.rawScans.join('\n') || rawCode.trim(),
+          gtin: nextBuf.gtin14 || localParsed.gtin14 || localParsed.gtin,
+          lote: nextBuf.lote || localParsed.lote,
+          vencimiento: nextBuf.vencimiento || localParsed.vencimiento,
+          serie: nextBuf.serie || localParsed.serie
         })
       })
 
@@ -187,12 +215,17 @@ export default function ModalPausaQuirurgicaOms({
       }
 
       const data = await res.json()
-      setResultadoValidacion(data)
+      setResultadoValidacion({
+        ...data,
+        raw_scans: nextBuf.rawScans
+      })
 
       // Determinar si habilita el Check 3
       if (data.coincide && data.estado_validacion === 'COINCIDENCIA_TOTAL') {
         setCheckLio(true)
         setMostrandoOverride(false)
+        setDualBuffer(crearBufferEscaneoDual(turnoKey))
+        setAvisoEscaneoDual(null)
         reproducirBeepExito()
       } else {
         setCheckLio(false)
@@ -519,6 +552,31 @@ export default function ModalPausaQuirurgicaOms({
                   )}
                 </div>
 
+                {/* Indicador de Escaneo Dual GS1-128 (1/2 leído) */}
+                {(dualBuffer.status === 'HAS_GTIN' || dualBuffer.status === 'HAS_TRACKING') && !validandoLio && (
+                  <div className="p-3 bg-indigo-500/10 border border-indigo-500/40 rounded-xl text-xs flex items-center justify-between gap-3 mb-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-extrabold text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                        <Barcode size={15} />
+                        <span>{avisoEscaneoDual || (dualBuffer.status === 'HAS_GTIN' ? '1/2 leído — falta serie/lote y vencimiento.' : '1/2 leído — falta código GTIN.')}</span>
+                      </p>
+                      <p className="text-[11px] font-mono text-[var(--secondary)] truncate">
+                        {dualBuffer.gtin14 ? `GTIN: ${dualBuffer.gtin14}` : `SN/Lote: ${dualBuffer.serie || dualBuffer.lote || 'N/D'} | Vto: ${dualBuffer.vencimiento || 'N/D'}`}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDualBuffer(crearBufferEscaneoDual(`${turno.id}:${turno.ojo || 'OD'}`))
+                        setAvisoEscaneoDual(null)
+                      }}
+                      className="px-2.5 py-1 rounded-lg border border-indigo-500/40 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 shrink-0"
+                    >
+                      Reiniciar
+                    </button>
+                  </div>
+                )}
+
                 {/* Sub-vista: Escaneo en Progreso */}
                 {validandoLio && (
                   <div className="p-3 bg-blue-500/10 border border-blue-500/30 rounded-xl flex items-center justify-center gap-2.5 text-xs text-blue-600 dark:text-blue-300 font-bold animate-pulse">
@@ -718,6 +776,74 @@ export default function ModalPausaQuirurgicaOms({
                         >
                           Confirmar Verificación Visual Manual
                         </button>
+                      </div>
+                    )}
+
+                    {/* CASO E: Serie Duplicada (Bloqueo Crítico) */}
+                    {resultadoValidacion.estado_validacion === 'SERIE_DUPLICADA' && (
+                      <div className="p-3.5 bg-red-500/15 border-2 border-red-600 rounded-xl text-xs space-y-2">
+                        <div className="flex items-center gap-2 text-red-700 dark:text-red-300 font-extrabold">
+                          <ShieldAlert size={18} className="text-red-600" />
+                          <span>⛔ BLOQUEO CRÍTICO: NÚMERO DE SERIE DUPLICADO</span>
+                        </div>
+                        <p className="text-[11px] text-red-600 dark:text-red-300">
+                          El número de serie <b>{resultadoValidacion.escaneado?.serie}</b> ya fue registrado en otro turno quirúrgico.
+                        </p>
+                      </div>
+                    )}
+
+                    {/* CASO F: Vencimiento No Leído o Inferido sin FNC1 */}
+                    {(resultadoValidacion.estado_validacion === 'VENCIMIENTO_NO_LEIDO' ||
+                      resultadoValidacion.estado_validacion === 'INFERIDO_SIN_FNC1') && (
+                      <div className="p-3.5 bg-amber-500/10 border-2 border-amber-500/50 rounded-xl text-xs space-y-2.5">
+                        <div className="flex items-center gap-1.5 text-amber-800 dark:text-amber-300 font-extrabold">
+                          <AlertTriangle size={16} />
+                          <span>
+                            {resultadoValidacion.estado_validacion === 'VENCIMIENTO_NO_LEIDO'
+                              ? 'Fecha de vencimiento no leída'
+                              : 'Fecha de vencimiento inferida sin separador FNC1'}
+                          </span>
+                        </div>
+                        <ul className="text-[11px] text-amber-900 dark:text-amber-200 list-disc pl-4 space-y-0.5">
+                          {resultadoValidacion.discrepancias?.map((d: string, i: number) => (
+                            <li key={i}>{d}</li>
+                          ))}
+                        </ul>
+                        {Array.isArray(resultadoValidacion.raw_scans) && resultadoValidacion.raw_scans.length > 0 && (
+                          <div className="p-2 rounded-lg bg-[var(--card)] border border-amber-500/30 font-mono text-[10px] space-y-0.5 text-[var(--secondary)]">
+                            {resultadoValidacion.raw_scans.map((s: string, i: number) => (
+                              <div key={i}>Barra {i + 1}: {s}</div>
+                            ))}
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAutorizadoPorCirujano(true)
+                            setJustificacionCambio(
+                              `Confirmación manual de vencimiento (${resultadoValidacion.estado_validacion}).`
+                            )
+                            setCheckLio(true)
+                          }}
+                          className="py-1.5 px-3 bg-amber-600 text-white rounded-lg text-xs font-bold hover:bg-amber-700 transition"
+                        >
+                          Confirmo manualmente serie y vencimiento en caja
+                        </button>
+                      </div>
+                    )}
+
+                    {/* CASO G: Lente bloqueado en catálogo maestro (DESCARTADO / PENDIENTE_*) */}
+                    {['DESCARTADO', 'PENDIENTE_REVISION', 'PENDIENTE_DATOS_CLINICOS'].includes(
+                      resultadoValidacion.estado_validacion
+                    ) && (
+                      <div className="p-3.5 bg-red-500/15 border-2 border-red-600 rounded-xl text-xs space-y-2">
+                        <div className="flex items-center gap-2 text-red-700 dark:text-red-300 font-extrabold">
+                          <ShieldAlert size={18} className="text-red-600" />
+                          <span>⛔ LENTE BLOQUEADO EN CATÁLOGO ({resultadoValidacion.estado_validacion})</span>
+                        </div>
+                        <p className="text-[11px] text-red-600 dark:text-red-300">
+                          Completá la revisión o los datos clínicos en Ajustes → Catálogo Maestro antes de usar este lente en quirófano.
+                        </p>
                       </div>
                     )}
                   </div>

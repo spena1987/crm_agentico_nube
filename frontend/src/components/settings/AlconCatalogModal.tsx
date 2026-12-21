@@ -35,6 +35,7 @@ import { BACKEND_URL } from '@/lib/api'
 import QRCode from 'qrcode'
 import jsPDF from 'jspdf'
 import { procesarLecturaCodigo } from '@/lib/gs1Parser'
+import GeclisaCatalogImportPanel from '@/components/settings/GeclisaCatalogImportPanel'
 
 export interface ItemCatalogoMaestro {
   id?: string
@@ -67,9 +68,12 @@ interface AlconCatalogModalProps {
 
 const MARCAS_DISPONIBLES = [
   'Alcon',
+  'Rayner',
+  'Hanita',
+  'Start',
+  'Staar Surgical',
   'Johnson & Johnson',
   'Zeiss',
-  'Rayner',
   'Bausch & Lomb',
   'Hoya',
   'BVI / PhysIOL',
@@ -127,6 +131,9 @@ export default function AlconCatalogModal({ abierto, onCerrar }: AlconCatalogMod
 
   // Sincronización Masiva con Geclisa
   const [sincronizandoGeclisa, setSincronizandoGeclisa] = useState<boolean>(false)
+
+  // Pestaña activa del modal (Catálogo Activo / Importar por Categoría Geclisa / Cola de Revisión)
+  const [pestanaActiva, setPestanaActiva] = useState<'catalogo' | 'importar' | 'revision'>('catalogo')
 
   // Ítem seleccionado para ver QR & Generar Stickers PDF
   const [itemSeleccionado, setItemSeleccionado] = useState<ItemCatalogoMaestro | null>(null)
@@ -619,7 +626,7 @@ export default function AlconCatalogModal({ abierto, onCerrar }: AlconCatalogMod
                 </span>
               </div>
               <p className="text-xs text-[var(--secondary)] mt-0.5">
-                Alta, baja y modificación de lentes (Alcon, J&J, Zeiss, Rayner) e insumos con códigos GTIN, stickers y sincronización Geclisa.
+                Alta, baja y modificación de lentes (Alcon, Rayner, Hanita, Start, J&J, Zeiss) e insumos con códigos GTIN, stickers e importación por categoría desde Geclisa.
               </p>
             </div>
           </div>
@@ -657,6 +664,28 @@ export default function AlconCatalogModal({ abierto, onCerrar }: AlconCatalogMod
           </div>
         </div>
 
+        {/* PESTAÑAS DEL CATÁLOGO MULTIMARCA */}
+        <div className="px-4 md:px-6 pt-2.5 border-b border-[var(--border)] flex items-center gap-1.5 bg-[var(--card)]">
+          {([
+            ['catalogo', 'Catálogo Activo'],
+            ['importar', 'Importar Geclisa (por categoría)'],
+            ['revision', 'Cola de Revisión']
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setPestanaActiva(key)}
+              className={`px-3.5 py-2 text-xs font-bold rounded-t-xl border-b-2 transition cursor-pointer ${
+                pestanaActiva === key
+                  ? 'border-blue-600 text-blue-600 dark:text-blue-400 bg-blue-500/5'
+                  : 'border-transparent text-[var(--secondary)] hover:text-[var(--foreground)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
         {/* ALERTA DE MENSAJE DE ÉXITO */}
         {mensajeExito && (
           <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border-b border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs font-bold flex items-center gap-2 animate-fade-in">
@@ -665,6 +694,16 @@ export default function AlconCatalogModal({ abierto, onCerrar }: AlconCatalogMod
           </div>
         )}
 
+        {pestanaActiva !== 'catalogo' ? (
+          <GeclisaCatalogImportPanel
+            modo={pestanaActiva}
+            onMostrarToast={mostrarToast}
+            onCatalogoActualizado={() => {
+              fetchCatalogo()
+            }}
+          />
+        ) : (
+        <>
         {/* BARRA DE BÚSQUEDA Y FILTROS */}
         <div className="p-4 md:px-6 border-b border-[var(--border)] flex flex-col sm:flex-row items-center justify-between gap-3 bg-[var(--card)]">
           <div className="relative flex-1 w-full">
@@ -925,6 +964,8 @@ export default function AlconCatalogModal({ abierto, onCerrar }: AlconCatalogMod
             </button>
           </div>
         </div>
+        </>
+        )}
       </div>
 
       {/* ==================================================================== */}
