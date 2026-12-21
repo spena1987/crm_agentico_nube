@@ -129,22 +129,10 @@ export function PermissionsProvider({ children }: { children: React.ReactNode })
         } else {
           setPermissions([])
         }
-      } else if (!profileRef.current) {
-        // Fallback superadmin inicial
-        setProfile({
-          id: userId,
-          email: user?.email || '',
-          nombre_completo: user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'Administrador',
-          rol_id: 'a0000000-0000-0000-0000-000000000001',
-          activo: true,
-          roles: {
-            id: 'a0000000-0000-0000-0000-000000000001',
-            codigo: 'admin',
-            nombre: 'Administrador General',
-            es_sistema: true,
-            landing_page: '/'
-          }
-        })
+      } else {
+        // Sin perfil válido en usuarios_perfil: no otorgar privilegios por defecto
+        setProfile(null)
+        setPermissions([])
       }
 
       prevUserIdRef.current = userId
@@ -160,7 +148,10 @@ export function PermissionsProvider({ children }: { children: React.ReactNode })
   useEffect(() => {
     const isNewUser = userId !== prevUserIdRef.current
     if (isNewUser) {
-      // Cambio real de usuario o primer arranque: carga completa
+      // Cambio real de usuario o primer arranque: limpiar perfil previo antes de cargar el nuevo
+      setProfile(null)
+      setPermissions([])
+      profileRef.current = null
       loadPermissions(false)
     } else {
       // Re-render o foco de ventana con el mismo usuario: revalidación silenciosa en background

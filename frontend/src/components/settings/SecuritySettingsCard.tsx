@@ -197,6 +197,7 @@ export default function SecuritySettingsCard() {
               <option value={30}>30 minutos</option>
               <option value={45}>45 minutos</option>
               <option value={60}>60 minutos (1 hora)</option>
+              <option value={720}>12 horas (turno completo)</option>
             </select>
           </div>
 
@@ -228,7 +229,13 @@ export default function SecuritySettingsCard() {
           <div className="space-y-1 text-xs text-blue-900 dark:text-blue-200">
             <p className="font-bold">¿Cómo protege esto a la clínica?</p>
             <p className="text-[11px] text-blue-700 dark:text-blue-300 leading-relaxed">
-              Si un médico u operador deja su computadora encendida al salir a atender una emergencia o finalizar su turno, el sistema cerrará la sesión tras <strong>{inactividadMinutos} minutos</strong> de inactividad, evitando que pacientes o personas ajenas puedan visualizar información médica confidencial.
+              Si un médico u operador deja su computadora encendida al salir a atender una emergencia o finalizar su turno, el sistema cerrará la sesión tras{' '}
+              <strong>
+                {inactividadMinutos >= 60 && inactividadMinutos % 60 === 0
+                  ? `${inactividadMinutos / 60} ${inactividadMinutos === 60 ? 'hora' : 'horas'}`
+                  : `${inactividadMinutos} minutos`}
+              </strong>{' '}
+              de inactividad, incluso si cerró y volvió a abrir el navegador.
             </p>
           </div>
         </div>

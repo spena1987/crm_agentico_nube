@@ -10,6 +10,38 @@ interface SecurityConfig {
   inactividad_habilitada: boolean
 }
 
+const LAST_ACTIVITY_KEY = 'crm_last_activity_at'
+
+function readStoredLastActivity(): number | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(LAST_ACTIVITY_KEY)
+    if (!raw) return null
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredLastActivity(timestamp: number): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(LAST_ACTIVITY_KEY, String(timestamp))
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearStoredLastActivity(): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.removeItem(LAST_ACTIVITY_KEY)
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function useIdleTimeout() {
   const { user, signOut } = useAuth()
   const router = useRouter()
@@ -17,8 +49,9 @@ export function useIdleTimeout() {
   const [config, setConfig] = useState<SecurityConfig>({
     inactividad_minutos: 20,
     aviso_segundos: 60,
-    inactividad_habilitada: true,
+    inactividad_habilitada: false,
   })
+  const [configLoaded, setConfigLoaded] = useState(false)
 
   const [showWarning, setShowWarning] = useState(false)
   const [remainingSeconds, setRemainingSeconds] = useState(60)
@@ -39,11 +72,13 @@ export function useIdleTimeout() {
         setConfig({
           inactividad_minutos: Number(data.config.inactividad_minutos ?? 20),
           aviso_segundos: Number(data.config.aviso_segundos ?? 60),
-          inactividad_habilitada: Boolean(data.config.inactividad_habilitada ?? true),
+          inactividad_habilitada: Boolean(data.config.inactividad_habilitada ?? false),
         })
       }
     } catch (err) {
       console.error('Error cargando configuración de seguridad:', err)
+    } finally {
+      setConfigLoaded(true)
     }
   }, [])
 
@@ -53,9 +88,10 @@ export function useIdleTimeout() {
 
   // 2. Manejar cierre de sesión por inactividad
   const handlePerformLogout = useCallback(async () => {
-    // Limpiar temporizadores
+    // Limpiar temporizadores y marca de actividad persistida
     if (warningTimerRef.current) clearTimeout(warningTimerRef.current)
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current)
+    clearStoredLastActivity()
     setShowWarning(false)
 
     try {
@@ -91,10 +127,12 @@ export function useIdleTimeout() {
 
   // 4. Reiniciar ciclo de inactividad (reset timers)
   const resetTimer = useCallback(
-    (syncWithOtherTabs = true) => {
+    (syncWithOtherTabs = true, activityTimestamp?: number) => {
       if (!config.inactividad_habilitada || !user) return
 
-      lastActivityRef.current = Date.now()
+      const now = activityTimestamp ?? Date.now()
+      lastActivityRef.current = now
+      writeStoredLastActivity(now)
 
       // Si el modal estaba abierto, cerrarlo y limpiar el intervalo
       setShowWarning(false)
@@ -110,7 +148,8 @@ export function useIdleTimeout() {
       // Tiempo antes de mostrar la advertencia = (inactividad_minutos * 60 - aviso_segundos) * 1000
       const totalIdleMs = config.inactividad_minutos * 60 * 1000
       const warningMs = config.aviso_segundos * 1000
-      const timeBeforeWarning = Math.max(5000, totalIdleMs - warningMs)
+      const elapsedMs = Math.max(0, Date.now() - now)
+      const timeBeforeWarning = Math.max(5000, totalIdleMs - warningMs - elapsedMs)
 
       warningTimerRef.current = setTimeout(() => {
         startWarningCountdown()
@@ -118,7 +157,7 @@ export function useIdleTimeout() {
 
       // Notificar a otras pestañas mediante BroadcastChannel
       if (syncWithOtherTabs && broadcastChannelRef.current) {
-        broadcastChannelRef.current.postMessage({ type: 'ACTIVITY_PING', timestamp: Date.now() })
+        broadcastChannelRef.current.postMessage({ type: 'ACTIVITY_PING', timestamp: now })
       }
     },
     [config, user, startWarningCountdown]
@@ -126,10 +165,18 @@ export function useIdleTimeout() {
 
   // 5. Inicializar listeners de actividad y canales de sincronización
   useEffect(() => {
-    if (!user || !config.inactividad_habilitada) {
+    if (!user || !configLoaded || !config.inactividad_habilitada) {
       if (warningTimerRef.current) clearTimeout(warningTimerRef.current)
       if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current)
       setShowWarning(false)
+      return
+    }
+
+    const totalMaxIdleMs = config.inactividad_minutos * 60 * 1000
+    const storedLastActivity = readStoredLastActivity()
+    if (storedLastActivity !== null && Date.now() - storedLastActivity >= totalMaxIdleMs) {
+      // Al abrir Chrome o volver a la pestaña tras haber superado el límite, cerrar sesión de inmediato
+      handlePerformLogout()
       return
     }
 
@@ -139,7 +186,7 @@ export function useIdleTimeout() {
       broadcastChannelRef.current.onmessage = (event) => {
         if (event.data?.type === 'ACTIVITY_PING') {
           // Actividad registrada en otra pestaña, resetear localmente sin volver a emitir ping
-          resetTimer(false)
+          resetTimer(false, Number(event.data.timestamp) || Date.now())
         }
       }
 
@@ -152,8 +199,8 @@ export function useIdleTimeout() {
       }
     }
 
-    // Iniciar temporizador
-    resetTimer(false)
+    // Iniciar temporizador preservando la marca de actividad almacenada si aún no venció
+    resetTimer(false, storedLastActivity ?? Date.now())
 
     // Eventos a escuchar para detectar actividad humana con throttle de 1s
     let lastThrottle = 0
@@ -161,7 +208,7 @@ export function useIdleTimeout() {
       const now = Date.now()
       if (now - lastThrottle > 1000) {
         lastThrottle = now
-        resetTimer(true)
+        resetTimer(true, now)
       }
     }
 
@@ -171,13 +218,13 @@ export function useIdleTimeout() {
     // Al volver a enfocar la ventana / pestaña
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        const elapsedSinceLastActivity = Date.now() - lastActivityRef.current
-        const totalMaxIdleMs = config.inactividad_minutos * 60 * 1000
+        const latestActivity = Math.max(lastActivityRef.current, readStoredLastActivity() ?? 0)
+        const elapsedSinceLastActivity = Date.now() - latestActivity
 
         if (elapsedSinceLastActivity >= totalMaxIdleMs) {
           handlePerformLogout()
         } else {
-          resetTimer(true)
+          resetTimer(false, latestActivity)
         }
       }
     }
@@ -199,7 +246,7 @@ export function useIdleTimeout() {
         configChannelRef.current = null
       }
     }
-  }, [user, config, resetTimer, fetchConfig, handlePerformLogout])
+  }, [user, config, configLoaded, resetTimer, fetchConfig, handlePerformLogout])
 
   return {
     showWarning,

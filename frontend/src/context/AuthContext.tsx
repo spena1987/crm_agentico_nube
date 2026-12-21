@@ -50,6 +50,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (_event === 'SIGNED_OUT') {
           try {
             sessionStorage.removeItem('crm_pipeline_session_v1')
+            localStorage.removeItem('crm_last_activity_at')
+          } catch (_) {}
+        } else if (_event === 'SIGNED_IN') {
+          try {
+            localStorage.setItem('crm_last_activity_at', String(Date.now()))
           } catch (_) {}
         }
       }
@@ -107,6 +112,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       try {
         sessionStorage.removeItem('crm_pipeline_session_v1')
+        localStorage.removeItem('crm_last_activity_at')
       } catch (_) {}
       await supabase.auth.signOut()
     } catch (error) {
