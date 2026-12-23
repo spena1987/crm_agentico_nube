@@ -1640,40 +1640,6 @@ export default function ModalHistoriaClinica({
                     dni: paciente.dni,
                     geclisa_ficha_id: paciente.geclisa_ficha_id
                   }}
-                  onApplyDraftToConsulta={
-                    consultaActiva
-                      ? ({ evolution, conclusions }) => {
-                          const existingObs = consultaActiva.observaciones_consulta || ''
-                          const mergedObs = evolution
-                            ? existingObs
-                              ? `${existingObs}\n\n${evolution}`
-                              : evolution
-                            : existingObs
-                          const existingDx = consultaActiva.conducta?.dx_presuntivo || ''
-                          const mergedDx = conclusions
-                            ? existingDx
-                              ? `${existingDx}\n${conclusions}`
-                              : conclusions
-                            : existingDx
-                          const nextCuadros = Array.from(
-                            new Set<CuadroKey>([
-                              ...(consultaActiva.cuadros_activos || []),
-                              ...(evolution ? (['motivo_observaciones'] as CuadroKey[]) : []),
-                              ...(conclusions ? (['conducta'] as CuadroKey[]) : [])
-                            ])
-                          )
-                          handleUpdateConsultaActiva({
-                            observaciones_consulta: mergedObs,
-                            conducta: {
-                              ...(consultaActiva.conducta || {}),
-                              dx_presuntivo: mergedDx
-                            },
-                            cuadros_activos: nextCuadros
-                          })
-                          setActiveTab('evolucion')
-                        }
-                      : undefined
-                  }
                 />
               )}
             </>
