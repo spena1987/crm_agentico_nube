@@ -14,7 +14,8 @@ import {
   MessageSquare,
   Lock,
   AlertTriangle,
-  PenTool
+  PenTool,
+  Scissors
 } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
@@ -29,6 +30,7 @@ import TabRecetasMedicamentos from './historia-clinica/tabs/TabRecetasMedicament
 import TabIndicaciones from './historia-clinica/tabs/TabIndicaciones'
 import TabPedidosEstudios from './historia-clinica/tabs/TabPedidosEstudios'
 import TabConversacionHCE from './historia-clinica/tabs/TabConversacionHCE'
+import TabQuirofanoHCE from './historia-clinica/tabs/TabQuirofanoHCE'
 import TabGeclisaLegado from './historia-clinica/tabs/TabGeclisaLegado'
 import { buildFallbackHceConfig, cuadrosConDatosNoVacios } from './historia-clinica/catalogos'
 import ModalTicketOCR from './historia-clinica/ocr/ModalTicketOCR'
@@ -49,7 +51,8 @@ import {
   PedidoEstudios,
   HceConfigMap,
   CuadroKey,
-  EstudiosConfigEfectiva
+  EstudiosConfigEfectiva,
+  CirugiaCompletadaHce
 } from './historia-clinica/types'
 
 const generateUUID = (): string => {
@@ -70,6 +73,7 @@ type TabTipo =
   | 'recetas_farmacos' 
   | 'indicaciones' 
   | 'pedidos_estudios' 
+  | 'quirofano'
   | 'conversacion'
   | 'geclisa'
 
@@ -115,10 +119,14 @@ export default function ModalHistoriaClinica({
   const [modalSesionGeclisaOpen, setModalSesionGeclisaOpen] = useState(false)
   const [hceConfig, setHceConfig] = useState<HceConfigMap>(() => buildFallbackHceConfig())
   const [estudiosConfig, setEstudiosConfig] = useState<EstudiosConfigEfectiva | null>(null)
+  const [cirugiasCompletadas, setCirugiasCompletadas] = useState<CirugiaCompletadaHce[]>([])
 
   const [cargando, setCargando] = useState<boolean>(true)
   const [guardando, setGuardando] = useState<boolean>(false)
   const [ultimoGuardado, setUltimoGuardado] = useState<string | null>(null)
+  const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null)
+  const [geclisaWarning, setGeclisaWarning] = useState<string | null>(null)
+  const updatedAtByIdRef = useRef<Record<string, string>>({})
   const [sincronizandoGeclisa, setSincronizandoGeclisa] = useState<boolean>(false)
   const [firmandoConsulta, setFirmandoConsulta] = useState<boolean>(false)
   const [actualizandoGracia, setActualizandoGracia] = useState<boolean>(false)
@@ -165,6 +173,7 @@ export default function ModalHistoriaClinica({
       setRecetasAnteojos([])
       setRecetasFarmacos([])
       setPedidosEstudios([])
+      setCirugiasCompletadas([])
       setActiveTab('evolucion')
       setUltimoGuardado(null)
     }
@@ -301,6 +310,19 @@ export default function ModalHistoriaClinica({
       } catch {
         setSesionGeclisa(null)
       }
+      try {
+        const qRes = await fetch(`${BACKEND_URL}/api/oftalmo/pacientes/${pacienteId}/quirofano`, {
+          headers: await getAuthHeaders()
+        })
+        if (qRes.ok) {
+          const qData = await qRes.json()
+          setCirugiasCompletadas(qData?.cirugias_completadas || [])
+        } else {
+          setCirugiasCompletadas([])
+        }
+      } catch {
+        setCirugiasCompletadas([])
+      }
 
       setUltimoGuardado(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
     } catch (err: any) {
@@ -365,11 +387,20 @@ export default function ModalHistoriaClinica({
           })
 
           let consOk = true
+          let saveErrDetail: string | null = null
+          if (!resAntecedentes.ok) {
+            const errAnt = await resAntecedentes.json().catch(() => ({}))
+            saveErrDetail = errAnt?.detail || errAnt?.error || `Error guardando antecedentes (HTTP ${resAntecedentes.status})`
+          }
           if (currentConsulta && !isConsultaInmutable) {
+            const knownUpdatedAt = updatedAtByIdRef.current[currentConsulta.id] || currentConsulta.updated_at
+            const payloadConsulta = knownUpdatedAt
+              ? { ...currentConsulta, expected_updated_at: knownUpdatedAt }
+              : currentConsulta
             const resCons = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/consultas`, {
               method: 'POST',
               headers: authHeaders,
-              body: JSON.stringify(currentConsulta)
+              body: JSON.stringify(payloadConsulta)
             })
             consOk = resCons.ok
             if (resCons.status === 403) {
@@ -379,38 +410,38 @@ export default function ModalHistoriaClinica({
             if (resCons.ok) {
               const raw = await resCons.json()
               const saved = raw?.consulta || raw
-              if (saved?.id && saved.id !== currentConsulta.id) {
-                setConsultas(prev => prev.map(c => c.id === currentConsulta.id ? { ...c, id: saved.id } : c))
-                setConsultaActivaId(prev => prev === currentConsulta.id ? saved.id : prev)
+              if (saved?.id) {
+                if (saved.updated_at) {
+                  updatedAtByIdRef.current[saved.id] = saved.updated_at
+                }
+                setConsultas(prev => prev.map(c =>
+                  c.id === currentConsulta.id
+                    ? { ...c, id: saved.id, ...(saved.updated_at ? { updated_at: saved.updated_at } : {}) }
+                    : c
+                ))
+                if (saved.id !== currentConsulta.id) {
+                  setConsultaActivaId(prev => prev === currentConsulta.id ? saved.id : prev)
+                }
               }
+            } else if (resCons.status !== 403) {
+              const errCons = await resCons.json().catch(() => ({}))
+              saveErrDetail = errCons?.detail || errCons?.error || `Error guardando evolución (HTTP ${resCons.status})`
             }
           }
           if (resAntecedentes.ok && consOk) {
             guardadoBackend = true
+            setSaveErrorMsg(null)
+            setUltimoGuardado(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
+          } else {
+            setSaveErrorMsg(saveErrDetail || 'No se pudieron guardar los cambios en el servidor.')
           }
-        } catch (backendSaveErr) {
-          console.warn('Backend API no disponible para guardado, usando Supabase directo:', backendSaveErr)
+        } catch (backendSaveErr: any) {
+          console.error('Error en auto-guardado contra backend:', backendSaveErr)
+          setSaveErrorMsg(backendSaveErr?.message || 'Error de conexión al guardar la evolución.')
         }
-
-        if (!guardadoBackend) {
-          // Fallback directo a Supabase
-          await (supabase as any).from('historias_clinicas_oftalmo').upsert({
-            paciente_id: paciente.id,
-            antecedentes_oculares: newHistoria.antecedentes_oculares || [],
-            antecedentes_generales: newHistoria.antecedentes_generales || [],
-            medicacion_habitual: newHistoria.medicacion_habitual || [],
-            medicacion_otra: newHistoria.medicacion_otra || '',
-            alergias: newHistoria.alergias || ''
-          }, { onConflict: 'paciente_id' })
-
-          if (currentConsulta && !isConsultaInmutable && !blockedByGrace) {
-            await (supabase as any).from('consultas_oftalmo').upsert(currentConsulta)
-          }
-        }
-
-        setUltimoGuardado(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
-      } catch (err) {
+      } catch (err: any) {
         console.error('Error en auto-guardado:', err)
+        setSaveErrorMsg(err?.message || 'Error inesperado al guardar la evolución.')
       } finally {
         setGuardando(false)
       }
@@ -530,12 +561,21 @@ export default function ModalHistoriaClinica({
       biomicroscopia: { modo: 'ao', od: '', oi: '' },
       fondo_ojo: { modo: 'ao', od: '', oi: '' },
       conducta: { modo_plan: 'ao', explico: [], valores_pasar: [] },
-      datos_postop: tipo === 'postop' ? {
-        fecha_cx: hoy,
-        ojo: 'OD',
-        cx_realizada: 'Facoemulsificacion + LIO',
-        complicaciones: []
-      } : undefined
+      datos_postop: tipo === 'postop' ? (
+        cirugiasCompletadas.length > 0
+          ? {
+              fecha_cx: cirugiasCompletadas[0].fecha_cx || '',
+              ojo: (cirugiasCompletadas[0].ojo as 'OD' | 'OI' | 'AO') || 'OD',
+              cx_realizada: cirugiasCompletadas[0].cx_realizada || '',
+              complicaciones: []
+            }
+          : {
+              fecha_cx: hoy,
+              ojo: 'OD',
+              cx_realizada: 'Facoemulsificacion + LIO',
+              complicaciones: []
+            }
+      ) : undefined
     }
 
     try {
@@ -656,7 +696,14 @@ export default function ModalHistoriaClinica({
           }
           return c
         }))
-        alert(data.mensaje || `Evolución inyectada en la Historia Clínica nativa de Geclisa con éxito (hcId: ${assignedHcId}).`)
+        if (data.duplicado_en_geclisa || data.warning) {
+          const warnText = data.warning || `Evolución creada (#${assignedHcId}), revise posible duplicado (#${data.old_geclisa_hc_id || 'previo'}) en Geclisa.`
+          setGeclisaWarning(warnText)
+          alert(`Atención: ${warnText}`)
+        } else {
+          setGeclisaWarning(null)
+          alert(data.mensaje || `Evolución inyectada en la Historia Clínica nativa de Geclisa con éxito (hcId: ${assignedHcId}).`)
+        }
       } else {
         const errMsg = data.detail || data.error || data.motivo || 'Fallo desconocido al sincronizar con Geclisa'
         alert(`Error al sincronizar con Geclisa: ${errMsg}`)
@@ -768,7 +815,14 @@ export default function ModalHistoriaClinica({
               }
             : c
         ))
-        alert(data.mensaje || 'Evolución actualizada y sincronizada en Geclisa con éxito.')
+        if (data.duplicado_en_geclisa || data.warning) {
+          const warnText = data.warning || `Evolución creada (#${assignedHcId}), revise posible duplicado (#${data.old_geclisa_hc_id || 'previo'}) en Geclisa.`
+          setGeclisaWarning(warnText)
+          alert(`Atención: ${warnText}`)
+        } else {
+          setGeclisaWarning(null)
+          alert(data.mensaje || 'Evolución actualizada y sincronizada en Geclisa con éxito.')
+        }
       } else {
         const errMsg = data.detail || data.error || data.motivo || 'Error al sincronizar con Geclisa'
         alert(`Evolución guardada en el CRM, pero falló la inyección en Geclisa: ${errMsg}`)
@@ -1257,6 +1311,18 @@ export default function ModalHistoriaClinica({
         )}
 
         {/* Cinta de pestañas destacada con relieve físico de archivador clínico (Sin barras de scroll) */}
+        {saveErrorMsg && (
+          <div className="bg-red-50 border-b border-red-200 px-4 py-1.5 flex items-center justify-between text-xs font-semibold text-red-700 flex-shrink-0">
+            <span>Error al guardar evolución: {saveErrorMsg}</span>
+            <button type="button" onClick={() => setSaveErrorMsg(null)} className="underline ml-3">Cerrar</button>
+          </div>
+        )}
+        {geclisaWarning && (
+          <div className="bg-amber-50 border-b border-amber-300 px-4 py-2 flex items-center justify-between text-xs font-semibold text-amber-900 flex-shrink-0">
+            <span>Advertencia Geclisa: {geclisaWarning}</span>
+            <button type="button" onClick={() => setGeclisaWarning(null)} className="underline ml-3">Entendido</button>
+          </div>
+        )}
         <div className="bg-[#dbe7ed] border-b-2 border-[#b8cdd6] px-2.5 pt-1.5 pb-0 flex items-end justify-between flex-shrink-0 z-20 overflow-hidden">
           <div className="flex items-end gap-1 text-xs font-bold flex-wrap sm:flex-nowrap">
             <button
@@ -1334,12 +1400,25 @@ export default function ModalHistoriaClinica({
               onClick={() => setActiveTab('pedidos_estudios')}
               className={`transition-all flex items-center gap-1.5 whitespace-nowrap rounded-t-lg text-xs ${
                 activeTab === 'pedidos_estudios'
-                  ? 'bg-white text-[#0e7c86] border-t-[3px] border-l border-r border-t-[#0e7c86] border-l-[#b8cdd6] border-r-[#b8cdd6] font-black px-3 py-1.5 -mb-[2px] shadow-xs z-10'
-                  : 'bg-[#cad9e2] hover:bg-white/70 text-[#4d6675] hover:text-[#16323f] border-t border-l border-r border-transparent hover:border-[#b8cdd6] px-2.5 py-1.5 font-bold mb-0'
+                  ? 'bg-white text-[#0e7c86] border-t-[3px] border-l border-r border-t-[#0e7c86] border-l-[#b8cdd6] border-r-[#b8cdd6] font-black px-2.5 py-1.5 -mb-[2px] shadow-xs z-10'
+                  : 'bg-[#cad9e2] hover:bg-white/70 text-[#4d6675] hover:text-[#16323f] border-t border-l border-r border-transparent hover:border-[#b8cdd6] px-2 py-1.5 font-bold mb-0'
               }`}
             >
               <ClipboardList className="w-3.5 h-3.5" />
-              Pedidos Estudios
+              Pedidos
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('quirofano')}
+              className={`transition-all flex items-center gap-1.5 whitespace-nowrap rounded-t-lg text-xs ${
+                activeTab === 'quirofano'
+                  ? 'bg-white text-[#0e7c86] border-t-[3px] border-l border-r border-t-[#0e7c86] border-l-[#b8cdd6] border-r-[#b8cdd6] font-black px-2.5 py-1.5 -mb-[2px] shadow-xs z-10'
+                  : 'bg-[#cad9e2] hover:bg-white/70 text-[#4d6675] hover:text-[#16323f] border-t border-l border-r border-transparent hover:border-[#b8cdd6] px-2 py-1.5 font-bold mb-0'
+              }`}
+            >
+              <Scissors className="w-3.5 h-3.5" />
+              Quirófano
             </button>
 
             <button
@@ -1443,6 +1522,7 @@ export default function ModalHistoriaClinica({
                   actualizandoGracia={actualizandoGracia}
                   creandoConsulta={creandoConsulta}
                   onAgregarEnmienda={handleAgregarEnmienda}
+                  cirugiasCompletadas={cirugiasCompletadas}
                 />
               )}
 
@@ -1537,6 +1617,13 @@ export default function ModalHistoriaClinica({
                 />
               )}
 
+              {activeTab === 'quirofano' && pacienteData && (
+                <TabQuirofanoHCE
+                  paciente={pacienteData}
+                  onDataLoaded={setCirugiasCompletadas}
+                />
+              )}
+
               {activeTab === 'conversacion' && (
                 <TabConversacionHCE
                   paciente={pacienteData}
@@ -1553,6 +1640,40 @@ export default function ModalHistoriaClinica({
                     dni: paciente.dni,
                     geclisa_ficha_id: paciente.geclisa_ficha_id
                   }}
+                  onApplyDraftToConsulta={
+                    consultaActiva
+                      ? ({ evolution, conclusions }) => {
+                          const existingObs = consultaActiva.observaciones_consulta || ''
+                          const mergedObs = evolution
+                            ? existingObs
+                              ? `${existingObs}\n\n${evolution}`
+                              : evolution
+                            : existingObs
+                          const existingDx = consultaActiva.conducta?.dx_presuntivo || ''
+                          const mergedDx = conclusions
+                            ? existingDx
+                              ? `${existingDx}\n${conclusions}`
+                              : conclusions
+                            : existingDx
+                          const nextCuadros = Array.from(
+                            new Set<CuadroKey>([
+                              ...(consultaActiva.cuadros_activos || []),
+                              ...(evolution ? (['motivo_observaciones'] as CuadroKey[]) : []),
+                              ...(conclusions ? (['conducta'] as CuadroKey[]) : [])
+                            ])
+                          )
+                          handleUpdateConsultaActiva({
+                            observaciones_consulta: mergedObs,
+                            conducta: {
+                              ...(consultaActiva.conducta || {}),
+                              dx_presuntivo: mergedDx
+                            },
+                            cuadros_activos: nextCuadros
+                          })
+                          setActiveTab('evolucion')
+                        }
+                      : undefined
+                  }
                 />
               )}
             </>
