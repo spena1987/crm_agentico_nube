@@ -419,10 +419,15 @@ def obtener_turnos_por_dia(
                         combined.append(item)
         combined.sort(key=lambda x: str((x or {}).get("hsIni") or (x or {}).get("hora") or "99:99"))
 
-        # Enriquecer con turFechaAtendido / turHoraAtendido cuando haya turnos finalizados
+        # Enriquecer con turFechaAtendido / turHoraAtendido cuando haya turnos finalizados (con caché Redis L2)
         if any(isinstance(t, dict) and t.get("atendido") is True for t in combined):
             try:
-                agenda_det = geclisa_client.obtener_agenda_prestador(target_pre_id, fecha_key)
+                agenda_cache_key = f"mp:turnos:{target_pre_id}:agenda_det:{fecha_key}"
+                agenda_det = _redis_get_json(agenda_cache_key)
+                if agenda_det is None:
+                    agenda_det = geclisa_client.obtener_agenda_prestador(target_pre_id, fecha_key)
+                    if isinstance(agenda_det, list):
+                        _redis_set_json(agenda_cache_key, agenda_det, _TURNOS_CACHE_TTL)
                 by_tid = {
                     int(a["turno_id"]): (a.get("detalle_geclisa") or {})
                     for a in (agenda_det if isinstance(agenda_det, list) else [])
