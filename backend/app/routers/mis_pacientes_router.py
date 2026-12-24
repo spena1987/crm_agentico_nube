@@ -649,3 +649,70 @@ def validar_apertura_hc(
         turno_id=body.turno_id,
         me_id=me_id,
     )
+
+
+def _parse_iso_calendar_date(value: Any) -> Optional[Any]:
+    from datetime import date as _date
+
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip().split("T")[0].split(" ")[0]
+    try:
+        return _date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+@router.get("/turno/{turno_id}/detalle")
+def obtener_detalle_turno(
+    turno_id: int,
+    ctx: Tuple[PhysicianContext, str] = Depends(_require_physician_geclisa_session),
+):
+    physician, token = ctx
+
+    data = _execute_geclisa(
+        physician,
+        "detalle_turno",
+        f"/api/Turnos/{turno_id}",
+        lambda: geclisa_client.get_turno_detalle(turno_id, token_override=token),
+        turno_id=turno_id,
+    )
+    if not isinstance(data, dict):
+        return {
+            "turno_id": turno_id,
+            "fecha_turno": None,
+            "fecha_otorgado": None,
+            "dias_anticipacion": None,
+            "nro_afiliado": None,
+            "edad": None,
+            "genero": None,
+            "telefono": None,
+            "correo": None,
+            "observaciones": None,
+        }
+
+    raw_pre_id = data.get("preId")
+    if raw_pre_id is not None and int(raw_pre_id) > 0 and int(raw_pre_id) != physician.geclisa_pre_id:
+        raise HTTPException(
+            status_code=403,
+            detail="No tenés permiso para ver turnos de otro prestador.",
+        )
+
+    fecha_turno = data.get("turFecha")
+    fecha_otorgado = data.get("turFechaSol") or data.get("fecAlta")
+    d_turno = _parse_iso_calendar_date(fecha_turno)
+    d_otorgado = _parse_iso_calendar_date(fecha_otorgado)
+    dias_anticipacion = (d_turno - d_otorgado).days if (d_turno and d_otorgado) else None
+
+    return {
+        "turno_id": turno_id,
+        "fecha_turno": fecha_turno,
+        "fecha_otorgado": fecha_otorgado,
+        "dias_anticipacion": dias_anticipacion,
+        "nro_afiliado": str(data.get("pacNroAfiliado") or "").strip() or None,
+        "edad": data.get("pacEdad") or None,
+        "genero": str(data.get("pacSexo") or "").strip() or None,
+        "telefono": str(data.get("pacCelular") or data.get("pacTelefono") or "").strip() or None,
+        "correo": str(data.get("pacEmail") or "").strip() or None,
+        "observaciones": str(data.get("turObs") or "").strip() or None,
+    }

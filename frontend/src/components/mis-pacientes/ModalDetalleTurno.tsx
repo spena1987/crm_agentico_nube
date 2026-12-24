@@ -1,8 +1,32 @@
 'use client'
 
-import React from 'react'
-import { Calendar, FileText, Phone, User, X } from 'lucide-react'
-import { TurnoMisPacientes } from '@/lib/misPacientesApi'
+import React, { useEffect, useState } from 'react'
+import { Calendar, Clock, FileText, Loader2, Phone, User, X } from 'lucide-react'
+import {
+  misPacientesApi,
+  TurnoDetalleResponse,
+  TurnoMisPacientes,
+} from '@/lib/misPacientesApi'
+
+const detalleCache = new Map<number, TurnoDetalleResponse>()
+
+function formatFechaOtorgado(raw: string | null | undefined): string {
+  if (!raw || !raw.trim()) return '—'
+  const datePart = raw.split('T')[0]
+  const [y, m, d] = datePart.split('-')
+  if (!y || !m || !d) return raw
+  const timeMatch = raw.match(/T(\d{2}:\d{2})/)
+  const timePart = timeMatch && timeMatch[1] !== '00:00' ? ` ${timeMatch[1]}` : ''
+  return `${d}/${m}/${y}${timePart}`
+}
+
+function formatDiasAnticipacion(dias: number | null | undefined): string {
+  if (dias === null || dias === undefined || Number.isNaN(dias)) return '—'
+  if (dias === 0) return 'Mismo día (0 días)'
+  if (dias === 1) return '1 día'
+  if (dias > 1) return `${dias} días`
+  return `${dias} días`
+}
 
 interface ModalDetalleTurnoProps {
   turno: TurnoMisPacientes | null
@@ -15,6 +39,45 @@ export default function ModalDetalleTurno({
   onClose,
   onAbrirHistoriaClinica,
 }: ModalDetalleTurnoProps) {
+  const turnoIdRaw = turno ? Number(turno.turnoId ?? turno.turId ?? turno.id ?? 0) : 0
+  const [detalle, setDetalle] = useState<TurnoDetalleResponse | null>(null)
+  const [loadingDetalle, setLoadingDetalle] = useState(false)
+
+  useEffect(() => {
+    if (!turno || turnoIdRaw <= 0) {
+      setDetalle(null)
+      setLoadingDetalle(false)
+      return
+    }
+    const cached = detalleCache.get(turnoIdRaw)
+    if (cached) {
+      setDetalle(cached)
+      setLoadingDetalle(false)
+      return
+    }
+
+    let cancelled = false
+    setDetalle(null)
+    setLoadingDetalle(true)
+    misPacientesApi
+      .getTurnoDetalle(turnoIdRaw)
+      .then((res) => {
+        if (cancelled) return
+        detalleCache.set(turnoIdRaw, res)
+        setDetalle(res)
+      })
+      .catch(() => {
+        if (!cancelled) setDetalle(null)
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetalle(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [turno, turnoIdRaw])
+
   if (!turno) return null
 
   const nombre = String(
@@ -30,13 +93,15 @@ export default function ModalDetalleTurno({
   const hora = String(turno.hsIni || turno.hora || turno.horaTurno || '--:--').trim()
   const financiador = String(turno.financiador || turno.obraSocial || turno.cobertura || '').trim()
   const plan = String(turno.plan || '').trim()
-  const afiliado = String(turno.nroAfiliado || '').trim()
+  const afiliado = String(turno.nroAfiliado || detalle?.nro_afiliado || '').trim()
+  const edadVal = turno.edad || detalle?.edad
+  const generoVal = String(turno.genero || detalle?.genero || '').trim()
   const prestacion = String(
     turno.nomenclador || turno.prestacion || turno.practica || turno.servicio || ''
   ).trim()
-  const telefono = String(turno.celular || turno.telefonoFijo || '').trim()
-  const correo = String(turno.correo || '').trim()
-  const obs = String(turno.observaciones || '').trim()
+  const telefono = String(turno.celular || turno.telefonoFijo || detalle?.telefono || '').trim()
+  const correo = String(turno.correo || detalle?.correo || '').trim()
+  const obs = String(turno.observaciones || detalle?.observaciones || '').trim()
   const diag = String(turno.diagnostico || '').trim()
   const fichaId = turno.fichaId ?? turno.ficId
 
@@ -79,12 +144,32 @@ export default function ModalDetalleTurno({
             <div>
               <span className="block text-[11px] font-semibold text-slate-500">Edad / Género</span>
               <span className="font-medium text-slate-900">
-                {turno.edad ? `${turno.edad} años` : '—'} {turno.genero ? `(${turno.genero})` : ''}
+                {edadVal ? `${edadVal} años` : '—'} {generoVal ? `(${generoVal})` : ''}
               </span>
             </div>
             <div>
               <span className="block text-[11px] font-semibold text-slate-500">Estado Geclisa</span>
               <span className="font-medium text-slate-900">{turno.status || '—'}</span>
+            </div>
+            <div>
+              <span className="block text-[11px] font-semibold text-slate-500">Turno otorgado el</span>
+              <span className="inline-flex items-center gap-1 font-medium text-slate-900">
+                {loadingDetalle ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin text-teal-600" />
+                    Cargando...
+                  </>
+                ) : (
+                  formatFechaOtorgado(detalle?.fecha_otorgado)
+                )}
+              </span>
+            </div>
+            <div>
+              <span className="block text-[11px] font-semibold text-slate-500">Anticipación</span>
+              <span className="inline-flex items-center gap-1 font-semibold text-teal-800">
+                <Clock className="h-3 w-3 text-teal-600" />
+                {loadingDetalle ? '—' : formatDiasAnticipacion(detalle?.dias_anticipacion)}
+              </span>
             </div>
           </div>
 

@@ -239,4 +239,24 @@ export const misPacientesApi = {
     })
     return handleMisPacientesResponse(res)
   },
+
+  async getTurnoDetalle(turnoId: number): Promise<TurnoDetalleResponse> {
+    const res = await apiFetch(`/api/mis-pacientes/turno/${turnoId}/detalle`, {
+      timeoutMs: 15000,
+    })
+    return handleMisPacientesResponse<TurnoDetalleResponse>(res)
+  },
+}
+
+export interface TurnoDetalleResponse {
+  turno_id: number
+  fecha_turno: string | null
+  fecha_otorgado: string | null
+  dias_anticipacion: number | null
+  nro_afiliado: string | null
+  edad: number | null
+  genero: string | null
+  telefono: string | null
+  correo: string | null
+  observaciones: string | null
 }

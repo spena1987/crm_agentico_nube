@@ -225,3 +225,76 @@ def test_bulkhead_full_returns_503_immediately():
     assert resp.json()["detail"]["code"] == "GECLISA_SATURATED"
 
 
+def test_turno_detalle_calcula_dias_anticipacion_calendario():
+    app = _build_test_app()
+    client = TestClient(app)
+
+    # Mismo día => 0 días
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(969)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_turno_detalle", return_value={
+             "preId": 969,
+             "turFecha": "2026-12-16T00:00:00",
+             "turFechaSol": "2026-12-16T08:15:00",
+             "pacNroAfiliado": " 123456 ",
+             "pacEdad": 35,
+             "pacSexo": "F",
+         }):
+        r0 = client.get("/api/mis-pacientes/turno/100/detalle")
+    assert r0.status_code == 200
+    assert r0.json()["dias_anticipacion"] == 0
+    assert r0.json()["nro_afiliado"] == "123456"
+
+    # Día siguiente (20:16 -> 00:00) => 1 día calendario
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(969)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_turno_detalle", return_value={
+             "preId": 969,
+             "turFecha": "2026-12-16T00:00:00",
+             "turFechaSol": "2026-12-15T20:16:15.897",
+         }):
+        r1 = client.get("/api/mis-pacientes/turno/101/detalle")
+    assert r1.status_code == 200
+    assert r1.json()["dias_anticipacion"] == 1
+
+    # Fallback a fecAlta cuando falta turFechaSol => 10 días
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(969)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_turno_detalle", return_value={
+             "preId": 969,
+             "turFecha": "2026-12-25T00:00:00",
+             "turFechaSol": None,
+             "fecAlta": "2026-12-15T10:00:00",
+         }):
+        r10 = client.get("/api/mis-pacientes/turno/102/detalle")
+    assert r10.status_code == 200
+    assert r10.json()["dias_anticipacion"] == 10
+
+    # Fechas ausentes => None
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(969)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_turno_detalle", return_value={"preId": 969}):
+        rn = client.get("/api/mis-pacientes/turno/103/detalle")
+    assert rn.status_code == 200
+    assert rn.json()["dias_anticipacion"] is None
+
+
+def test_turno_detalle_rechaza_otro_prestador_y_401():
+    app = _build_test_app()
+    client = TestClient(app)
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(969)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_turno_detalle", return_value={"preId": 999}):
+        r403 = client.get("/api/mis-pacientes/turno/104/detalle")
+    assert r403.status_code == 403
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(969)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_turno_detalle", side_effect=GeclisaUnauthorizedError("401")):
+        r401 = client.get("/api/mis-pacientes/turno/105/detalle")
+    assert r401.status_code == 401
+    assert r401.json()["detail"]["code"] == "GECLISA_SESSION_EXPIRED"
+
+
+

@@ -3294,6 +3294,14 @@ class GeclisaClient:
             params=params,
         )
 
+    def get_turno_detalle(self, turno_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            f"/api/Turnos/{int(turno_id)}",
+            token_override,
+            allow_404_none=True,
+        )
+
 # Instancia global reutilizable
 geclisa_client = GeclisaClient()
 
