@@ -112,8 +112,14 @@ export default function TurnoMedicoRow({
     (visual.statusLabel || 'Turno Libre')
   const nombre = nombreRaw.toString().replace(/\s+/g, ' ').replace(/\s*,\s*/g, ', ').trim()
   const financiador = (turno.financiador || turno.obraSocial || turno.cobertura || '').toString().trim()
+  const financiadorSigla = (turno.financiadorSigla || '').toString().trim()
   const plan = (turno.plan || '').toString().trim()
   const cobertura = financiador ? (plan ? `${financiador} - ${plan}` : financiador) : plan || 'Particular'
+  const coberturaLabel = financiadorSigla
+    ? plan
+      ? `${financiadorSigla} - ${plan}`
+      : financiadorSigla
+    : cobertura
   const prestacion = (
     turno.nomenclador || turno.prestacion || turno.practica || turno.servicio || ''
   ).toString().trim()
@@ -174,7 +180,7 @@ export default function TurnoMedicoRow({
               title={cobertura}
               className="min-w-0 truncate rounded bg-amber-100/90 px-1.5 py-0.5 font-medium text-amber-950"
             >
-              {cobertura}
+              {coberturaLabel}
             </span>
           </div>
         )}

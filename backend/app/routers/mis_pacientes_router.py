@@ -5,6 +5,7 @@ y validan `prestadores.geclisa_pre_id` desde el perfil autenticado.
 """
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -30,9 +31,77 @@ router = APIRouter(prefix="/api/mis-pacientes", tags=["Mis Pacientes"])
 
 _CATALOG_CACHE_TTL = 300.0
 _TURNOS_CACHE_TTL = 60
+_SIGLAS_CACHE_TTL = 3600.0
+_SIGLAS_REDIS_KEY = "mp:obras_sociales_siglas"
 _catalog_cache_lock = threading.Lock()
 _servicios_cache: Dict[int, Tuple[float, Any]] = {}
 _static_catalogs_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+_siglas_cache: Dict[str, Any] = {"expires_at": 0.0, "data": {}}
+
+
+def _normalize_os_name(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "").strip().upper())
+
+
+def _get_obras_sociales_siglas_map() -> Dict[str, str]:
+    """
+    Lee siglas de obras sociales con estrategia híbrida:
+    RAM del worker (TTL 1 h) -> Redis L2 -> Supabase `geclisa_obras_sociales`.
+    Evita consultar Geclisa y minimiza lecturas a Supabase con 40+ usuarios concurrentes.
+    """
+    now = time.time()
+    with _catalog_cache_lock:
+        if _siglas_cache["expires_at"] > now and isinstance(_siglas_cache["data"], dict):
+            return _siglas_cache["data"]
+
+    redis_map = _redis_get_json(_SIGLAS_REDIS_KEY)
+    if isinstance(redis_map, dict) and redis_map:
+        with _catalog_cache_lock:
+            _siglas_cache["data"] = redis_map
+            _siglas_cache["expires_at"] = time.time() + _SIGLAS_CACHE_TTL
+        return redis_map
+
+    siglas_map: Dict[str, str] = {}
+    try:
+        from app.db import supabase
+
+        if supabase is not None:
+            res = (
+                supabase.table("geclisa_obras_sociales")
+                .select("nombre_norm, sigla, sigla_override")
+                .eq("activo", True)
+                .execute()
+            )
+            for row in res.data or []:
+                n_norm = _normalize_os_name(row.get("nombre_norm"))
+                eff = str(row.get("sigla_override") or row.get("sigla") or "").strip()
+                if n_norm and eff:
+                    siglas_map[n_norm] = eff
+    except Exception as exc:
+        logger.debug(f"No se pudieron leer siglas desde Supabase: {exc}")
+
+    if siglas_map:
+        _redis_set_json(_SIGLAS_REDIS_KEY, siglas_map, int(_SIGLAS_CACHE_TTL))
+    with _catalog_cache_lock:
+        _siglas_cache["data"] = siglas_map
+        _siglas_cache["expires_at"] = time.time() + (_SIGLAS_CACHE_TTL if siglas_map else 60.0)
+    return siglas_map
+
+
+def _enrich_financiador_sigla(items: Any) -> None:
+    if not isinstance(items, list) or not items:
+        return
+    siglas_map = _get_obras_sociales_siglas_map()
+    if not siglas_map:
+        return
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("financiadorSigla"):
+            continue
+        fin_norm = _normalize_os_name(item.get("financiador") or item.get("obraSocial"))
+        if fin_norm and fin_norm in siglas_map:
+            item["financiadorSigla"] = siglas_map[fin_norm]
 
 
 def _invalidate_turnos_cache_for_physician(pre_id: int) -> None:
@@ -354,6 +423,7 @@ def obtener_turnos_por_dia(
         if can_use_cache:
             cached_agenda = _redis_get_json(cache_key)
             if isinstance(cached_agenda, list):
+                _enrich_financiador_sigla(cached_agenda)
                 if serv_id is None:
                     return cached_agenda
                 return [
@@ -363,7 +433,7 @@ def obtener_turnos_por_dia(
                 ]
 
         if not can_use_cache and serv_id is not None:
-            return geclisa_client.get_mis_pacientes_turnos_por_dia(
+            raw_turnos = geclisa_client.get_mis_pacientes_turnos_por_dia(
                 target_pre_id,
                 token_override=token,
                 fecha=fecha,
@@ -374,6 +444,8 @@ def obtener_turnos_por_dia(
                 ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
                 solo_sin_diagnostico=solo_sin_diagnostico,
             )
+            _enrich_financiador_sigla(raw_turnos)
+            return raw_turnos
 
         # Geclisa Centrovisión devuelve [] si no se especifica servId; consultar servicios del prestador secuencialmente bajo el mamparo
         servicios = _get_servicios_cached(target_pre_id, token)
@@ -449,6 +521,8 @@ def obtener_turnos_por_dia(
                             item["fechaEspera"] = det["turFechaEspera"]
             except Exception as enrich_exc:
                 logger.debug(f"No se pudo enriquecer horaAtendido: {enrich_exc}")
+
+        _enrich_financiador_sigla(combined)
 
         if can_use_cache:
             _redis_set_json(cache_key, combined, _TURNOS_CACHE_TTL)
@@ -721,3 +795,61 @@ def obtener_detalle_turno(
         "correo": str(data.get("pacEmail") or "").strip() or None,
         "observaciones": str(data.get("turObs") or "").strip() or None,
     }
+
+
+@router.post("/obras-sociales/sync")
+def sincronizar_obras_sociales_siglas(
+    _: str = Depends(_perm_filtros),
+    ctx: Tuple[PhysicianContext, str] = Depends(_require_physician_geclisa_session),
+):
+    """
+    Sincroniza `public.geclisa_obras_sociales` desde `GET /api/ObrasSociales/all`
+    sin pisar `sigla_override`, e invalida el caché RAM/Redis L2.
+    """
+    physician, token = ctx
+    items = _execute_geclisa(
+        physician,
+        "sync_obras_sociales",
+        "/api/ObrasSociales/all",
+        lambda: geclisa_client.get_obras_sociales_all(token_override=token),
+    )
+    if not isinstance(items, list):
+        return {"synced": 0}
+
+    from app.db import supabase
+
+    if supabase is None:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    rows = []
+    for it in items:
+        if not isinstance(it, dict) or not it.get("id") or not it.get("nombre"):
+            continue
+        rows.append(
+            {
+                "geclisa_os_id": int(it["id"]),
+                "nombre": str(it["nombre"]).strip(),
+                "nombre_norm": _normalize_os_name(it["nombre"]),
+                "sigla": str(it.get("sigla") or "").strip() or None,
+                "codigo": str(it.get("codigo") or "").strip() or None,
+                "activo": True,
+            }
+        )
+
+    if rows:
+        supabase.table("geclisa_obras_sociales").upsert(
+            rows,
+            on_conflict="geclisa_os_id",
+        ).execute()
+
+    with _catalog_cache_lock:
+        _siglas_cache["data"] = {}
+        _siglas_cache["expires_at"] = 0.0
+    client = get_geclisa_redis_client()
+    if client is not None:
+        try:
+            client.delete(_SIGLAS_REDIS_KEY)
+        except Exception:
+            pass
+
+    return {"synced": len(rows)}

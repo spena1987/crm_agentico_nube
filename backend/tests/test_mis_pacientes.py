@@ -297,4 +297,59 @@ def test_turno_detalle_rechaza_otro_prestador_y_401():
     assert r401.json()["detail"]["code"] == "GECLISA_SESSION_EXPIRED"
 
 
+def test_enrich_financiador_sigla_uses_ram_and_redis_cache():
+    from app.routers import mis_pacientes_router as mpr
+
+    mpr._siglas_cache["data"] = {}
+    mpr._siglas_cache["expires_at"] = 0.0
+
+    turnos = [
+        {"turnoId": 1, "financiador": "  organización de servicios directos empresarios  "},
+        {"turnoId": 2, "financiador": "OBRA SOCIAL DESCONOCIDA"},
+    ]
+    fake_map = {
+        "ORGANIZACIÓN DE SERVICIOS DIRECTOS EMPRESARIOS": "OSDE",
+    }
+    with patch("app.routers.mis_pacientes_router._redis_get_json", return_value=fake_map) as mock_redis:
+        mpr._enrich_financiador_sigla(turnos)
+        # Segunda llamada debe leer desde RAM sin volver a Redis
+        mpr._enrich_financiador_sigla(turnos)
+
+    assert turnos[0]["financiadorSigla"] == "OSDE"
+    assert "financiadorSigla" not in turnos[1]
+    assert mock_redis.call_count == 1
+    mpr._siglas_cache["data"] = {}
+    mpr._siglas_cache["expires_at"] = 0.0
+
+
+def test_sync_obras_sociales_upserts_without_sigla_override():
+    app = _build_test_app()
+    client = TestClient(app)
+
+    fake_table = MagicMock()
+    fake_supa = MagicMock()
+    fake_supa.table.return_value = fake_table
+    fake_table.upsert.return_value.execute.return_value = SimpleNamespace(data=[])
+
+    geclisa_items = [
+        {"id": 8089, "nombre": "ORGANIZACIÓN DE SERVICIOS DIRECTOS EMPRESARIOS", "sigla": "OSDE", "codigo": "25"},
+        {"id": 8065, "nombre": "DEPARTAMENTO DE ASISTENCIA MEDICO SOCIAL UNIVERSITARIO", "sigla": "DAMSU", "codigo": "1"},
+    ]
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician()), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="tok-123"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_obras_sociales_all", return_value=geclisa_items), \
+         patch("app.db.supabase", fake_supa), \
+         patch("app.routers.mis_pacientes_router.get_geclisa_redis_client", return_value=None):
+        resp = client.post("/api/mis-pacientes/obras-sociales/sync")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"synced": 2}
+    upsert_rows = fake_table.upsert.call_args.args[0]
+    assert all("sigla_override" not in r for r in upsert_rows)
+    assert upsert_rows[0]["sigla"] == "OSDE"
+    assert upsert_rows[1]["sigla"] == "DAMSU"
+
+
+
 

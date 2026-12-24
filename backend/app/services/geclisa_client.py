@@ -3302,6 +3302,13 @@ class GeclisaClient:
             allow_404_none=True,
         )
 
+    def get_obras_sociales_all(self, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            "/api/ObrasSociales/all",
+            token_override,
+        )
+
 # Instancia global reutilizable
 geclisa_client = GeclisaClient()
 
