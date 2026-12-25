@@ -95,7 +95,6 @@ export default function BandejaPendientesMedicosDrawer({
   const [error, setError] = useState<string | null>(null)
   const [actionId, setActionId] = useState<string | null>(null)
 
-  const [waChecked, setWaChecked] = useState<Record<string, boolean>>({})
   const [motivoDialog, setMotivoDialog] = useState<{
     id: string
     accion:
@@ -109,6 +108,11 @@ export default function BandejaPendientesMedicosDrawer({
   const [resolverDialog, setResolverDialog] = useState<PedidoMedicoItem | null>(null)
   const [requiereDevolucion, setRequiereDevolucion] = useState(false)
   const [enviarWaModal, setEnviarWaModal] = useState(false)
+  const [resolverError, setResolverError] = useState<string | null>(null)
+  const [comunicarDialog, setComunicarDialog] = useState<PedidoMedicoItem | null>(null)
+  const [notaComunicacionText, setNotaComunicacionText] = useState('')
+  const [enviarWaComunicar, setEnviarWaComunicar] = useState(false)
+  const [comunicarError, setComunicarError] = useState<string | null>(null)
   const [motivoText, setMotivoText] = useState('')
   const [notaResolucionText, setNotaResolucionText] = useState('')
   const [detalleCorregido, setDetalleCorregido] = useState('')
@@ -198,30 +202,10 @@ export default function BandejaPendientesMedicosDrawer({
     }
   }, [reasignarDialog, prestadores.length, loadingPrestadores, cargarPrestadores])
 
-  const handleMarcarHecho = async (item: PedidoMedicoItem) => {
-    setActionId(item.id)
-    setError(null)
-    const enviarWa = Boolean(
-      item.tipo_permite_whatsapp && item.paciente_telefono && waChecked[item.id]
-    )
-    try {
-      await pendientesMedicosApi.actualizarEstado(item.id, {
-        estado: 'hecho',
-        enviar_whatsapp: enviarWa,
-      })
-      await cargarPedidos()
-      onDataChanged()
-    } catch (err: any) {
-      setError(err?.message || 'No se pudo completar el pedido.')
-    } finally {
-      setActionId(null)
-    }
-  }
-
   const handleConfirmResolver = async () => {
     if (!resolverDialog) return
     setActionId(resolverDialog.id)
-    setError(null)
+    setResolverError(null)
     const enviarWa =
       !requiereDevolucion &&
       Boolean(
@@ -239,10 +223,39 @@ export default function BandejaPendientesMedicosDrawer({
       setNotaResolucionText('')
       setRequiereDevolucion(false)
       setEnviarWaModal(false)
+      setResolverError(null)
       await cargarPedidos()
       onDataChanged()
     } catch (err: any) {
-      setError(err?.message || 'No se pudo completar el pedido.')
+      setResolverError(err?.message || 'No se pudo completar el pedido.')
+    } finally {
+      setActionId(null)
+    }
+  }
+
+  const handleConfirmComunicar = async () => {
+    if (!comunicarDialog) return
+    setActionId(comunicarDialog.id)
+    setComunicarError(null)
+    const enviarWa = Boolean(
+      comunicarDialog.tipo_permite_whatsapp &&
+        comunicarDialog.paciente_telefono &&
+        enviarWaComunicar
+    )
+    try {
+      await pendientesMedicosApi.actualizarEstado(comunicarDialog.id, {
+        estado: 'hecho',
+        nota_comunicacion: notaComunicacionText.trim() || undefined,
+        enviar_whatsapp: enviarWa,
+      })
+      setComunicarDialog(null)
+      setNotaComunicacionText('')
+      setEnviarWaComunicar(false)
+      setComunicarError(null)
+      await cargarPedidos()
+      onDataChanged()
+    } catch (err: any) {
+      setComunicarError(err?.message || 'No se pudo marcar como comunicado.')
     } finally {
       setActionId(null)
     }
@@ -611,8 +624,18 @@ export default function BandejaPendientesMedicosDrawer({
                         </p>
 
                         {item.nota_resolucion && (
-                          <div className="p-2.5 rounded-lg bg-violet-50 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800 text-[11px] text-violet-900 dark:text-violet-200">
+                          <div className="p-2.5 rounded-lg bg-violet-50 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800 text-[11px] text-violet-900 dark:text-violet-200 whitespace-pre-wrap break-words">
                             <strong>Nota del médico:</strong> {item.nota_resolucion}
+                          </div>
+                        )}
+
+                        {item.nota_comunicacion && (
+                          <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200 whitespace-pre-wrap break-words">
+                            <strong>
+                              Nota de recepción
+                              {item.comunicado_por_nombre ? ` · ${item.comunicado_por_nombre}` : ''}:
+                            </strong>{' '}
+                            {item.nota_comunicacion}
                           </div>
                         )}
 
@@ -672,6 +695,7 @@ export default function BandejaPendientesMedicosDrawer({
                                     setNotaResolucionText(item.nota_resolucion || '')
                                     setRequiereDevolucion(false)
                                     setEnviarWaModal(false)
+                                    setResolverError(null)
                                     setResolverDialog(item)
                                   }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold disabled:opacity-50"
@@ -697,30 +721,15 @@ export default function BandejaPendientesMedicosDrawer({
                             {/* Recepción en estado pendiente_devolucion */}
                             {item.estado === 'pendiente_devolucion' && (canCrear || canVerTodos || canResolver) && (
                               <>
-                                {item.tipo_permite_whatsapp && (
-                                  <label
-                                    className={`inline-flex items-center gap-1 text-[11px] mr-1 ${
-                                      item.paciente_telefono ? 'text-[var(--foreground)] cursor-pointer' : 'text-slate-400 cursor-not-allowed'
-                                    }`}
-                                    title={item.paciente_telefono ? 'Enviar aviso por WhatsApp al cerrar' : 'Paciente sin teléfono registrado'}
-                                  >
-                                    <input
-                                      type="checkbox"
-                                      disabled={!item.paciente_telefono}
-                                      checked={Boolean(waChecked[item.id] && item.paciente_telefono)}
-                                      onChange={(e) =>
-                                        setWaChecked((prev) => ({ ...prev, [item.id]: e.target.checked }))
-                                      }
-                                      className="rounded"
-                                    />
-                                    <Send size={11} />
-                                    WA
-                                  </label>
-                                )}
                                 <button
                                   type="button"
                                   disabled={busy}
-                                  onClick={() => void handleMarcarHecho(item)}
+                                  onClick={() => {
+                                    setNotaComunicacionText('')
+                                    setEnviarWaComunicar(false)
+                                    setComunicarError(null)
+                                    setComunicarDialog(item)
+                                  }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold disabled:opacity-50"
                                 >
                                   {busy ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
@@ -948,11 +957,20 @@ export default function BandejaPendientesMedicosDrawer({
               )}
             </div>
 
+            {resolverError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300">
+                {resolverError}
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 disabled={actionId === resolverDialog.id}
-                onClick={() => setResolverDialog(null)}
+                onClick={() => {
+                  setResolverError(null)
+                  setResolverDialog(null)
+                }}
                 className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold disabled:opacity-50"
               >
                 Cancelar
@@ -969,6 +987,104 @@ export default function BandejaPendientesMedicosDrawer({
               >
                 {actionId === resolverDialog.id && <Loader2 size={12} className="animate-spin" />}
                 {requiereDevolucion ? 'Derivar a recepción' : 'Confirmar Hecho'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-modal de cierre de devolución por recepción (Marcar comunicado) */}
+      {comunicarDialog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 shadow-2xl">
+            <div>
+              <h3 className="text-sm font-bold text-[var(--foreground)]">Confirmar comunicación al paciente</h3>
+              <p className="text-[11px] text-[var(--secondary)] mt-0.5 truncate">
+                {comunicarDialog.paciente_nombre} · {comunicarDialog.tipo_nombre}
+              </p>
+            </div>
+
+            {comunicarDialog.nota_resolucion && (
+              <div className="p-2.5 rounded-lg bg-violet-50 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800 text-[11px] text-violet-900 dark:text-violet-200 whitespace-pre-wrap break-words">
+                <strong>Nota del médico:</strong> {comunicarDialog.nota_resolucion}
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-semibold text-[var(--foreground)]">
+                  Observación / estado de situación (opcional)
+                </label>
+                <span className="text-[10px] text-[var(--secondary)]">
+                  {notaComunicacionText.length}/1000
+                </span>
+              </div>
+              <textarea
+                value={notaComunicacionText}
+                onChange={(e) => setNotaComunicacionText(e.target.value)}
+                rows={3}
+                maxLength={1000}
+                placeholder="Ej: Hablé con el paciente, pasa a retirar la receta mañana..."
+                className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+              />
+              <p className="text-[11px] text-[var(--secondary)]">
+                Registro interno visible en Seguimiento (no se envía al paciente por WhatsApp).
+              </p>
+            </div>
+
+            {comunicarDialog.tipo_permite_whatsapp && (
+              <div className="space-y-1 pt-1">
+                <label
+                  className={`inline-flex items-center gap-2 text-xs font-medium ${
+                    comunicarDialog.paciente_telefono
+                      ? 'text-[var(--foreground)] cursor-pointer'
+                      : 'text-slate-400 cursor-not-allowed'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!comunicarDialog.paciente_telefono}
+                    checked={Boolean(enviarWaComunicar && comunicarDialog.paciente_telefono)}
+                    onChange={(e) => setEnviarWaComunicar(e.target.checked)}
+                    className="rounded"
+                  />
+                  <Send size={12} />
+                  <span>Enviar aviso estándar por WhatsApp al paciente</span>
+                </label>
+                {!comunicarDialog.paciente_telefono && (
+                  <p className="text-[11px] text-slate-400 pl-6">
+                    Paciente sin teléfono registrado
+                  </p>
+                )}
+              </div>
+            )}
+
+            {comunicarError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300">
+                {comunicarError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={actionId === comunicarDialog.id}
+                onClick={() => {
+                  setComunicarError(null)
+                  setComunicarDialog(null)
+                }}
+                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={actionId === comunicarDialog.id}
+                onClick={() => void handleConfirmComunicar()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
+              >
+                {actionId === comunicarDialog.id && <Loader2 size={12} className="animate-spin" />}
+                Confirmar comunicado
               </button>
             </div>
           </div>

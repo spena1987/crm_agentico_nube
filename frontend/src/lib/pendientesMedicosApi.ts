@@ -62,7 +62,9 @@ export interface PedidoMedicoItem {
   motivo_observacion?: string | null
   motivo_cancelacion?: string | null
   nota_resolucion?: string | null
+  nota_comunicacion?: string | null
   comunicado_por_usuario_id?: string | null
+  comunicado_por_nombre?: string | null
   comunicado_at?: string | null
   intentos_contacto?: number
   ultimo_intento_contacto_at?: string | null
@@ -167,6 +169,7 @@ export const pendientesMedicosApi = {
       estado: EstadoPedidoMedico
       motivo?: string
       nota_resolucion?: string
+      nota_comunicacion?: string
       detalle_corregido?: string
       enviar_whatsapp?: boolean
       telefono_confirmado?: string

@@ -61,6 +61,7 @@ class PedidoEstadoUpdate(BaseModel):
     estado: EstadoPedido
     motivo: Optional[str] = Field(default=None, max_length=280)
     nota_resolucion: Optional[str] = Field(default=None, max_length=1000)
+    nota_comunicacion: Optional[str] = Field(default=None, max_length=1000)
     detalle_corregido: Optional[str] = Field(default=None, max_length=1000)
     enviar_whatsapp: bool = False
     telefono_confirmado: Optional[str] = Field(default=None, max_length=40)
@@ -109,7 +110,9 @@ class PedidoListadoItem(BaseModel):
     motivo_observacion: Optional[str] = None
     motivo_cancelacion: Optional[str] = None
     nota_resolucion: Optional[str] = None
+    nota_comunicacion: Optional[str] = None
     comunicado_por_usuario_id: Optional[str] = None
+    comunicado_por_nombre: Optional[str] = None
     comunicado_at: Optional[str] = None
     intentos_contacto: int = 0
     ultimo_intento_contacto_at: Optional[str] = None

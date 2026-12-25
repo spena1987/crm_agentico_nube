@@ -95,6 +95,8 @@ def _handle_rpc_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=409, detail="El estado actual del pedido no permite esta operación.")
     if "INVALID_MOTIVO" in msg:
         return HTTPException(status_code=422, detail="El motivo es obligatorio y debe tener entre 3 y 280 caracteres.")
+    if "INVALID_NOTA" in msg:
+        return HTTPException(status_code=422, detail="La nota no puede superar los 1000 caracteres.")
     logger.error(f"[PendientesMedicos] Error en RPC SQL: {exc}")
     return HTTPException(status_code=500, detail="Error ejecutando la operación sobre el pedido.")
 
@@ -291,7 +293,7 @@ def _enrich_pedidos(sb, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         {
             str(r[k])
             for r in rows
-            for k in ("creado_por_usuario_id", "resuelto_por_usuario_id")
+            for k in ("creado_por_usuario_id", "resuelto_por_usuario_id", "comunicado_por_usuario_id")
             if r.get(k)
         }
     )
@@ -346,6 +348,9 @@ def _enrich_pedidos(sb, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "tipo_whatsapp_mensaje_default": tipo.get("whatsapp_mensaje_default"),
                 "medico_nombre": meds_map.get(str(r.get("medico_asignado_id")), "Médico"),
                 "creado_por_nombre": users_map.get(str(r.get("creado_por_usuario_id"))),
+                "comunicado_por_nombre": users_map.get(str(r.get("comunicado_por_usuario_id")))
+                if r.get("comunicado_por_usuario_id")
+                else None,
                 "dias_demora": dias,
                 "es_demorado": demorado,
             }
@@ -590,6 +595,7 @@ def transicionar_pedido(
     # Validar motivo obligatorio en observado / cancelado / pendiente_devolucion -> pendiente
     motivo_clean = (payload.motivo or "").strip() or None
     nota_clean = (payload.nota_resolucion or "").strip() or None
+    nota_comunicacion_clean = (payload.nota_comunicacion or "").strip() or None
     if nuevo_estado in ("observado", "cancelado") or (
         estado_actual == "pendiente_devolucion" and nuevo_estado == "pendiente"
     ):
@@ -642,21 +648,22 @@ def transicionar_pedido(
         wa_aviso_param = aviso_texto[:400]
         should_dispatch_wa = True
 
+    rpc_params: Dict[str, Any] = {
+        "p_pedido_id": pedido_id,
+        "p_nuevo_estado": nuevo_estado,
+        "p_actor_usuario_id": actor.usuario_perfil_id,
+        "p_motivo": motivo_clean,
+        "p_detalle_corregido": (payload.detalle_corregido or "").strip() or None,
+        "p_wa_estado": wa_estado_param,
+        "p_wa_telefono_destino": wa_tel_param,
+        "p_wa_aviso_texto": wa_aviso_param,
+        "p_nota_resolucion": nota_clean,
+    }
+    if nota_comunicacion_clean is not None:
+        rpc_params["p_nota_comunicacion"] = nota_comunicacion_clean
+
     try:
-        rpc_res = sb.rpc(
-            "transicionar_pedido_medico",
-            {
-                "p_pedido_id": pedido_id,
-                "p_nuevo_estado": nuevo_estado,
-                "p_actor_usuario_id": actor.usuario_perfil_id,
-                "p_motivo": motivo_clean,
-                "p_detalle_corregido": (payload.detalle_corregido or "").strip() or None,
-                "p_wa_estado": wa_estado_param,
-                "p_wa_telefono_destino": wa_tel_param,
-                "p_wa_aviso_texto": wa_aviso_param,
-                "p_nota_resolucion": nota_clean,
-            },
-        ).execute()
+        rpc_res = sb.rpc("transicionar_pedido_medico", rpc_params).execute()
     except Exception as exc:
         raise _handle_rpc_error(exc)
 
