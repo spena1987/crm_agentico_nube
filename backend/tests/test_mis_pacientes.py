@@ -351,5 +351,205 @@ def test_sync_obras_sociales_upserts_without_sigla_override():
     assert upsert_rows[1]["sigla"] == "DAMSU"
 
 
+def _make_actor(perms, pre_id=None, rol="recepcion"):
+    from app.auth import MisPacientesActorContext
+
+    return MisPacientesActorContext(
+        usuario_perfil_id="33333333-3333-3333-3333-333333333333",
+        nombre_completo="Secretaria Mesa",
+        rol_codigo=rol,
+        permisos=set(perms),
+        geclisa_pre_id=pre_id,
+    )
+
+
+def test_dilatacion_slot_key_prefers_turno_id_and_handles_zero():
+    import app.routers.mis_pacientes_router as mpr
+
+    assert mpr._build_dilatacion_slot_key(123, 456) == "turno:123"
+    assert mpr._build_dilatacion_slot_key(0, 456) == "me:456"
+    assert mpr._build_dilatacion_slot_key(None, 789) == "me:789"
+    assert mpr._build_dilatacion_slot_key(0, 0) is None
+    assert mpr._build_dilatacion_slot_key(None, None) is None
+
+
+def test_dilatacion_post_validation_rejects_missing_ids():
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "gestionar_dilatacion")])
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor):
+        resp = client.post(
+            "/api/mis-pacientes/dilatacion",
+            json={
+                "fecha": "2026-12-25",
+                "geclisa_pre_id": 928,
+                "turno_id": 0,
+                "me_id": 0,
+                "estado": "DILATANDO",
+                "paciente_nombre": "Perez, Ana",
+            },
+        )
+    assert resp.status_code == 422
+
+
+def test_dilatacion_post_calls_rpc_for_secretaria_without_pre_id():
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "gestionar_dilatacion")], pre_id=None)
+
+    fake_supa = MagicMock()
+    expected_row = {
+        "id": "uuid-1",
+        "fecha": "2026-12-25",
+        "slot_key": "me:555",
+        "geclisa_pre_id": 928,
+        "estado": "DILATADO",
+    }
+    fake_supa.rpc.return_value.execute.return_value = SimpleNamespace(data=expected_row)
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor), \
+         patch("app.db.supabase", fake_supa):
+        resp = client.post(
+            "/api/mis-pacientes/dilatacion",
+            json={
+                "fecha": "2026-12-25",
+                "geclisa_pre_id": 928,
+                "me_id": 555,
+                "estado": "DILATADO",
+                "paciente_nombre": "Lopez, Juan",
+            },
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["slot_key"] == "me:555"
+    rpc_name, rpc_params = fake_supa.rpc.call_args.args
+    assert rpc_name == "set_turno_dilatacion"
+    assert rpc_params["p_slot_key"] == "me:555"
+    assert rpc_params["p_estado"] == "DILATADO"
+    assert rpc_params["p_turno_id"] is None
+    assert rpc_params["p_me_id"] == 555
+
+
+def test_dilatacion_writer_denies_readonly_ver_without_gestionar():
+    app = _build_test_app()
+    client = TestClient(app)
+    readonly_actor = _make_actor([("mis-pacientes", "ver")], pre_id=None)
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=readonly_actor):
+        resp = client.post(
+            "/api/mis-pacientes/dilatacion",
+            json={
+                "fecha": "2026-12-25",
+                "geclisa_pre_id": 928,
+                "turno_id": 10,
+                "estado": "DILATANDO",
+                "paciente_nombre": "Perez, Ana",
+            },
+        )
+    assert resp.status_code == 403
+
+
+def test_dilatacion_get_returns_items_from_supabase():
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "ver")])
+
+    fake_supa = MagicMock()
+    chain = fake_supa.table.return_value.select.return_value.eq.return_value.not_.is_.return_value.order.return_value
+    chain.execute.return_value = SimpleNamespace(data=[{"slot_key": "turno:1", "estado": "DILATANDO"}])
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor), \
+         patch("app.db.supabase", fake_supa):
+        resp = client.get("/api/mis-pacientes/dilatacion?fecha=2026-12-25")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"items": [{"slot_key": "turno:1", "estado": "DILATANDO"}]}
+
+
+def test_prestadores_endpoint_returns_list():
+    import app.routers.mis_pacientes_router as mpr
+
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "ver_agenda_otros")])
+    mpr._prestadores_cache["data"] = []
+    mpr._prestadores_cache["expires_at"] = 0.0
+
+    fake_supa = MagicMock()
+    chain = fake_supa.table.return_value.select.return_value.eq.return_value.not_.is_.return_value.order.return_value
+    chain.execute.return_value = SimpleNamespace(
+        data=[{"geclisa_pre_id": 928, "nombre_apellido": "Mauro, Silvana"}]
+    )
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor), \
+         patch("app.routers.mis_pacientes_router._redis_get_json", return_value=None), \
+         patch("app.routers.mis_pacientes_router._redis_set_json"), \
+         patch("app.db.supabase", fake_supa):
+        resp = client.get("/api/mis-pacientes/prestadores")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"items": [{"geclisa_pre_id": 928, "nombre": "Mauro, Silvana"}]}
+    mpr._prestadores_cache["data"] = []
+    mpr._prestadores_cache["expires_at"] = 0.0
+
+
+def test_turnos_readonly_for_ver_agenda_otros_requires_pre_id_and_uses_tech_token():
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "ver"), ("mis-pacientes", "ver_agenda_otros")], pre_id=None)
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor):
+        resp_missing = client.get("/api/mis-pacientes/turnos?fecha=2026-12-25")
+    assert resp_missing.status_code == 400
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor), \
+         patch("app.routers.mis_pacientes_router.geclisa_client._obtener_token", return_value="tech-tok"), \
+         patch("app.routers.mis_pacientes_router._fetch_turnos_core", return_value=[{"turnoId": 10}]) as mock_fetch:
+        resp_ok = client.get("/api/mis-pacientes/turnos?fecha=2026-12-25&pre_id=928")
+
+    assert resp_ok.status_code == 200
+    assert resp_ok.json() == {"items": [{"turnoId": 10}], "readOnly": True}
+    assert mock_fetch.call_args.kwargs["token"] == "tech-tok"
+    assert mock_fetch.call_args.kwargs["target_pre_id"] == 928
+
+
+def test_atendido_autoclear_matches_turno_and_me_id_and_is_best_effort():
+    app = _build_test_app()
+    client = TestClient(app)
+
+    fake_supa = MagicMock()
+    update_chain = fake_supa.table.return_value.update.return_value.eq.return_value.not_.is_.return_value
+    update_chain.or_.return_value.execute.return_value = SimpleNamespace(data=[])
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(928)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="med-tok"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.marcar_atendido", return_value={"ok": True}), \
+         patch("app.routers.mis_pacientes_router._invalidate_turnos_cache_for_physician"), \
+         patch("app.db.supabase", fake_supa):
+        resp = client.post(
+            "/api/mis-pacientes/atendido",
+            json={"turno_id": 77, "me_id": 88, "fecha": "2026-12-25"},
+        )
+
+    assert resp.status_code == 200
+    update_chain.or_.assert_called_once_with("slot_key.eq.turno:77,me_id.eq.88")
+    upd_payload = fake_supa.table.return_value.update.call_args.args[0]
+    assert upd_payload["estado"] is None
+    assert upd_payload["cleared_reason"] == "atendido"
+
+    # Si Supabase falla, igual devuelve 200 de Geclisa
+    fake_supa_fail = MagicMock()
+    fake_supa_fail.table.side_effect = RuntimeError("db down")
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_physician", return_value=_make_physician(928)), \
+         patch("app.routers.mis_pacientes_router.geclisa_physician_session_manager.get_active_token", return_value="med-tok"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.marcar_atendido", return_value={"ok": True}), \
+         patch("app.routers.mis_pacientes_router._invalidate_turnos_cache_for_physician"), \
+         patch("app.db.supabase", fake_supa_fail):
+        resp_fail = client.post(
+            "/api/mis-pacientes/atendido",
+            json={"turno_id": 77, "me_id": 88, "fecha": "2026-12-25"},
+        )
+    assert resp_fail.status_code == 200
+
+
 
 

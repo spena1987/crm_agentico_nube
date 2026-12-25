@@ -4,17 +4,25 @@ Todas las operaciones requieren sesión médica autenticada en Geclisa (sin fall
 y validan `prestadores.geclisa_pre_id` desde el perfil autenticado.
 """
 
+from datetime import datetime, timezone
 import logging
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import requests
 
-from app.auth import PhysicianContext, require_module_permission, resolve_authenticated_physician
+from app.auth import (
+    MisPacientesActorContext,
+    PhysicianContext,
+    require_module_permission,
+    resolve_authenticated_physician,
+    resolve_authenticated_rbac_actor,
+)
 from app.services.geclisa_auth_service import geclisa_physician_session_manager
 from app.services.geclisa_client import (
     GeclisaBulkheadFull,
@@ -33,10 +41,37 @@ _CATALOG_CACHE_TTL = 300.0
 _TURNOS_CACHE_TTL = 60
 _SIGLAS_CACHE_TTL = 3600.0
 _SIGLAS_REDIS_KEY = "mp:obras_sociales_siglas"
+_PRESTADORES_REDIS_KEY = "mp:prestadores_activos"
+_CLINIC_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 _catalog_cache_lock = threading.Lock()
 _servicios_cache: Dict[int, Tuple[float, Any]] = {}
 _static_catalogs_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
 _siglas_cache: Dict[str, Any] = {"expires_at": 0.0, "data": {}}
+_prestadores_cache: Dict[str, Any] = {"expires_at": 0.0, "data": []}
+
+
+def _clinic_today_iso() -> str:
+    return datetime.now(_CLINIC_TZ).strftime("%Y-%m-%d")
+
+
+def _normalize_positive_int(val: Any) -> Optional[int]:
+    if val is None:
+        return None
+    try:
+        iv = int(val)
+        return iv if iv > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_dilatacion_slot_key(turno_id: Any, me_id: Any) -> Optional[str]:
+    tid = _normalize_positive_int(turno_id)
+    if tid is not None:
+        return f"turno:{tid}"
+    mid = _normalize_positive_int(me_id)
+    if mid is not None:
+        return f"me:{mid}"
+    return None
 
 
 def _normalize_os_name(value: Any) -> str:
@@ -157,7 +192,24 @@ class TurnoEstadoActionRequest(BaseModel):
     me_id: Optional[int] = None
     ficha_id: Optional[int] = None
     pre_id: Optional[int] = None
+    fecha: Optional[str] = None
     payload: Optional[Dict[str, Any]] = None
+
+
+class DilatacionMutationRequest(BaseModel):
+    fecha: str = Field(..., min_length=10, max_length=10, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    geclisa_pre_id: int = Field(..., gt=0)
+    turno_id: Optional[int] = None
+    me_id: Optional[int] = None
+    ficha_id: Optional[int] = None
+    estado: Optional[Literal["DILATANDO", "DILATAR_CON_CICLO", "DILATADO"]] = None
+    paciente_nombre: Optional[str] = Field(default=None, max_length=200)
+    hora_turno: Optional[str] = Field(default=None, max_length=20)
+    prestador_nombre: Optional[str] = Field(default=None, max_length=200)
+    ubic_id: Optional[int] = None
+    ubicacion_nombre: Optional[str] = Field(default=None, max_length=160)
+    cons_id: Optional[int] = None
+    consultorio_nombre: Optional[str] = Field(default=None, max_length=160)
 
 
 class ValidarAperturaHcRequest(BaseModel):
@@ -173,6 +225,101 @@ class ValidarAperturaHcRequest(BaseModel):
 _perm_ver = require_module_permission("mis-pacientes", "ver")
 _perm_gestionar = require_module_permission("mis-pacientes", "gestionar_estado")
 _perm_filtros = require_module_permission("mis-pacientes", "configurar_filtros")
+
+
+def _require_dilatacion_reader(request: Request) -> MisPacientesActorContext:
+    actor = resolve_authenticated_rbac_actor(
+        request,
+        allowed_permissions=[
+            ("mis-pacientes", "ver"),
+            ("mis-pacientes", "gestionar_dilatacion"),
+        ],
+    )
+    return actor
+
+
+def _require_dilatacion_writer(request: Request) -> MisPacientesActorContext:
+    actor = resolve_authenticated_rbac_actor(
+        request,
+        allowed_permissions=[
+            ("mis-pacientes", "gestionar_dilatacion"),
+            ("mis-pacientes", "ver"),
+        ],
+    )
+    if actor.has_perm("mis-pacientes", "gestionar_dilatacion"):
+        return actor
+    if actor.geclisa_pre_id is not None:
+        return actor
+    raise HTTPException(
+        status_code=403,
+        detail="No tenés permiso 'mis-pacientes:gestionar_dilatacion' para modificar estados de dilatación.",
+    )
+
+
+def _require_ver_agenda_otros(request: Request) -> MisPacientesActorContext:
+    return resolve_authenticated_rbac_actor(
+        request,
+        allowed_permissions=[("mis-pacientes", "ver_agenda_otros")],
+    )
+
+
+def _autoclear_dilatacion_best_effort(
+    *,
+    fecha: Optional[str],
+    turno_id: Any,
+    me_id: Any,
+    updated_by: Optional[str],
+) -> None:
+    fecha_key = (fecha or _clinic_today_iso()).split("T")[0]
+    tid = _normalize_positive_int(turno_id)
+    mid = _normalize_positive_int(me_id)
+    if tid is None and mid is None:
+        return
+
+    try:
+        from app.db import supabase
+
+        if supabase is None:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        update_payload: Dict[str, Any] = {
+            "estado": None,
+            "cleared_at": now_iso,
+            "cleared_reason": "atendido",
+            "updated_at": now_iso,
+        }
+        if updated_by:
+            update_payload["updated_by"] = updated_by
+
+        turno_key = f"turno:{tid}" if tid is not None else None
+        or_parts: List[str] = []
+        if turno_key:
+            or_parts.append(f"slot_key.eq.{turno_key}")
+        if mid is not None:
+            or_parts.append(f"me_id.eq.{mid}")
+
+        query = (
+            supabase.table("turnos_dilatacion")
+            .update(update_payload)
+            .eq("fecha", fecha_key)
+            .not_.is_("estado", "null")
+        )
+        if len(or_parts) == 1:
+            if turno_key:
+                query = query.eq("slot_key", turno_key)
+            else:
+                query = query.eq("me_id", mid)
+        else:
+            query = query.or_(",".join(or_parts))
+        query.execute()
+    except Exception as exc:
+        logger.warning(
+            "dilatacion_autoclear_failed fecha=%s turno_id=%s me_id=%s err=%s",
+            fecha_key,
+            tid,
+            mid,
+            exc,
+        )
 
 
 def _require_physician_geclisa_session(
@@ -398,8 +545,141 @@ def obtener_catalogos(
     )
 
 
+def _fetch_turnos_core(
+    *,
+    target_pre_id: int,
+    token: str,
+    fecha: Optional[str],
+    serv_id: Optional[int],
+    cons_id: Optional[int],
+    ubic_id: Optional[int],
+    ocultar_turnos_libres: bool,
+    ocultar_atendidos_no_recep: bool,
+    solo_sin_diagnostico: bool,
+) -> Any:
+    fecha_key = (fecha or _clinic_today_iso()).split("T")[0]
+    can_use_cache = cons_id is None and ubic_id is None and not solo_sin_diagnostico
+    cache_key = f"mp:turnos:{target_pre_id}:{fecha_key}:{int(ocultar_turnos_libres)}:{int(ocultar_atendidos_no_recep)}"
+
+    if can_use_cache:
+        cached_agenda = _redis_get_json(cache_key)
+        if isinstance(cached_agenda, list):
+            _enrich_financiador_sigla(cached_agenda)
+            if serv_id is None:
+                return cached_agenda
+            return [
+                item
+                for item in cached_agenda
+                if isinstance(item, dict) and (item.get("_serv_id") == serv_id or item.get("servId") == serv_id)
+            ]
+
+    if not can_use_cache and serv_id is not None:
+        raw_turnos = geclisa_client.get_mis_pacientes_turnos_por_dia(
+            target_pre_id,
+            token_override=token,
+            fecha=fecha,
+            serv_id=serv_id,
+            cons_id=cons_id,
+            ubic_id=ubic_id,
+            ocultar_turnos_libres=ocultar_turnos_libres,
+            ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
+            solo_sin_diagnostico=solo_sin_diagnostico,
+        )
+        _enrich_financiador_sigla(raw_turnos)
+        return raw_turnos
+
+    # Geclisa Centrovisión devuelve [] si no se especifica servId; consultar servicios del prestador secuencialmente bajo el mamparo
+    servicios = _get_servicios_cached(target_pre_id, token)
+    serv_ids = [
+        int(s["id"])
+        for s in (servicios if isinstance(servicios, list) else [])
+        if isinstance(s, dict) and s.get("id")
+    ]
+    if not serv_ids:
+        return geclisa_client.get_mis_pacientes_turnos_por_dia(
+            target_pre_id,
+            token_override=token,
+            fecha=fecha,
+            cons_id=cons_id,
+            ubic_id=ubic_id,
+            ocultar_turnos_libres=ocultar_turnos_libres,
+            ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
+            solo_sin_diagnostico=solo_sin_diagnostico,
+        )
+
+    combined = []
+    seen_keys = set()
+    for sid in serv_ids:
+        chunk = geclisa_client.get_mis_pacientes_turnos_por_dia(
+            target_pre_id,
+            token_override=token,
+            fecha=fecha,
+            serv_id=sid,
+            cons_id=cons_id,
+            ubic_id=ubic_id,
+            ocultar_turnos_libres=ocultar_turnos_libres,
+            ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
+            solo_sin_diagnostico=solo_sin_diagnostico,
+        )
+        if isinstance(chunk, list):
+            for item in chunk:
+                if isinstance(item, dict):
+                    item.setdefault("_serv_id", sid)
+                tid = item.get("turnoId") if isinstance(item, dict) else None
+                key = (tid, sid) if tid else id(item)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    combined.append(item)
+    combined.sort(key=lambda x: str((x or {}).get("hsIni") or (x or {}).get("hora") or "99:99"))
+
+    # Enriquecer con turFechaAtendido / turHoraAtendido cuando haya turnos finalizados (con caché Redis L2)
+    if any(isinstance(t, dict) and t.get("atendido") is True for t in combined):
+        try:
+            agenda_cache_key = f"mp:turnos:{target_pre_id}:agenda_det:{fecha_key}"
+            agenda_det = _redis_get_json(agenda_cache_key)
+            if agenda_det is None:
+                agenda_det = geclisa_client.obtener_agenda_prestador(target_pre_id, fecha_key)
+                if isinstance(agenda_det, list):
+                    _redis_set_json(agenda_cache_key, agenda_det, _TURNOS_CACHE_TTL)
+            by_tid = {
+                int(a["turno_id"]): (a.get("detalle_geclisa") or {})
+                for a in (agenda_det if isinstance(agenda_det, list) else [])
+                if isinstance(a, dict) and a.get("turno_id")
+            }
+            for item in combined:
+                if not isinstance(item, dict):
+                    continue
+                tid = item.get("turnoId")
+                if tid and int(tid) in by_tid:
+                    det = by_tid[int(tid)]
+                    if det.get("turHoraAtendido"):
+                        item["horaAtendido"] = str(det["turHoraAtendido"]).strip()
+                    if det.get("turFechaAtendido"):
+                        item["fechaAtendido"] = det["turFechaAtendido"]
+                    if det.get("turHoraEspera"):
+                        item["horaEspera"] = str(det["turHoraEspera"]).strip()
+                    if det.get("turFechaEspera"):
+                        item["fechaEspera"] = det["turFechaEspera"]
+        except Exception as enrich_exc:
+            logger.debug(f"No se pudo enriquecer horaAtendido: {enrich_exc}")
+
+    _enrich_financiador_sigla(combined)
+
+    if can_use_cache:
+        _redis_set_json(cache_key, combined, _TURNOS_CACHE_TTL)
+        if serv_id is not None:
+            return [
+                item
+                for item in combined
+                if isinstance(item, dict) and (item.get("_serv_id") == serv_id or item.get("servId") == serv_id)
+            ]
+
+    return combined
+
+
 @router.get("/turnos")
 def obtener_turnos_por_dia(
+    request: Request,
     fecha: Optional[str] = Query(default=None),
     serv_id: Optional[int] = Query(default=None),
     cons_id: Optional[int] = Query(default=None),
@@ -408,138 +688,69 @@ def obtener_turnos_por_dia(
     ocultar_atendidos_no_recep: bool = Query(default=False),
     solo_sin_diagnostico: bool = Query(default=False),
     pre_id: Optional[int] = Query(default=None),
-    ctx: Tuple[PhysicianContext, str] = Depends(_require_physician_geclisa_session),
+    _: str = Depends(_perm_ver),
 ):
-    physician, token = ctx
-    target_pre_id = _assert_same_pre_id(physician, pre_id)
+    # Ruta multi-medico solo lectura (secretarias con mis-pacientes:ver_agenda_otros)
+    actor: Optional[MisPacientesActorContext] = None
+    try:
+        actor = resolve_authenticated_rbac_actor(
+            request,
+            allowed_permissions=[("mis-pacientes", "ver_agenda_otros")],
+        )
+    except HTTPException:
+        actor = None
 
-    def _fetch_turnos():
-        from datetime import datetime
-
-        fecha_key = (fecha or datetime.now().strftime("%Y-%m-%d")).split("T")[0]
-        can_use_cache = cons_id is None and ubic_id is None and not solo_sin_diagnostico
-        cache_key = f"mp:turnos:{target_pre_id}:{fecha_key}:{int(ocultar_turnos_libres)}:{int(ocultar_atendidos_no_recep)}"
-
-        if can_use_cache:
-            cached_agenda = _redis_get_json(cache_key)
-            if isinstance(cached_agenda, list):
-                _enrich_financiador_sigla(cached_agenda)
-                if serv_id is None:
-                    return cached_agenda
-                return [
-                    item
-                    for item in cached_agenda
-                    if isinstance(item, dict) and (item.get("_serv_id") == serv_id or item.get("servId") == serv_id)
-                ]
-
-        if not can_use_cache and serv_id is not None:
-            raw_turnos = geclisa_client.get_mis_pacientes_turnos_por_dia(
-                target_pre_id,
-                token_override=token,
-                fecha=fecha,
-                serv_id=serv_id,
-                cons_id=cons_id,
-                ubic_id=ubic_id,
-                ocultar_turnos_libres=ocultar_turnos_libres,
-                ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
-                solo_sin_diagnostico=solo_sin_diagnostico,
-            )
-            _enrich_financiador_sigla(raw_turnos)
-            return raw_turnos
-
-        # Geclisa Centrovisión devuelve [] si no se especifica servId; consultar servicios del prestador secuencialmente bajo el mamparo
-        servicios = _get_servicios_cached(target_pre_id, token)
-        serv_ids = [
-            int(s["id"])
-            for s in (servicios if isinstance(servicios, list) else [])
-            if isinstance(s, dict) and s.get("id")
-        ]
-        if not serv_ids:
-            return geclisa_client.get_mis_pacientes_turnos_por_dia(
-                target_pre_id,
-                token_override=token,
-                fecha=fecha,
-                cons_id=cons_id,
-                ubic_id=ubic_id,
-                ocultar_turnos_libres=ocultar_turnos_libres,
-                ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
-                solo_sin_diagnostico=solo_sin_diagnostico,
-            )
-
-        combined = []
-        seen_keys = set()
-        for sid in serv_ids:
-            chunk = geclisa_client.get_mis_pacientes_turnos_por_dia(
-                target_pre_id,
-                token_override=token,
-                fecha=fecha,
-                serv_id=sid,
-                cons_id=cons_id,
-                ubic_id=ubic_id,
-                ocultar_turnos_libres=ocultar_turnos_libres,
-                ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
-                solo_sin_diagnostico=solo_sin_diagnostico,
-            )
-            if isinstance(chunk, list):
-                for item in chunk:
-                    if isinstance(item, dict):
-                        item.setdefault("_serv_id", sid)
-                    tid = item.get("turnoId") if isinstance(item, dict) else None
-                    key = (tid, sid) if tid else id(item)
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        combined.append(item)
-        combined.sort(key=lambda x: str((x or {}).get("hsIni") or (x or {}).get("hora") or "99:99"))
-
-        # Enriquecer con turFechaAtendido / turHoraAtendido cuando haya turnos finalizados (con caché Redis L2)
-        if any(isinstance(t, dict) and t.get("atendido") is True for t in combined):
+    if actor is not None and actor.has_perm("mis-pacientes", "ver_agenda_otros"):
+        is_cross_pre = pre_id is not None and (actor.geclisa_pre_id is None or int(pre_id) != actor.geclisa_pre_id)
+        if is_cross_pre or actor.geclisa_pre_id is None:
+            if pre_id is None or int(pre_id) <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Debe indicar un 'pre_id' válido para consultar la agenda de otro prestador.",
+                )
+            target_pre_id = int(pre_id)
             try:
-                agenda_cache_key = f"mp:turnos:{target_pre_id}:agenda_det:{fecha_key}"
-                agenda_det = _redis_get_json(agenda_cache_key)
-                if agenda_det is None:
-                    agenda_det = geclisa_client.obtener_agenda_prestador(target_pre_id, fecha_key)
-                    if isinstance(agenda_det, list):
-                        _redis_set_json(agenda_cache_key, agenda_det, _TURNOS_CACHE_TTL)
-                by_tid = {
-                    int(a["turno_id"]): (a.get("detalle_geclisa") or {})
-                    for a in (agenda_det if isinstance(agenda_det, list) else [])
-                    if isinstance(a, dict) and a.get("turno_id")
-                }
-                for item in combined:
-                    if not isinstance(item, dict):
-                        continue
-                    tid = item.get("turnoId")
-                    if tid and int(tid) in by_tid:
-                        det = by_tid[int(tid)]
-                        if det.get("turHoraAtendido"):
-                            item["horaAtendido"] = str(det["turHoraAtendido"]).strip()
-                        if det.get("turFechaAtendido"):
-                            item["fechaAtendido"] = det["turFechaAtendido"]
-                        if det.get("turHoraEspera"):
-                            item["horaEspera"] = str(det["turHoraEspera"]).strip()
-                        if det.get("turFechaEspera"):
-                            item["fechaEspera"] = det["turFechaEspera"]
-            except Exception as enrich_exc:
-                logger.debug(f"No se pudo enriquecer horaAtendido: {enrich_exc}")
+                tech_token = geclisa_client._obtener_token()
+                items = _fetch_turnos_core(
+                    target_pre_id=target_pre_id,
+                    token=tech_token,
+                    fecha=fecha,
+                    serv_id=serv_id,
+                    cons_id=cons_id,
+                    ubic_id=ubic_id,
+                    ocultar_turnos_libres=ocultar_turnos_libres,
+                    ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
+                    solo_sin_diagnostico=solo_sin_diagnostico,
+                )
+            except GeclisaBulkheadFull as exc:
+                raise HTTPException(status_code=503, detail=str(exc))
+            except Exception as exc:
+                logger.error("mis_pacientes_agenda_otros_error pre_id=%s err=%s", target_pre_id, exc)
+                raise HTTPException(status_code=502, detail="No se pudo consultar la agenda en Geclisa.")
+            logger.info(
+                "mis_pacientes_audit action=turnos_por_dia_readonly usuario_perfil_id=%s pre_id=%s endpoint=/api/mis-pacientes/turnos status=200",
+                actor.usuario_perfil_id,
+                target_pre_id,
+            )
+            return {"items": items if isinstance(items, list) else [], "readOnly": True}
 
-        _enrich_financiador_sigla(combined)
-
-        if can_use_cache:
-            _redis_set_json(cache_key, combined, _TURNOS_CACHE_TTL)
-            if serv_id is not None:
-                return [
-                    item
-                    for item in combined
-                    if isinstance(item, dict) and (item.get("_serv_id") == serv_id or item.get("servId") == serv_id)
-                ]
-
-        return combined
-
+    physician, token = _require_physician_geclisa_session(request, _)
+    target_pre_id = _assert_same_pre_id(physician, pre_id)
     return _execute_geclisa(
         physician,
         "turnos_por_dia",
         "/api/mis-pacientes/turnos-por-dia",
-        _fetch_turnos,
+        lambda: _fetch_turnos_core(
+            target_pre_id=target_pre_id,
+            token=token,
+            fecha=fecha,
+            serv_id=serv_id,
+            cons_id=cons_id,
+            ubic_id=ubic_id,
+            ocultar_turnos_libres=ocultar_turnos_libres,
+            ocultar_atendidos_no_recep=ocultar_atendidos_no_recep,
+            solo_sin_diagnostico=solo_sin_diagnostico,
+        ),
     )
 
 
@@ -672,6 +883,12 @@ def marcar_paciente_atendido(
         me_id=geclisa_body["meId"],
     )
     _invalidate_turnos_cache_for_physician(target_pre_id)
+    _autoclear_dilatacion_best_effort(
+        fecha=body.fecha,
+        turno_id=geclisa_body.get("turnoId"),
+        me_id=geclisa_body.get("meId"),
+        updated_by=physician.usuario_perfil_id,
+    )
     return res
 
 
@@ -853,3 +1070,144 @@ def sincronizar_obras_sociales_siglas(
             pass
 
     return {"synced": len(rows)}
+
+
+# ------------------------------------------------------------------
+# Dilatación (Supabase) y selector multi-médico (read-only)
+# ------------------------------------------------------------------
+
+
+@router.get("/dilatacion")
+def listar_dilatacion_por_fecha(
+    fecha: Optional[str] = Query(default=None),
+    actor: MisPacientesActorContext = Depends(_require_dilatacion_reader),
+):
+    fecha_key = (fecha or _clinic_today_iso()).split("T")[0]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", fecha_key):
+        raise HTTPException(status_code=422, detail="Formato de fecha inválido (esperado YYYY-MM-DD).")
+
+    from app.db import supabase
+
+    if supabase is None:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    res = (
+        supabase.table("turnos_dilatacion")
+        .select("*")
+        .eq("fecha", fecha_key)
+        .not_.is_("estado", "null")
+        .order("iniciado_at", desc=False)
+        .execute()
+    )
+    return {"items": res.data or []}
+
+
+@router.post("/dilatacion")
+def actualizar_estado_dilatacion(
+    body: DilatacionMutationRequest,
+    actor: MisPacientesActorContext = Depends(_require_dilatacion_writer),
+):
+    if not actor.has_perm("mis-pacientes", "gestionar_dilatacion"):
+        if actor.geclisa_pre_id is None or int(body.geclisa_pre_id) != actor.geclisa_pre_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Solo podés actualizar dilatación de tus propios turnos.",
+            )
+
+    slot_key = _build_dilatacion_slot_key(body.turno_id, body.me_id)
+    if not slot_key:
+        raise HTTPException(
+            status_code=422,
+            detail="Debe indicar turno_id > 0 o me_id > 0 para identificar el turno.",
+        )
+
+    from app.db import supabase
+
+    if supabase is None:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    rpc_params: Dict[str, Any] = {
+        "p_fecha": body.fecha,
+        "p_slot_key": slot_key,
+        "p_geclisa_pre_id": int(body.geclisa_pre_id),
+        "p_estado": body.estado,
+        "p_turno_id": _normalize_positive_int(body.turno_id),
+        "p_me_id": _normalize_positive_int(body.me_id),
+        "p_ficha_id": _normalize_positive_int(body.ficha_id),
+        "p_paciente_nombre": body.paciente_nombre,
+        "p_hora_turno": body.hora_turno,
+        "p_prestador_nombre": body.prestador_nombre,
+        "p_ubic_id": _normalize_positive_int(body.ubic_id),
+        "p_ubicacion_nombre": body.ubicacion_nombre,
+        "p_cons_id": _normalize_positive_int(body.cons_id),
+        "p_consultorio_nombre": body.consultorio_nombre,
+        "p_updated_by": actor.usuario_perfil_id,
+    }
+    try:
+        res = supabase.rpc("set_turno_dilatacion", rpc_params).execute()
+    except Exception as exc:
+        msg = str(exc)
+        if "22023" in msg or "paciente_nombre" in msg:
+            raise HTTPException(status_code=422, detail=msg)
+        logger.error(
+            "mis_pacientes_dilatacion_error usuario_perfil_id=%s slot_key=%s err=%s",
+            actor.usuario_perfil_id,
+            slot_key,
+            exc,
+        )
+        raise HTTPException(status_code=500, detail="No se pudo actualizar el estado de dilatación.")
+
+    row = res.data[0] if isinstance(res.data, list) and res.data else res.data
+    logger.info(
+        "mis_pacientes_dilatacion action=set usuario_perfil_id=%s pre_id=%s slot_key=%s estado=%s",
+        actor.usuario_perfil_id,
+        body.geclisa_pre_id,
+        slot_key,
+        body.estado,
+    )
+    return row
+
+
+@router.get("/prestadores")
+def listar_prestadores_activos(
+    actor: MisPacientesActorContext = Depends(_require_ver_agenda_otros),
+):
+    now = time.time()
+    with _catalog_cache_lock:
+        if _prestadores_cache["expires_at"] > now and isinstance(_prestadores_cache["data"], list):
+            return {"items": _prestadores_cache["data"]}
+
+    redis_items = _redis_get_json(_PRESTADORES_REDIS_KEY)
+    if isinstance(redis_items, list) and redis_items:
+        with _catalog_cache_lock:
+            _prestadores_cache["data"] = redis_items
+            _prestadores_cache["expires_at"] = time.time() + _CATALOG_CACHE_TTL
+        return {"items": redis_items}
+
+    from app.db import supabase
+
+    if supabase is None:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    res = (
+        supabase.table("prestadores")
+        .select("geclisa_pre_id, nombre_apellido")
+        .eq("activo", True)
+        .not_.is_("geclisa_pre_id", "null")
+        .order("nombre_apellido")
+        .execute()
+    )
+    items = [
+        {
+            "geclisa_pre_id": int(r["geclisa_pre_id"]),
+            "nombre": str(r.get("nombre_apellido") or f"Prestador #{r['geclisa_pre_id']}").strip(),
+        }
+        for r in (res.data or [])
+        if r.get("geclisa_pre_id")
+    ]
+    if items:
+        _redis_set_json(_PRESTADORES_REDIS_KEY, items, int(_CATALOG_CACHE_TTL))
+    with _catalog_cache_lock:
+        _prestadores_cache["data"] = items
+        _prestadores_cache["expires_at"] = time.time() + _CATALOG_CACHE_TTL
+    return {"items": items}
