@@ -1,4 +1,4 @@
-import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
+import { apiFetch } from '@/lib/api'
 
 export type EstadoPedidoMedico = 'pendiente' | 'observado' | 'hecho' | 'cancelado'
 export type WaEstadoPedido = 'no_aplica' | 'pendiente' | 'enviado' | 'fallido' | 'simulado_test'
@@ -94,9 +94,7 @@ export interface AuditoriaEventoItem {
 }
 
 async function pmFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = await getAuthHeaders(init?.headers)
-  const url = `${BACKEND_URL}/api/pendientes-medicos${path}`
-  const resp = await fetch(url, { ...init, headers })
+  const resp = await apiFetch(`/api/pendientes-medicos${path}`, init)
   if (!resp.ok) {
     let detail = `Error ${resp.status}`
     try {
@@ -189,8 +187,7 @@ export const pendientesMedicosApi = {
     ),
 
   listarMedicosActivos: async (): Promise<MedicoDestinatarioOption[]> => {
-    const headers = await getAuthHeaders()
-    const resp = await fetch(`${BACKEND_URL}/api/prestadores?solo_activos=true`, { headers })
+    const resp = await apiFetch('/api/prestadores?solo_activos=true')
     if (!resp.ok) {
       throw new Error(`No se pudo cargar el listado de médicos (${resp.status})`)
     }

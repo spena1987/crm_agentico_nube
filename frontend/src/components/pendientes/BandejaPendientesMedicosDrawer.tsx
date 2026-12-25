@@ -95,6 +95,8 @@ export default function BandejaPendientesMedicosDrawer({
   const [reasignarDialog, setReasignarDialog] = useState<{ id: string; medicoActualId: string } | null>(null)
   const [nuevoMedicoId, setNuevoMedicoId] = useState('')
   const [prestadores, setPrestadores] = useState<{ id: string; nombre_apellido: string }[]>([])
+  const [loadingPrestadores, setLoadingPrestadores] = useState(false)
+  const [prestadoresError, setPrestadoresError] = useState<string | null>(null)
 
   const [auditoriaOpenId, setAuditoriaOpenId] = useState<string | null>(null)
   const [auditoriaItems, setAuditoriaItems] = useState<AuditoriaEventoItem[]>([])
@@ -147,21 +149,31 @@ export default function BandejaPendientesMedicosDrawer({
     }
   }, [isOpen, activeTab, canVerPedidos, cargarPedidos])
 
-  useEffect(() => {
-    if (!reasignarDialog) return
-    let cancelled = false
-    pendientesMedicosApi
-      .listarMedicosActivos()
-      .then((list) => {
-        if (!cancelled) setPrestadores(list)
-      })
-      .catch(() => {
-        if (!cancelled) setPrestadores([])
-      })
-    return () => {
-      cancelled = true
+  const cargarPrestadores = useCallback(async () => {
+    setLoadingPrestadores(true)
+    setPrestadoresError(null)
+    try {
+      const list = await pendientesMedicosApi.listarMedicosActivos()
+      setPrestadores(list)
+    } catch (err: any) {
+      setPrestadores([])
+      setPrestadoresError(err?.message || 'No se pudo cargar la lista de médicos.')
+    } finally {
+      setLoadingPrestadores(false)
     }
-  }, [reasignarDialog])
+  }, [])
+
+  useEffect(() => {
+    if (isOpen && canReasignar && prestadores.length === 0 && !loadingPrestadores) {
+      void cargarPrestadores()
+    }
+  }, [isOpen, canReasignar, prestadores.length, loadingPrestadores, cargarPrestadores])
+
+  useEffect(() => {
+    if (reasignarDialog && prestadores.length === 0 && !loadingPrestadores) {
+      void cargarPrestadores()
+    }
+  }, [reasignarDialog, prestadores.length, loadingPrestadores, cargarPrestadores])
 
   const handleMarcarHecho = async (item: PedidoMedicoItem) => {
     setActionId(item.id)
@@ -745,10 +757,13 @@ export default function BandejaPendientesMedicosDrawer({
             <h3 className="text-sm font-bold text-[var(--foreground)]">Reasignar pedido a otro médico</h3>
             <select
               value={nuevoMedicoId}
+              disabled={loadingPrestadores}
               onChange={(e) => setNuevoMedicoId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs disabled:opacity-60"
             >
-              <option value="">Seleccionar nuevo médico...</option>
+              <option value="">
+                {loadingPrestadores ? 'Cargando médicos...' : 'Seleccionar nuevo médico...'}
+              </option>
               {prestadores
                 .filter((p) => p.id !== reasignarDialog.medicoActualId)
                 .map((p) => (
@@ -757,6 +772,18 @@ export default function BandejaPendientesMedicosDrawer({
                   </option>
                 ))}
             </select>
+            {prestadoresError && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-rose-600 dark:text-rose-400">
+                <span>{prestadoresError}</span>
+                <button
+                  type="button"
+                  onClick={() => void cargarPrestadores()}
+                  className="font-bold underline shrink-0"
+                >
+                  Reintentar
+                </button>
+              </div>
+            )}
             <input
               type="text"
               value={motivoText}
