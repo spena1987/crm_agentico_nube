@@ -1,8 +1,8 @@
-﻿# Flujo de Dilatación y Acceso Multi-Médico de Secretarias en Mis Pacientes
+# Flujo de Dilatación y Acceso Multi-Médico de Secretarias en Mis Pacientes
 
 *   **Author:** malko
-*   **Status:** Ready for Review
-*   **Date:** 2026-12-24
+*   **Status:** Ready for Implementation (Resolved)
+*   **Date:** 2026-12-25
 
 --------------------------------------------------------------------------------
 
@@ -10,12 +10,12 @@
 
 Esta mejora incorpora en `/mis-pacientes` un flujo de coordinación de dilatación pupilar entre consultorios médicos y el personal de atención al paciente (secretarias), eliminando las llamadas telefónicas para avisar gotas o mediciones listas. Los estados de dilatación (`DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y limpieza del estado) viven únicamente en Supabase (`public.turnos_dilatacion`) con actualización en vivo mediante Supabase Realtime y un cronómetro que corre desde la primera gota y registra además el tiempo transcurrido hasta `DILATADO`.
 
-En la fila del turno (`TurnoMedicoRow.tsx`), se consolida un único botón **Estado / Dilatación** (con `En curso [Geclisa]`, `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y `Quitar estado`) y se traslada **No atendido** (revertir `Atendido` → `En espera` en Geclisa) dentro de `ModalDetalleTurno.tsx`. Para las secretarias, se agregan dos permisos RBAC que habilitan una bandeja compartida **"En dilatación"** (autosuficiente desde Supabase, sin requerir `geclisa_pre_id` ni sesión individual de Geclisa) y un selector de prestador multi-médico en modo solo lectura.
+En la fila del turno (`TurnoMedicoRow.tsx`), se consolida un único botón **Estado** (popover/modal con `En curso [Geclisa]`, `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y `Quitar estado`) y se traslada **No atendido** (revertir `Atendido` → `En espera` en Geclisa) dentro de `ModalDetalleTurno.tsx`. Para las secretarias, se agregan dos permisos RBAC que habilitan una bandeja compartida **"En dilatación"** (autosuficiente desde Supabase, sin requerir `geclisa_pre_id` ni sesión individual de Geclisa) y un selector de prestador (`geclisa_pre_id`) multi-médico en modo solo lectura.
 
 ## The Problem
 
 1. **Dependencia del teléfono entre consultorio y sala de espera**: Hoy no existe señal visual compartida en el CRM para avisar que el médico colocó la primera gota (`DILATANDO` o `DILATAR_CON_CICLO`) ni para avisar al médico que el paciente ya está dilatado/medido (`DILATADO`), generando interrupciones y tiempos muertos.
-2. **Botones poco útiles y saturación horizontal en `TurnoMedicoRow.tsx`**: La fila fija de `lg:h-[68px]` actualmente ocupa espacio con **No atendido** (acción correctiva poco frecuente que en Geclisa revierte `Atendido` → `En espera`) y no ofrece estado de dilatación.
+2. **Acciones de baja frecuencia y saturación horizontal en `TurnoMedicoRow.tsx`**: La fila fija de `lg:h-[68px]` actualmente ocupa espacio con **No atendido** (acción correctiva poco frecuente que en Geclisa revierte `Atendido` → `En espera`) y no ofrece estado de dilatación.
 3. **Bloqueo de acceso para secretarias en `/mis-pacientes`**: `mis_pacientes_router.py` exige un registro activo en `prestadores` con `geclisa_pre_id` y sesión JWT individual de Geclisa, bloqueando con `403` cualquier `pre_id` ajeno. Darles `mis-pacientes:ver` hoy las deja atrapadas en la pantalla de perfil pendiente de vinculación.
 
 ## Goals
@@ -24,7 +24,7 @@ En la fila del turno (`TurnoMedicoRow.tsx`), se consolida un único botón **Est
 *   **G2 — Cronómetro dual de dilatación**: Al pasar a `DILATANDO` o `DILATAR_CON_CICLO` fijar `iniciado_at`; al pasar a `DILATADO` fijar `dilatado_at`, mantener el cronómetro corriendo desde `iniciado_at` y mostrar también cuánto tardó hasta `DILATADO` (`dilatado_at - iniciado_at`).
 *   **G3 — Fila limpia sin romper `lg:h-[68px]`**: Dejar en `TurnoMedicoRow.tsx` 4 botones (`Detalle`, `Estado`, `Atendido`, `Historia Clínica`), mostrar un badge compacto de dilatación con tooltip detallado, y mover **No atendido** dentro de `ModalDetalleTurno.tsx`.
 *   **G4 — Acceso de secretarias sin fricción ni riesgo de escritura cruzada**: Habilitar la bandeja **"En dilatación"** (pestaña inicial para secretarias, 100% Supabase) y un selector de prestador multi-médico solo lectura (`mis-pacientes:ver_agenda_otros`), manteniendo las mutaciones clínicas en Geclisa estrictamente bajo sesión médica individual y `pre_id` propio.
-*   **G5 — Cero impacto negativo en Supabase Disk IO**: No usar `REPLICA IDENTITY FULL`, no re-fetchar Geclisa ante eventos Realtime, y ejecutar el cronómetro 100% en el cliente.
+*   **G5 — Bajo impacto en Supabase Disk IO**: Usar `REPLICA IDENTITY DEFAULT` (sin `REPLICA IDENTITY FULL`), índice parcial `WHERE estado IS NOT NULL`, cero polling ni re-fetch a Geclisa ante eventos Realtime, y cronómetro 100% en cliente.
 
 ## Non-Goals
 
@@ -35,7 +35,7 @@ En la fila del turno (`TurnoMedicoRow.tsx`), se consolida un único botón **Est
 
 ## Open Questions
 
-*   **Q1 — Permiso del token técnico en Geclisa para leer agendas de otros `preId`**: Confirmar en Centrovisión si el token técnico de `geclisa_client` puede leer `GET /api/mis-pacientes/turnos-por-dia` y `servicios/{preId}` para cualquier médico (o si debe usarse `obtener_agenda_prestador` como fallback read-only para secretarias).
+*   **Q1 (Prerequisito Fase 0) — Permiso del token técnico en Geclisa para leer agendas de otros `preId`**: Antes de codificar `_require_agenda_reader_context`, ejecutar una única prueba HTTP con el token técnico de `geclisa_client` contra el endpoint de turnos y `servicios/{preId}` de un `pre_id` ajeno en Centrovisión. Si responde `200`, implementar únicamente esa ruta; solo si responde `403` diseñar un fallback read-only alternativo.
 
 ## Critical User Journeys (CUJs)
 
@@ -55,14 +55,13 @@ En la fila del turno (`TurnoMedicoRow.tsx`), se consolida un único botón **Est
 
 *   **Given**: La secretaria tiene además `mis-pacientes:ver_agenda_otros`.
 *   **When**: Cambia a la pestaña **Agenda por médico** y selecciona un prestador en el selector.
-*   **Then**: El backend consulta la agenda en modo solo lectura con el token técnico de Geclisa (respetando caché Redis L2 y mamparo), oculta los botones de mutación clínica de Geclisa (`En curso`, `Atendido`, `Historia Clínica`) y mantiene habilitado el control de dilatación.
+*   **Then**: El backend consulta la agenda en modo solo lectura (`readOnly: true`) con el token técnico de Geclisa (reutilizando caché Redis L2 y el mamparo de concurrencia `GeclisaBulkheadFull`), oculta los botones de mutación clínica de Geclisa (`En curso`, `Atendido`, `Historia Clínica`), deshabilita el doble clic de fila y mantiene habilitado **Detalle** y el botón **Estado** (solo dilatación).
 
 ### CUJ 4: Médico marca `Atendido` o revierte `Atendido` desde `Detalle`
 
 *   **Given**: El paciente fue atendido en consultorio.
-*   **When**: El médico marca **Atendido** (o doble clic para abrir HC), o abre **Detalle** y pulsa **No atendido (Revertir a En espera)**.
-*   **Then**: Al marcar `Atendido` desde el CRM, el backend limpia automáticamente el estado activo en `public.turnos_dilatacion` (`estado = NULL, cleared_at = now()`), retirando al paciente de la bandeja de secretarias en vivo. Si el médico necesita deshacerlo, lo ejecuta desde `ModalDetalleTurno.tsx`.
-
+*   **When**: El médico marca **Atendido** (o hace doble clic en la fila para abrir Historia Clínica, lo cual invoca implícitamente `POST /api/mis-pacientes/atendido`), o abre **Detalle** y pulsa **No atendido (Revertir a En espera)**.
+*   **Then**: Al marcar `Atendido` desde el CRM, el backend limpia automáticamente el estado activo en `public.turnos_dilatacion` (`estado = NULL, cleared_at = now(), cleared_reason = 'atendido'`), retirando al paciente de la bandeja de secretarias en vivo. Si el médico ejecuta **No atendido**, revierte `Atendido` → `En espera` en Geclisa y **no** resucita una fila de dilatación previamente limpiada.
 
 ## Technical Plan (Architecture)
 
@@ -73,22 +72,25 @@ flowchart LR
   subgraph UI["Frontend (/mis-pacientes)"]
     Doc["Vista Médico\n(Mi agenda)"]
     Sec["Vista Secretaria\n(En dilatación / Agenda por médico)"]
-    Pop["Popover/Modal\nEstado / Dilatación"]
+    Pop["Popover/Modal\nEstado"]
     Det["ModalDetalleTurno\n(+ No atendido)"]
-    Timer["Clock compartido\n(nowMs en cliente)"]
+    Timer["Clock compartido\n(nowMs 30s)"]
   end
 
   subgraph API["Backend FastAPI (mis_pacientes_router.py)"]
     D_Phy["_require_physician_geclisa_session\n(JWT Geclisa individual + pre_id propio)"]
     D_Read["_require_agenda_reader_context\n(ver_agenda_otros + token técnico)"]
-    D_Dil["_require_dilatacion_actor\n(gestionar_dilatacion / ver)"]
-    EP_Dil["GET / POST /api/mis-pacientes/dilatacion"]
+    D_Dil_R["_require_dilatacion_reader\n(ver / gestionar_dilatacion / médico)"]
+    D_Dil_W["_require_dilatacion_writer\n(gestionar_dilatacion / médico propio)"]
+    EP_Dil_G["GET /api/mis-pacientes/dilatacion"]
+    EP_Dil_P["POST /api/mis-pacientes/dilatacion"]
     EP_Ate["POST /api/mis-pacientes/atendido\n(+ auto-clear dilatación)"]
     EP_Pre["GET /api/mis-pacientes/prestadores"]
+    EP_Tur["GET /api/mis-pacientes/turnos"]
   end
 
   subgraph Data["Persistencia y Externa"]
-    SB[("Supabase Postgres\npublic.turnos_dilatacion")]
+    SB[("Supabase Postgres\npublic.turnos_dilatacion\n+ public.prestadores\n+ RPC set_turno_dilatacion")]
     RT(("Supabase Realtime\npostgres_changes\nfecha=eq.YYYY-MM-DD"))
     RD[("Redis L2\nmp:turnos:{pre_id}:*")]
     GC["Geclisa API"]
@@ -96,17 +98,21 @@ flowchart LR
 
   Doc --> Pop
   Sec --> Pop
-  Pop --> EP_Dil
+  Pop -->|"DILATANDO / DILATAR_CON_CICLO\nDILATADO / Quitar"| EP_Dil_P
+  Pop -->|"En curso [Geclisa]"| D_Phy
   Doc --> EP_Ate
   Det --> D_Phy
-  Doc --> D_Phy
-  Sec --> D_Read
-  Sec --> D_Dil
-  EP_Dil --> D_Dil --> SB
+  Doc --> EP_Tur
+  Sec --> EP_Tur
+  Sec --> EP_Pre
+  Sec --> EP_Dil_G
+  EP_Dil_G --> D_Dil_R --> SB
+  EP_Dil_P --> D_Dil_W --> SB
   EP_Ate --> D_Phy --> GC
   EP_Ate --> SB
-  D_Read --> EP_Pre
-  D_Read --> RD --> GC
+  EP_Pre --> D_Read
+  EP_Pre --> SB
+  EP_Tur --> D_Read --> RD --> GC
   SB --> RT
   RT --> Doc
   RT --> Sec
@@ -116,7 +122,7 @@ flowchart LR
 
 ### 2. Modelo de datos en Supabase (`public.turnos_dilatacion`)
 
-Los estados de dilatación viven exclusivamente en Supabase. Como existen turnos sin `turnoId` (por ejemplo, `sinturno_enespera` que solo posee `meId`), la identidad del registro usa una clave determinística `slot_key`:
+Los estados de dilatación viven exclusivamente en Supabase. La columna `fecha` (`date`, `YYYY-MM-DD`) corresponde siempre a la fecha operativa en zona horaria local de la clínica (`America/Argentina/Buenos_Aires`), nunca a `date.today()` en UTC. Como existen turnos sin `turnoId` (por ejemplo, `sinturno_enespera` que solo posee `meId`), la identidad del registro usa una clave determinística `slot_key`:
 
 - Si existe `turnoId > 0`: `slot_key = "turno:{turnoId}"`.
 - Si no existe `turnoId` y existe `meId > 0`: `slot_key = "me:{meId}"`.
@@ -124,17 +130,17 @@ Los estados de dilatación viven exclusivamente en Supabase. Como existen turnos
 | Columna | Tipo | Restricción / Descripción |
 |---|---|---|
 | `id` | `uuid` | PK, `gen_random_uuid()` |
-| `fecha` | `date` | `NOT NULL` (día de la agenda, `YYYY-MM-DD`) |
+| `fecha` | `date` | `NOT NULL` (día de la agenda en `America/Argentina/Buenos_Aires`) |
 | `slot_key` | `text` | `NOT NULL` (`turno:{id}` o `me:{id}`) |
 | `turno_id` | `bigint` | Nullable |
 | `me_id` | `bigint` | Nullable |
-| `ficha_id` | `bigint` | Nullable |
+| `ficha_id` | `bigint` | Nullable (trazabilidad operativa) |
 | `geclisa_pre_id` | `integer` | `NOT NULL` |
 | `estado` | `text` | Nullable; `CHECK (estado IS NULL OR estado IN ('DILATANDO', 'DILATAR_CON_CICLO', 'DILATADO'))` |
 | `iniciado_at` | `timestamptz` | Nullable; se fija al entrar a `DILATANDO` o `DILATAR_CON_CICLO` si estaba vacío |
 | `dilatado_at` | `timestamptz` | Nullable; se fija al pasar a `DILATADO` |
 | `cleared_at` | `timestamptz` | Nullable; se fija al quitar estado o marcar `Atendido` |
-| `cleared_reason` | `text` | Nullable (`'manual'`, `'atendido'`) |
+| `cleared_reason` | `text` | Nullable (`'manual'`, `'atendido'`) — trazabilidad operativa |
 | `paciente_nombre` | `text` | `NOT NULL` (snapshot para bandeja de secretarias sin consultar Geclisa) |
 | `hora_turno` | `text` | Nullable |
 | `prestador_nombre` | `text` | Nullable |
@@ -149,31 +155,34 @@ Los estados de dilatación viven exclusivamente en Supabase. Como existen turnos
 - `UNIQUE (fecha, slot_key)` para permitir `UPSERT` idempotente desde cualquier médico o secretaria.
 - Índice parcial para la bandeja activa: `CREATE INDEX idx_turnos_dilatacion_activos ON public.turnos_dilatacion (fecha, geclisa_pre_id) WHERE estado IS NOT NULL;`.
 
-**Seguridad (RLS) y publicación Realtime**:
+**Seguridad (RLS), soft-clear y publicación Realtime**:
 - RLS habilitada en `public.turnos_dilatacion`.
-- Política de `SELECT` para usuarios autenticados que posean acceso al módulo (`mis-pacientes:ver` o `mis-pacientes:gestionar_dilatacion`) o vía `service_role`.
-- **Sin políticas de `INSERT`/`UPDATE`/`DELETE` directas desde el cliente**: toda mutación pasa por FastAPI (`service_role`), garantizando validación de RBAC, reglas del cronómetro dual y consistencia del `cleared_at`.
-- Se agrega la tabla a la publicación `supabase_realtime` usando el `REPLICA IDENTITY DEFAULT` (no se activa `REPLICA IDENTITY FULL` para proteger Disk IO en Supabase). Como el `UNIQUE (fecha, slot_key)` y la clave `id` ya forman parte del payload de `UPDATE`, cada cliente reemplaza o elimina la entrada en su `Map` local usando `payload.new`.
+- Política de `SELECT` para usuarios `authenticated` usando un predicado SQL `STABLE` sobre `auth.uid()` alineado al esquema existente (`usuarios_perfil` + `rol_permisos` para `mis-pacientes:ver` o `mis-pacientes:gestionar_dilatacion`), sin introducir JWT claims custom. `anon` no tiene acceso.
+- **Sin políticas de `INSERT`/`UPDATE`/`DELETE` directas desde el cliente**: toda mutación pasa por FastAPI (`service_role`).
+- **Solo soft-clear (`estado = NULL`)**: los `DELETE` duros están prohibidos sobre `public.turnos_dilatacion`, garantizando que con `REPLICA IDENTITY DEFAULT` (sin `REPLICA IDENTITY FULL` para proteger Disk IO en Supabase) cada `UPDATE` incluya `slot_key` en `payload.new`.
+- Se agrega la tabla a la publicación `supabase_realtime`.
 
-### 3. Reglas de transición y cronómetro dual
+### 3. Reglas de transición atómicas (RPC SQL) y cronómetro dual
 
-Las transiciones son libres entre estados y se resuelven íntegramente en el backend usando `now = datetime.now(timezone.utc)`:
+Las transiciones son libres entre estados y se ejecutan de forma **atómica en Postgres** mediante la función `public.set_turno_dilatacion(...)` (invocada vía `supabase.rpc(...)` por FastAPI `service_role`), evitando carreras entre médico y secretaria o sobrescritura del snapshot con valores nulos/parciales:
 
+- **Merge del snapshot**: en `ON CONFLICT (fecha, slot_key) DO UPDATE`, cada columna del snapshot usa `COALESCE(EXCLUDED.col, turnos_dilatacion.col)`. Al insertar una fila nueva, `paciente_nombre` no vacío y `geclisa_pre_id` son obligatorios.
 - **`DILATANDO` o `DILATAR_CON_CICLO`**:
-  - Si no hay `iniciado_at` activo (o estaba limpio con `estado IS NULL`), fija `iniciado_at = now`.
-  - Si ya tenía `iniciado_at` (por ejemplo, pasa de `DILATANDO` a `DILATAR_CON_CICLO` o regresa desde `DILATADO`), **preserva `iniciado_at`**.
-  - Al salir de `DILATADO` hacia `DILATANDO` / `DILATAR_CON_CICLO`, limpia `dilatado_at = NULL`.
-  - Limpia `cleared_at = NULL`, `cleared_reason = NULL`.
+  - Si `turnos_dilatacion.estado IS NULL` o `turnos_dilatacion.iniciado_at IS NULL`, fija `iniciado_at = now()`.
+  - Si ya estaba en estado activo con `iniciado_at`, **preserva `iniciado_at`**.
+  - Limpia `dilatado_at = NULL`, `cleared_at = NULL`, `cleared_reason = NULL`.
 - **`DILATADO`**:
-  - Conserva `iniciado_at` (si por transición directa no existía, fija `iniciado_at = now`).
-  - Fija `dilatado_at = now` (si ya estaba en `DILATADO`, no lo pisa para evitar saltos por doble clic).
+  - Conserva `iniciado_at` (o `now()` si no existía).
+  - Fija `dilatado_at = COALESCE(turnos_dilatacion.dilatado_at, now())` cuando ya estaba en `DILATADO` (idempotente ante doble clic); si entra desde otro estado, fija `dilatado_at = now()`.
   - Limpia `cleared_at = NULL`, `cleared_reason = NULL`.
-- **`QUITAR` (`estado = null`) o auto-clear por `Atendido`**:
-  - Deja `estado = NULL`, `cleared_at = now`, `cleared_reason = 'manual' | 'atendido'`.
-  - Conserva `iniciado_at` y `dilatado_at` en la fila para trazabilidad del día (el índice parcial `WHERE estado IS NOT NULL` la retira de la bandeja activa).
+- **`QUITAR` (`estado = null`)**:
+  - Deja `estado = NULL`, `cleared_at = now()`, `cleared_reason = 'manual'`.
+  - Conserva `iniciado_at` y `dilatado_at` para trazabilidad del día (el índice parcial `WHERE estado IS NOT NULL` la retira de la bandeja activa).
+- **Ortogonalidad con Geclisa**: `En curso [Geclisa]` y los estados de dilatación son ortogonales. `Quitar estado` limpia **solo** Supabase; no revierte `En curso` en Geclisa. `No atendido` (`Atendido` → `En espera`) **no** resucita una fila previamente limpiada.
 
 **Visualización del tiempo (100% cliente)**:
 - Un único `setInterval` compartido a nivel de página actualiza `nowMs` cada 30 segundos (evita N timers por fila).
+- Toda diferencia de tiempo se acota con `Math.max(0, nowMs - startMs)` para evitar valores negativos ante desvío de reloj local.
 - En `DILATANDO` / `DILATAR_CON_CICLO`: muestra `total = nowMs - iniciado_at` (ej. `14 min`).
 - En `DILATADO`: mantiene corriendo el total desde `iniciado_at` y muestra el corte hasta dilatación (`dilatado_at - iniciado_at`), por ejemplo `Dilatado 18m • Total 24m` en la bandeja o en el tooltip de la fila compacta.
 
@@ -181,54 +190,59 @@ Las transiciones son libres entre estados y se resuelven íntegramente en el bac
 
 Se agregan dos permisos en el esquema `modulos` / `permisos` / `rol_permisos` existente (sin bypass de admin):
 
-- `mis-pacientes:ver` (existente): acceso a la ruta `/mis-pacientes`.
-- `mis-pacientes:gestionar_estado` (existente): mutaciones clínicas en Geclisa (`En curso`, `Atendido`, `No atendido`, apertura HC).
-- `mis-pacientes:configurar_filtros` (existente): guardar filtros y nivel de privacidad en Geclisa.
-- `mis-pacientes:gestionar_dilatacion` (**nuevo**): leer bandeja **"En dilatación"** y cambiar estados en `public.turnos_dilatacion` sin requerir `geclisa_pre_id` ni sesión Geclisa.
+- `mis-pacientes:ver` (existente): acceso de lectura a `/mis-pacientes`.
+- `mis-pacientes:gestionar_estado` (existente): mutaciones clínicas en Geclisa (`en-curso/marcar`, `en-curso/cerrar`, `atendido`, `no-atendido`, apertura HC).
+- `mis-pacientes:configurar_filtros` (existente): guardar filtros y nivel de privacidad en Geclisa (`POST /api/mis-pacientes/filtros`, privacidad).
+- `mis-pacientes:gestionar_dilatacion` (**nuevo**): mutar estados en `public.turnos_dilatacion` (y acceso a la bandeja **"En dilatación"** sin requerir `geclisa_pre_id` ni sesión Geclisa).
 - `mis-pacientes:ver_agenda_otros` (**nuevo**): listar prestadores y consultar agenda de cualquier `pre_id` en modo solo lectura con el token técnico de Geclisa.
 
+En `backend/app/auth.py` se agrega un helper reutilizable (alineado a `PhysicianContext` / `resolve_authenticated_physician`) que resuelve el usuario autenticado con `usuario_perfil_id`, permisos efectivos y `geclisa_pre_id` opcional sin exigir fila en `prestadores`.
+
 En `backend/app/routers/mis_pacientes_router.py`:
-- **`_require_physician_geclisa_session`** (sin cambios): exige `resolve_authenticated_physician(...)` + token JWT individual de Geclisa y `_assert_same_pre_id`. Sigue protegiendo todas las mutaciones clínicas (`en-curso`, `atendido`, `no-atendido`, `guardar-filtros`, `privacidad`, `validar-apertura-hc`).
-- **`_require_dilatacion_actor`** (**nueva**): valida JWT de Supabase y exige al menos `mis-pacientes:gestionar_dilatacion` o `mis-pacientes:ver`. Devuelve `usuario_perfil_id` y si tiene `geclisa_pre_id` opcional.
-- **`_require_agenda_reader_context`** (**nueva**): si el usuario tiene `mis-pacientes:ver_agenda_otros` y pide un `pre_id` distinto al propio (o no tiene sesión Geclisa propia), resuelve la lectura usando `geclisa_client` con token técnico (reutilizando caché Redis L2 `mp:turnos:{pre_id}:*` y mamparo), marcando `readOnly: true` en la respuesta. Si tiene sesión médica propia y pide su `pre_id`, mantiene el flujo actual.
+- **`_require_physician_geclisa_session`** (sin cambios): exige `resolve_authenticated_physician(...)` + token JWT individual de Geclisa y `_assert_same_pre_id`. Protege todas las mutaciones clínicas (`POST /en-curso/marcar`, `POST /en-curso/cerrar`, `POST /atendido`, `POST /no-atendido`, `POST /filtros`, privacidad y validación HC).
+- **`_require_dilatacion_reader`** (**nueva**): para `GET /api/mis-pacientes/dilatacion`; exige `mis-pacientes:ver`, `mis-pacientes:gestionar_dilatacion` o médico con `geclisa_pre_id`.
+- **`_require_dilatacion_writer`** (**nueva**): para `POST /api/mis-pacientes/dilatacion`; exige `mis-pacientes:gestionar_dilatacion` **o** médico con `geclisa_pre_id` mutando únicamente su propio `geclisa_pre_id`.
+- **`_require_agenda_reader_context`** (**nueva**): para `GET /api/mis-pacientes/turnos` y `GET /api/mis-pacientes/prestadores`; si el usuario tiene `mis-pacientes:ver_agenda_otros` y pide un `pre_id` distinto al propio (o no tiene sesión Geclisa propia), rechaza `pre_id` faltante/inválido con `400`/`422`, consulta vía `geclisa_client` con token técnico (reutilizando caché Redis L2 `mp:turnos:{pre_id}:*` y mamparo `GeclisaBulkheadFull`) y devuelve `readOnly: true`.
 
 ### 5. Contratos de endpoints nuevos y modificados
 
-| Endpoint | Dependencia | Comportamiento |
+| Endpoint | Dependencia | Contrato / Comportamiento |
 |---|---|---|
-| `GET /api/mis-pacientes/dilatacion?fecha=YYYY-MM-DD` | `_require_dilatacion_actor` | Devuelve las filas activas (`estado IS NOT NULL`) de esa fecha desde Supabase en una sola consulta indexada. No llama a Geclisa. |
-| `POST /api/mis-pacientes/dilatacion` | `_require_dilatacion_actor` | Valida transición, calcula `slot_key` y timestamps en UTC, hace `UPSERT` por `(fecha, slot_key)` con snapshot mínimo del turno y devuelve la fila actualizada. |
-| `GET /api/mis-pacientes/prestadores` | `mis-pacientes:ver_agenda_otros` | Devuelve la lista de prestadores activos con `geclisa_pre_id` desde `public.prestadores` (cacheada en RAM/Redis) para el selector multi-médico. |
-| `GET /api/mis-pacientes/turnos-por-dia` | `_require_agenda_reader_context` | Si se consulta como lector multi-médico (`readOnly`), omite acciones clínicas y usa token técnico (sujeto a validación de **Q1**; fallback: `obtener_agenda_prestador`). |
-| `POST /api/mis-pacientes/atendido` | `_require_physician_geclisa_session` | Tras confirmar éxito en Geclisa, ejecuta un `UPDATE` best-effort en `public.turnos_dilatacion` (`estado = NULL, cleared_at = now(), cleared_reason = 'atendido'`). Si falla la limpieza en Supabase, registra warning en log y no revierte el éxito de Geclisa. |
+| `GET /api/mis-pacientes/dilatacion?fecha=YYYY-MM-DD` | `_require_dilatacion_reader` | Devuelve `{ items: TurnoDilatacionRecord[] }` con filas activas (`estado IS NOT NULL`) de esa fecha desde Supabase en una consulta indexada. No llama a Geclisa. |
+| `POST /api/mis-pacientes/dilatacion` | `_require_dilatacion_writer` | Request Pydantic: `fecha` (`YYYY-MM-DD`), `geclisa_pre_id` (`int > 0`), `turno_id` (`Optional[int]`), `me_id` (`Optional[int]`), `ficha_id` (`Optional[int]`), `estado` (`'DILATANDO' \| 'DILATAR_CON_CICLO' \| 'DILATADO' \| null`), y snapshot opcional (`paciente_nombre`, `hora_turno`, `prestador_nombre`, `ubic_id`, `ubicacion_nombre`, `cons_id`, `consultorio_nombre`, con longitudes acotadas). Valida `turno_id > 0` o `me_id > 0` (si ambos faltan o son `<= 0` → `422`), exige `paciente_nombre` no vacío al insertar, calcula `slot_key`, invoca RPC `public.set_turno_dilatacion(...)` y devuelve la fila actualizada (`TurnoDilatacionRecord`). |
+| `GET /api/mis-pacientes/prestadores` | `mis-pacientes:ver_agenda_otros` | Devuelve `{ items: PrestadorSelectorItem[] }` (`geclisa_pre_id`, `nombre`) de `public.prestadores` activos, con caché Redis/RAM clave `mp:prestadores_activos` (TTL `300s`, igual a `_CATALOG_CACHE_TTL`). |
+| `GET /api/mis-pacientes/turnos` | `_require_agenda_reader_context` | Ruta real existente (`turnos-por-dia` solo es etiqueta de log). Acepta `pre_id` opcional para lectores con `ver_agenda_otros` (si no tienen `geclisa_pre_id` y lo omiten → `400`/`422`) y retorna bandera `readOnly: true` en modo lectura multi-médico. Sujeto a validación previa de **Q1** en Fase 0. |
+| `POST /api/mis-pacientes/atendido` | `_require_physician_geclisa_session` | Se agrega `fecha: Optional[str]` a `TurnoEstadoActionRequest` (default: hoy en `America/Argentina/Buenos_Aires`), normalizando `0 -> None` para `turno_id`/`me_id`. Tras éxito en Geclisa, ejecuta un `UPDATE` best-effort: `WHERE fecha = :fecha AND estado IS NOT NULL AND (slot_key = :turno_key OR (:me_id IS NOT NULL AND me_id = :me_id))` seteando `estado = NULL, cleared_at = now(), cleared_reason = 'atendido'`. Si falla Supabase, registra warning (`dilatacion_autoclear_failed`) y no revierte el `200` de Geclisa. |
 
 ### 6. Suscripción Supabase Realtime en frontend
 
 - Un único canal por pestaña activa de `/mis-pacientes`: `supabase.channel("dilatacion:{fecha}")`.
-- Suscripción a `postgres_changes` con `event: '*'`, `schema: 'public'`, `table: 'turnos_dilatacion'`, `filter: 'fecha=eq.{fecha}'`.
+- Suscripción a `postgres_changes` con `event: '*'`, `schema: 'public'`, `table: 'turnos_dilatacion'`, `filter: 'fecha=eq.{fecha}'` (solo `INSERT`/`UPDATE`, ya que `DELETE` duros están prohibidos).
 - Al cambiar de fecha, se desuscribe del canal anterior y se carga el snapshot inicial con `GET /api/mis-pacientes/dilatacion?fecha=...`.
-- Ante cada evento Realtime:
-  - Si `payload.new.estado` es no nulo, se actualiza la clave `slot_key` en el `Map<string, TurnoDilatacion>` en memoria.
-  - Si `payload.new.estado` es `null` (o `DELETE`), se elimina la clave del `Map` en memoria.
-  - **No se ejecuta re-fetch a Geclisa ni a `GET /api/mis-pacientes/dilatacion`**.
+- Un único `Map<string, TurnoDilatacionRecord>` indexado por `slot_key`, con **guard monotónico** para toda escritura (`GET`, `POST` o Realtime): solo aplica el registro entrante si `!existing || incoming.updated_at >= existing.updated_at`.
+- Si `payload.new.estado` es no nulo, actualiza la clave `slot_key`; si `payload.new.estado` es `null`, la elimina del `Map`.
+- **Resync al reconectar**: dentro del callback `SUBSCRIBED` tras una desconexión (`CHANNEL_ERROR`/`TIMED_OUT`), en el botón **Actualizar** y en `visibilitychange`, ejecuta `GET /api/mis-pacientes/dilatacion?fecha=...`.
+- **No se ejecuta re-fetch a Geclisa**.
 
 ### 7. Arquitectura de UI (`/mis-pacientes`)
 
-- **Pestañas según permisos**:
-  - Si el usuario tiene `mis-pacientes:gestionar_dilatacion` y **no** tiene `geclisa_pre_id` (secretaria): aterriza en **En dilatación**.
-  - Si el usuario tiene `geclisa_pre_id` (médico): aterriza en **Mi agenda** (y puede ver la pestaña **En dilatación** si también posee el permiso).
-  - Si el usuario tiene `mis-pacientes:ver_agenda_otros`: se habilita la pestaña **Agenda por médico** con selector de prestador en modo solo lectura (oculta `Atendido`, `En curso`, `No atendido`, `Historia Clínica`, `filtros` y `privacidad`, manteniendo `Detalle` y el control de dilatación).
+- **Orden de pestaña inicial según permisos**:
+  1. Médico con `geclisa_pre_id` → **Mi agenda** (muestra **En dilatación** si también tiene `gestionar_dilatacion`).
+  2. Usuario con `mis-pacientes:gestionar_dilatacion` (sin `geclisa_pre_id`) → **En dilatación**.
+  3. Usuario con solo `mis-pacientes:ver_agenda_otros` → **Agenda por médico**.
+  4. Usuario con solo `mis-pacientes:ver` → **En dilatación** (solo lectura).
 - **Consolidación de `TurnoMedicoRow.tsx` (altura fija `lg:h-[68px]`)**:
-  - Quedan **4 botones**: **Detalle**, **Estado** (abre popover/modal), **Atendido**, **Historia Clínica**.
-  - El botón **Estado** refleja el estado activo (dilatación o `En curso [Geclisa]`) con color distintivo y abre un popover/modal con: `En curso [Geclisa]` (solo con sesión médica y `meId`), `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y `Quitar estado`.
-  - Junto al nombre o estado se muestra un badge compacto de dilatación (ej. `Dilatando · 12m`, `Ciclo · 8m`, `Dilatado · 18m/24m`) con `title` tooltip completo.
+  - Quedan **4 botones**: **Detalle**, **Estado** (abre `EstadoDilatacionPopover`), **Atendido**, **Historia Clínica**.
+  - El botón **Estado** refleja el estado activo (dilatación o `En curso [Geclisa]`) con color distintivo y abre el popover/modal con: `En curso [Geclisa]` (solo con sesión médica y `meId`), `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y `Quitar estado`.
+  - Actualización **confirmada por servidor** (spinner breve deshabilitando el popover y toast de error si falla, sin rollback optimista).
+  - En modo `readOnly` (**Agenda por médico**), oculta `Atendido` e `Historia Clínica`, deshabilita `onDoubleClickAbrir` y ajusta el `title` de la fila; mantiene **Detalle** y **Estado** (solo dilatación si posee `gestionar_dilatacion`).
+  - Badge compacto de dilatación con `title` tooltip completo cuando exista entrada activa en el `Map`.
 - **Reubicación de `No atendido` en `ModalDetalleTurno.tsx`**:
-  - El botón **No atendido (Revertir a En espera)** aparece en el footer del modal solo cuando el usuario tiene sesión médica propia y el turno tiene `meId` (`isAtendido` o estado `Atendido` en Geclisa).
+  - El botón **No atendido (Revertir a En espera)** aparece en el footer del modal solo cuando el usuario tiene sesión médica propia y el turno cuenta con `meId` (estado `Atendido`).
 - **Bandeja compartida `BandejaDilatacion.tsx`**:
   - Consume únicamente el `Map` alimentado por `GET /api/mis-pacientes/dilatacion` + Realtime.
   - Filtros en cliente: búsqueda por paciente, sede (`ubic_id`), médico (`geclisa_pre_id`) y estado (`Todos`, `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO`).
-  - Orden sugerido: `DILATADO` primero (para llamada inmediata), luego `DILATAR_CON_CICLO` y `DILATANDO` ordenados por `iniciado_at` ascendente (más tiempo esperando primero).
-
+  - Orden determinístico: tupla `(prioridad_estado, iniciado_at ASC)` con `DILATADO = 0`, `DILATAR_CON_CICLO = 1`, `DILATANDO = 2`.
 
 ## Alternatives Considered
 
@@ -236,10 +250,10 @@ En `backend/app/routers/mis_pacientes_router.py`:
 - **Por qué se descartó**: Geclisa no modela estos estados de forma nativa, sus DTOs rechazan propiedades adicionales (`additionalProperties: false`) y escribir en observaciones del turno contaminaría datos clínicos/administrativos, además de impedir el flujo independiente de secretarias sin sesión médica individual.
 
 ### A2. Usar `REPLICA IDENTITY FULL` o polling periódico a Geclisa para la bandeja de secretarias
-- **Por qué se descartó**: El proyecto ya mitigó presión de Disk IO en Supabase evitando patrones costosos de replicación. Con `REPLICA IDENTITY DEFAULT` y `UNIQUE (fecha, slot_key)` el payload `UPDATE` trae los campos necesarios para actualizar el `Map` en memoria. Hacer polling a Geclisa desde múltiples secretarias saturaría el mamparo (`GeclisaBulkheadFull`).
+- **Por qué se descartó**: El proyecto ya mitigó presión de Disk IO en Supabase evitando patrones costosos de replicación. Con `REPLICA IDENTITY DEFAULT` y soft-clear (`estado = NULL`) el payload `UPDATE` trae los campos necesarios para actualizar el `Map` en memoria. Hacer polling a Geclisa desde múltiples secretarias saturaría el mamparo (`GeclisaBulkheadFull`).
 
 ### A3. Permitir escritura directa desde el frontend a `public.turnos_dilatacion` vía Supabase JS
-- **Por qué se descartó**: Duplicaría la lógica del cronómetro dual (`iniciado_at` / `dilatado_at`) y el control de RBAC entre cliente y servidor. Centralizar las mutaciones en FastAPI (`service_role`) garantiza una única fuente de verdad, trazabilidad de `updated_by` y limpieza automática desde `POST /api/mis-pacientes/atendido`.
+- **Por qué se descartó**: Duplicaría la lógica del cronómetro dual (`iniciado_at` / `dilatado_at`) y el control de RBAC entre cliente y servidor. Centralizar las mutaciones en FastAPI (`service_role`) + RPC `set_turno_dilatacion` garantiza una única fuente de verdad, trazabilidad de `updated_by` y limpieza automática desde `POST /api/mis-pacientes/atendido`.
 
 ### A4. Mantener 5 o 6 botones visibles en `TurnoMedicoRow.tsx`
 - **Por qué se descartó**: Rompe la altura fija `lg:h-[68px]` y genera saltos de línea en pantallas estándar. Consolidar **En curso** y las opciones de dilatación en un único botón **Estado** y mover **No atendido** dentro de `ModalDetalleTurno.tsx` mantiene 4 botones uniformes.
@@ -253,22 +267,23 @@ En `backend/app/routers/mis_pacientes_router.py`:
 ## Non-Functional Requirements
 
 ### Seguridad y Control de Acceso
-- Toda mutación en `public.turnos_dilatacion` pasa por FastAPI autenticando el JWT de Supabase y validando el permiso explícito (`mis-pacientes:gestionar_dilatacion` o `mis-pacientes:ver`), sin bypass de administrador.
-- Ningún usuario sin sesión médica individual en Geclisa y `geclisa_pre_id` propio puede ejecutar `en-curso`, `atendido`, `no-atendido`, `guardar-filtros`, `privacidad` ni abrir `Historia Clínica`.
-- La tabla `public.turnos_dilatacion` mantiene RLS habilitada con `SELECT` acotado y sin políticas de escritura para clientes `anon` o `authenticated`.
+- `GET /api/mis-pacientes/dilatacion` requiere `mis-pacientes:ver`, `mis-pacientes:gestionar_dilatacion` o médico con `geclisa_pre_id`. `POST /api/mis-pacientes/dilatacion` requiere `mis-pacientes:gestionar_dilatacion` o médico operando su propio `geclisa_pre_id`. Sin bypass de administrador.
+- Ningún usuario sin sesión médica individual en Geclisa y `geclisa_pre_id` propio puede ejecutar `en-curso/marcar`, `en-curso/cerrar`, `atendido`, `no-atendido`, `filtros`, `privacidad` ni abrir `Historia Clínica`.
+- La tabla `public.turnos_dilatacion` mantiene RLS habilitada con `SELECT` acotado (predicado SQL `STABLE` sin JWT claims custom) y sin políticas de escritura ni `DELETE` duros para clientes `anon` o `authenticated`.
 - Los datos de snapshot en `public.turnos_dilatacion` se limitan a lo mínimo necesario para operar la bandeja (nombre, hora, prestador, sede, consultorio); no se duplican teléfonos, correos, diagnósticos ni obra social completa.
 
 ### Rendimiento y Uso de Recursos
 - **Supabase Disk IO**: `REPLICA IDENTITY DEFAULT` en `public.turnos_dilatacion`, índice parcial `WHERE estado IS NOT NULL`, filtro `fecha=eq.YYYY-MM-DD` en Realtime y cero re-fetches a Geclisa ante eventos Realtime.
-- **Carga inicial de bandeja**: Una sola consulta indexada por `fecha` (`< 100 ms` esperados para un día operativo típico).
-- **Tráfico Geclisa**: La pestaña **En dilatación** no realiza llamadas a Geclisa. La pestaña **Agenda por médico** reutiliza el caché Redis L2 (`mp:turnos:{pre_id}:*`) y el mamparo existente de `geclisa_client`.
+- **Carga inicial de bandeja**: Una sola consulta indexada por `fecha` (`< 100 ms` esperados para ~100–500 filas del día).
+- **Tráfico Geclisa**: La pestaña **En dilatación** no realiza llamadas a Geclisa. La pestaña **Agenda por médico** reutiliza el caché Redis L2 (`mp:turnos:{pre_id}:*`) y el mamparo `GeclisaBulkheadFull`.
 - **Renderizado en cliente**: Un único `setInterval` compartido de 30 segundos por vista actualiza `nowMs` para todas las filas visibles.
 
 ### Confiabilidad y Degradación Graciosa
-- **Auto-clear best-effort en `Atendido`**: Si Geclisa confirma `Atendido` pero falla el `UPDATE` en `public.turnos_dilatacion`, se registra un `warning` en el log y se devuelve éxito al médico (no se bloquea el flujo clínico por una falla secundaria de la bandeja).
+- **Atomicidad de transiciones**: La RPC `public.set_turno_dilatacion` evita carreras de concurrencia sobre `iniciado_at`, `dilatado_at` y snapshot.
+- **Auto-clear best-effort en `Atendido`**: Si Geclisa confirma `Atendido` pero falla el `UPDATE` en `public.turnos_dilatacion`, se registra un `warning` (`dilatacion_autoclear_failed`) y se devuelve `200` al médico.
 - **Idempotencia en `DILATADO`**: Reenviar `DILATADO` sobre un turno ya dilatado no sobrescribe `dilatado_at` ni `iniciado_at`.
-- **Fallback ante desconexión Realtime**: El botón **Actualizar** de `/mis-pacientes` y el evento `visibilitychange` (al volver foco a la pestaña) recargan `GET /api/mis-pacientes/dilatacion?fecha=...` para resincronizar el `Map` local.
-- **Tolerancia a **Q1****: Si el token técnico de Geclisa no tiene permiso en Centrovisión para `GET /api/mis-pacientes/turnos-por-dia` de terceros, la vista **Agenda por médico** degrada usando `obtener_agenda_prestador` en modo solo lectura sin afectar la bandeja **En dilatación**.
+- **Resync ante desconexión Realtime**: Se recarga `GET /api/mis-pacientes/dilatacion?fecha=...` al reconectar (`SUBSCRIBED`), al volver foco (`visibilitychange`) y al pulsar **Actualizar**.
+- **Tolerancia a Q1:** Se valida en Fase 0 antes de implementar `_require_agenda_reader_context`; la bandeja **En dilatación** no depende de `Q1`.
 
 ### Observabilidad
 - Logs estructurados en FastAPI para cada transición de dilatación (`mis_pacientes_dilatacion action=... usuario_perfil_id=... pre_id=... slot_key=... estado=...`), manteniendo el formato actual de `mis_pacientes_audit`.
@@ -279,84 +294,89 @@ En `backend/app/routers/mis_pacientes_router.py`:
 - Los nuevos permisos RBAC (`mis-pacientes:gestionar_dilatacion`, `mis-pacientes:ver_agenda_otros`) se asignan explícitamente por rol/usuario, sin alterar el comportamiento actual de `Agenda Geclisa` ni `RecepcionPacientesDia`.
 - Un médico que ya usa `/mis-pacientes` sigue aterrizando en **Mi agenda** al desplegar la mejora.
 
-
 ## Detailed Implementation Plan
 
-### Fase 1: Base de datos y permisos RBAC (Supabase)
-1. **Nueva migración `database/migrations/20261225_turnos_dilatacion_y_rbac.sql`**:
-   - Crear tabla `public.turnos_dilatacion` con `UNIQUE (fecha, slot_key)`, `CHECK` de estados (`DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO`), campos del cronómetro dual (`iniciado_at`, `dilatado_at`, `cleared_at`, `cleared_reason`), snapshot mínimo del turno (`paciente_nombre`, `hora_turno`, `prestador_nombre`, `ubic_id`, `ubicacion_nombre`, `cons_id`, `consultorio_nombre`), `updated_by` y `updated_at`.
+### Fase 0: Prerequisito (`Q1`)
+1. **Validación HTTP en Centrovisión**:
+   - Probar con el token técnico de `geclisa_client` la lectura del endpoint de turnos y `servicios/{preId}` para un `pre_id` distinto.
+   - Si responde `200`, continuar con Fase 1–4 usando ese único flujo. Si responde `403`, definir fallback read-only antes de iniciar Fase 2.
+
+### Fase 1: Base de datos, RPC atómica y permisos RBAC (Supabase)
+2. **Nueva migración `database/migrations/20261225_turnos_dilatacion_y_rbac.sql`**:
+   - Crear tabla `public.turnos_dilatacion` con `UNIQUE (fecha, slot_key)`, `CHECK` de estados (`DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO`), campos del cronómetro dual (`iniciado_at`, `dilatado_at`, `cleared_at`, `cleared_reason`), snapshot mínimo, `ficha_id`, `updated_by` y `updated_at`.
    - Crear índice parcial `idx_turnos_dilatacion_activos` sobre `(fecha, geclisa_pre_id) WHERE estado IS NOT NULL`.
-   - Habilitar RLS con política de `SELECT` para usuarios autenticados con acceso al módulo; sin políticas de escritura directa desde cliente (mutaciones vía FastAPI `service_role`).
+   - Crear función SQL RPC `public.set_turno_dilatacion(...)` encapsulando `INSERT ... ON CONFLICT (fecha, slot_key) DO UPDATE` con `COALESCE` en snapshot y `CASE` atómico en `iniciado_at` / `dilatado_at` / `cleared_at` / `cleared_reason`.
+   - Habilitar RLS con política `SELECT` usando predicado SQL `STABLE` sobre `auth.uid()` alineado a `usuarios_perfil` + `rol_permisos` (sin JWT claims custom), sin políticas de escritura directa ni `DELETE` duros.
    - Agregar `public.turnos_dilatacion` a la publicación `supabase_realtime` manteniendo `REPLICA IDENTITY DEFAULT`.
-   - Registrar los permisos RBAC `mis-pacientes:gestionar_dilatacion` y `mis-pacientes:ver_agenda_otros` siguiendo el patrón de `database/migrations/20261215_mis_pacientes_rbac.sql`.
-2. **Aplicación en Supabase**:
-   - Ejecutar la migración en el proyecto `ppbgmkxxpeuiutvuynaw` antes de probar la integración en el entorno de pruebas.
+   - Registrar los permisos RBAC `mis-pacientes:gestionar_dilatacion` y `mis-pacientes:ver_agenda_otros`, asignando `mis-pacientes:gestionar_dilatacion` al rol `medico` y dejando explícita la asignación por rol/usuario para secretarias según el catálogo de `public.roles` (a diferencia de `20261215_mis_pacientes_rbac.sql`, que solo inserta para `'medico'`).
+3. **Aplicación en Supabase**:
+   - Ejecutar la migración en el proyecto `ppbgmkxxpeuiutvuynaw` antes de probar la integración.
 
 ### Fase 2: Backend FastAPI (RBAC, dilatación, auto-clear y lectura multi-médico)
-3. **`backend/app/auth.py`**:
+4. **`backend/app/auth.py`**:
    - Reutilizar `resolve_authenticated_physician` sin modificar su regla de ausencia de bypass para admin.
-   - Incorporar (o exponer desde un helper local reutilizable) la resolución de usuario autenticado con permisos RBAC (`usuario_perfil_id`, permisos efectivos y `geclisa_pre_id` opcional) para no exigir fila en `prestadores` a secretarias.
-4. **`backend/app/routers/mis_pacientes_router.py`**:
-   - Mantener intacta `_require_physician_geclisa_session` para todas las mutaciones clínicas en Geclisa (`en-curso`, `atendido`, `no-atendido`, `guardar-filtros`, `privacidad`, `validar-apertura-hc`).
-   - Agregar dependencias `_require_dilatacion_actor` (para `GET/POST /api/mis-pacientes/dilatacion`) y `_require_agenda_reader_context` (para `GET /api/mis-pacientes/turnos-por-dia` en modo `readOnly: true` cuando el usuario tiene `mis-pacientes:ver_agenda_otros` y consulta un `pre_id` ajeno o sin sesión Geclisa propia).
-   - Agregar `GET /api/mis-pacientes/dilatacion?fecha=YYYY-MM-DD` (lectura indexada en Supabase, sin llamadas a Geclisa).
-   - Agregar `POST /api/mis-pacientes/dilatacion` con cálculo determinístico de `slot_key` (`turno:{turnoId}` o `me:{meId}`), lógica del cronómetro dual (preservar `iniciado_at` entre estados, fijar `dilatado_at` de forma idempotente al pasar a `DILATADO`, limpiar `estado` al quitar), `UPSERT` por `(fecha, slot_key)` y log estructurado `mis_pacientes_dilatacion`.
-   - Agregar `GET /api/mis-pacientes/prestadores` (protegido por `mis-pacientes:ver_agenda_otros`), devolviendo prestadores activos con `geclisa_pre_id` desde `public.prestadores` con caché en RAM/Redis.
-   - Actualizar `POST /api/mis-pacientes/atendido` para ejecutar un `UPDATE` best-effort en `public.turnos_dilatacion` (`estado = NULL`, `cleared_at = now()`, `cleared_reason = 'atendido'`) luego de que Geclisa confirme éxito.
-   - Respetar el resultado de **Q1** en `GET /api/mis-pacientes/turnos-por-dia`: si el token técnico no tiene permiso para el endpoint de `mis-pacientes`, degradar al uso de `obtener_agenda_prestador` en modo solo lectura.
-5. **`backend/tests/test_mis_pacientes.py`**:
+   - Incorporar el helper de resolución de actor RBAC (usuario autenticado, permisos efectivos y `geclisa_pre_id` opcional sin exigir fila en `prestadores`).
+5. **`backend/app/routers/mis_pacientes_router.py`**:
+   - Mantener intacta `_require_physician_geclisa_session` para las mutaciones clínicas reales: `POST /api/mis-pacientes/en-curso/marcar`, `POST /api/mis-pacientes/en-curso/cerrar`, `POST /api/mis-pacientes/atendido`, `POST /api/mis-pacientes/no-atendido`, `POST /api/mis-pacientes/filtros`, privacidad y validación HC.
+   - Agregar `_require_dilatacion_reader` (`GET /api/mis-pacientes/dilatacion`), `_require_dilatacion_writer` (`POST /api/mis-pacientes/dilatacion`) y `_require_agenda_reader_context` (`GET /api/mis-pacientes/turnos`, `GET /api/mis-pacientes/prestadores`).
+   - Implementar `GET /api/mis-pacientes/dilatacion?fecha=YYYY-MM-DD` (retorna `{ items: [...] }`, sin llamadas a Geclisa).
+   - Implementar `POST /api/mis-pacientes/dilatacion` con validación Pydantic (`turno_id > 0` o `me_id > 0`, `paciente_nombre` obligatorio al insertar, longitudes acotadas), cálculo de `slot_key`, llamada a `rpc('set_turno_dilatacion', ...)` y log `mis_pacientes_dilatacion`.
+   - Implementar `GET /api/mis-pacientes/prestadores` (protegido por `mis-pacientes:ver_agenda_otros`, caché `mp:prestadores_activos` TTL `300s`, reutilizando helper existente de `public.prestadores` si aplica).
+   - Actualizar `GET /api/mis-pacientes/turnos` para aceptar `pre_id` opcional en modo lector multi-médico (`400`/`422` si un lector sin `geclisa_pre_id` lo omite) y retornar `readOnly: true`.
+   - Actualizar `TurnoEstadoActionRequest` con `fecha: Optional[str]` (default: hoy en `America/Argentina/Buenos_Aires`), normalizar `0 -> None` para `turno_id`/`me_id`, y ejecutar en `POST /api/mis-pacientes/atendido` el `UPDATE` best-effort `WHERE fecha = :fecha AND estado IS NOT NULL AND (slot_key = :turno_key OR (:me_id IS NOT NULL AND me_id = :me_id))`.
+6. **`backend/tests/test_mis_pacientes.py`**:
    - Agregar pruebas unitarias para:
-     - Transiciones libres y preservación de `iniciado_at` / idempotencia de `dilatado_at`.
-     - Cálculo de `slot_key` para turnos con `turnoId` y turnos sin `turnoId` (solo `meId`).
-     - Secretaria con `gestionar_dilatacion` sin `geclisa_pre_id` puede leer/escribir dilatación, pero recibe `403`/`401` al intentar mutaciones clínicas en Geclisa.
-     - Secretaria con `ver_agenda_otros` puede listar prestadores y consultar agenda ajena en modo `readOnly`.
-     - Auto-clear best-effort en `POST /api/mis-pacientes/atendido` (tanto caso exitoso como fallo silencioso de Supabase que no revierte el `200` de Geclisa).
+     - Transiciones libres, preservación de `iniciado_at` e idempotencia de `dilatado_at` vía RPC.
+     - Validación Pydantic (`turno_id`/`me_id` faltantes → `422`) y cálculo de `slot_key` (`turno:{id}` vs `me:{id}`).
+     - Frontera RBAC: usuario solo `ver` puede hacer `GET` pero recibe `403` en `POST`; secretaria con `gestionar_dilatacion` sin `geclisa_pre_id` muta dilatación pero recibe `401`/`403` en mutaciones clínicas de Geclisa.
+     - Secretaria con `ver_agenda_otros` lista prestadores, recibe `400`/`422` si omite `pre_id` y consulta agenda ajena en modo `readOnly: true`.
+     - Auto-clear best-effort en `POST /api/mis-pacientes/atendido` (incluyendo match por `me_id` para walk-in y fallo de Supabase que no revierte el `200` de Geclisa).
 
 ### Fase 3: Cliente API, Realtime y utilidades de UI
-6. **`frontend/src/lib/misPacientesApi.ts`**:
+7. **`frontend/src/lib/misPacientesApi.ts`**:
    - Agregar tipos (`EstadoDilatacion`, `TurnoDilatacionRecord`, `PrestadorSelectorItem`) y métodos (`getDilataciones(fecha)`, `setDilatacion(payload)`, `getPrestadores()`).
-   - Extender la respuesta de agenda con bandera opcional `readOnly?: boolean`.
-7. **`frontend/src/components/mis-pacientes/turnoVisualState.ts` y `mis-pacientes.css`**:
-   - Incorporar helpers puros para:
-     - Construir `slot_key` en cliente idéntico al backend (`turno:{id}` o `me:{id}`).
-     - Formatear el cronómetro dual desde `nowMs` (`Dilatando · Xm`, `Ciclo · Xm`, `Dilatado · Xm / Ym`).
-     - Estilos de badge y botón **Estado / Dilatación** (colores diferenciados para `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y `En curso`).
+   - Agregar `pre_id?: number` en `TurnosQueryParams` y retornar `{ items: TurnoMisPacientes[]; readOnly?: boolean }` en `getTurnosPorDia` (o método dedicado).
+   - Enviar `fecha` en el payload de `atendido`.
+8. **`frontend/src/components/mis-pacientes/turnoVisualState.ts` y `mis-pacientes.css`**:
+   - Incorporar `buildDilatacionSlotKey` (sin modificar el `slotKey` existente usado para `appointment-libre`).
+   - Helper puro para formatear cronómetro dual con `Math.max(0, nowMs - startMs)` (`Dilatando · Xm`, `Ciclo · Xm`, `Dilatado · Xm / Ym`).
+   - Estilos de badge y botón **Estado** (colores diferenciados para `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y `En curso`).
 
 ### Fase 4: Componentes visuales de `/mis-pacientes`
-8. **`frontend/src/components/mis-pacientes/EstadoDilatacionPopover.tsx` (nuevo)**:
-   - Popover/modal liviano disparado por el botón **Estado** en cada fila o en la bandeja de secretarias.
+9. **`frontend/src/components/mis-pacientes/EstadoDilatacionPopover.tsx` (nuevo)**:
+   - Popover/modal liviano disparado por el botón **Estado**.
    - Opciones: `En curso [Geclisa]` (solo visible/habilitada con sesión médica propia y `meId`), `DILATANDO`, `DILATAR_CON_CICLO`, `DILATADO` y `Quitar estado`.
-9. **`frontend/src/components/mis-pacientes/TurnoMedicoRow.tsx`**:
-   - Mantener altura fija `lg:h-[68px]` y dejar exactamente **4 botones** en modo médico: **Detalle**, **Estado** (con `EstadoDilatacionPopover`), **Atendido**, **Historia Clínica**.
-   - Remover el botón **No atendido** de la fila.
-   - Mostrar badge compacto de dilatación con `title` tooltip completo cuando exista entrada activa en el `Map`.
-   - En modo `readOnly` (secretaria mirando **Agenda por médico**), ocultar `Atendido` e `Historia Clínica`, manteniendo `Detalle` y el control de dilatación.
-10. **`frontend/src/components/mis-pacientes/ModalDetalleTurno.tsx`**:
-    - Agregar en el footer el botón **No atendido (Revertir a En espera)** visible únicamente cuando el usuario tenga sesión médica propia y el turno cuente con `meId` (estado `Atendido`).
-11. **`frontend/src/components/mis-pacientes/BandejaDilatacion.tsx` (nuevo)**:
+   - Actualización confirmada por servidor (spinner deshabilitando botones durante `POST` y toast en error).
+10. **`frontend/src/components/mis-pacientes/TurnoMedicoRow.tsx`**:
+    - Mantener altura fija `lg:h-[68px]` y dejar **4 botones** en modo médico: **Detalle**, **Estado**, **Atendido**, **Historia Clínica**.
+    - Remover el botón **No atendido** de la fila.
+    - Mostrar badge compacto de dilatación con `title` tooltip completo usando `buildDilatacionSlotKey`.
+    - En modo `readOnly`: ocultar `Atendido` e `Historia Clínica`, bloquear `onDoubleClickAbrir` (`if (readOnly) return`) y ajustar `title`.
+11. **`frontend/src/components/mis-pacientes/ModalDetalleTurno.tsx`**:
+    - Extender `ModalDetalleTurnoProps` con `onMarcarNoAtendido?`, `canRevertNoAtendido?` y `busy?`.
+    - Renderizar **No atendido (Revertir a En espera)** en el footer únicamente cuando `canRevertNoAtendido` sea verdadero (sesión médica propia + `meId` + estado `Atendido`).
+12. **`frontend/src/components/mis-pacientes/BandejaDilatacion.tsx` (nuevo)**:
     - Bandeja compartida 100% alimentada por Supabase (`GET /api/mis-pacientes/dilatacion` + Realtime).
     - Filtros en cliente: búsqueda por paciente, sede (`ubic_id`), médico (`geclisa_pre_id`) y estado.
-    - Orden: `DILATADO` primero, luego `DILATAR_CON_CICLO` y `DILATANDO` por `iniciado_at` ascendente.
-    - Acciones directas por fila para cambiar estado vía `EstadoDilatacionPopover` sin llamar a Geclisa.
-12. **`frontend/src/app/mis-pacientes/page.tsx` y `MisPacientesHeader.tsx`**:
-    - Incorporar pestañas según permisos: **Mi agenda** (default para médicos con `geclisa_pre_id`), **En dilatación** (default para secretarias con `gestionar_dilatacion` sin `geclisa_pre_id`), y **Agenda por médico** (habilitada si posee `ver_agenda_otros`, con selector de prestador y ocultamiento de filtros/privacidad de escritura).
-    - Suscribir un único canal Supabase Realtime `dilatacion:{fecha}` filtrado por `fecha=eq.{fecha}`, manteniendo un `Map<string, TurnoDilatacionRecord>` en estado React sin re-fetchar Geclisa.
-    - Resincronizar `GET /api/mis-pacientes/dilatacion?fecha=...` al presionar **Actualizar** y en el evento `visibilitychange`.
-    - Mantener un único `setInterval` compartido de 30 segundos que actualice `nowMs` y lo pase a `TurnoMedicoRow` y `BandejaDilatacion`.
+    - Orden: `(prioridad_estado, iniciado_at ASC)` con `DILATADO = 0`, `DILATAR_CON_CICLO = 1`, `DILATANDO = 2`.
+    - Acciones directas por fila vía `EstadoDilatacionPopover` sin llamar a Geclisa.
+13. **`frontend/src/app/mis-pacientes/page.tsx` y `MisPacientesHeader.tsx`**:
+    - Pestañas y orden de aterrizaje según la matriz de §7.
+    - Canal único Supabase Realtime `dilatacion:{fecha}` filtrado por `fecha=eq.{fecha}`, con guard monotónico `updated_at` en el `Map` y resync en `SUBSCRIBED`, **Actualizar** y `visibilitychange`.
+    - Un único `setInterval` compartido de 30 segundos actualizando `nowMs`.
 
 ## Verification Plan
 
 ### Verificación automatizada
-- Ejecutar `pytest backend/tests/test_mis_pacientes.py -v` validando los nuevos casos de dilatación, RBAC, `slot_key`, lectura multi-médico y auto-clear best-effort.
-- Ejecutar verificación de tipos / build del frontend (`npm run build` o `npx tsc --noEmit` en `frontend/`).
-- Confirmar en Supabase (vía MCP o SQL) la existencia de `public.turnos_dilatacion`, el índice parcial `idx_turnos_dilatacion_activos`, RLS activa sin políticas de escritura pública y `REPLICA IDENTITY DEFAULT` (`relreplident = 'd'`).
+- Desde `backend/`: ejecutar `pytest tests/test_mis_pacientes.py -v` validando dilatación, RPC/payloads, RBAC `GET` vs `POST`, `slot_key`, lectura multi-médico y auto-clear best-effort.
+- Desde `frontend/`: ejecutar `npx tsc --noEmit` (y `npm run build` antes de mergear).
+- Confirmar en Supabase (`ppbgmkxxpeuiutvuynaw`): existencia de `public.turnos_dilatacion`, `public.set_turno_dilatacion`, índice parcial `idx_turnos_dilatacion_activos`, RLS activa sin políticas de escritura/`DELETE` y `relreplident = 'd'`.
 
 ### Verificación manual E2E (2 pestañas / 2 perfiles)
-1. **Validar Q1 en Centrovisión**: verificar si el token técnico de Geclisa responde `200` en `turnos-por-dia` y `servicios/{preId}` para un `pre_id` ajeno, o activar el fallback `obtener_agenda_prestador`.
-2. **Médico → Secretaria (en vivo)**: desde el perfil médico, abrir **Estado** y marcar `DILATAR_CON_CICLO` (y un segundo turno `DILATANDO`). Confirmar que aparecen al instante en la pestaña **En dilatación** de la secretaria con cronómetro corriendo y que la fila del médico conserva `lg:h-[68px]`.
-3. **Secretaria → Médico (`DILATADO` + cronómetro dual)**: desde la bandeja de secretaria, cambiar a `DILATADO`. Verificar que en la fila del médico cambia de color en vivo, conserva `iniciado_at` (total sigue corriendo) y muestra el tiempo que tardó hasta dilatar (`dilatado_at - iniciado_at`).
-4. **Turno sin `turnoId`**: probar sobre un turno tipo `sinturno_enespera` (solo `meId`) y confirmar que se persiste con `slot_key = "me:{meId}"` sin colisionar.
-5. **Auto-clear al marcar `Atendido`**: el médico marca **Atendido** (o abre HC con doble clic) y la fila desaparece automáticamente de la bandeja de secretarias.
-6. **Reversión desde `ModalDetalleTurno.tsx`**: abrir **Detalle** de un turno atendido y ejecutar **No atendido**; confirmar que vuelve a `En espera` en Geclisa.
-7. **Aislamiento de permisos**: verificar que la secretaria en **Agenda por médico** no ve ni puede ejecutar `En curso`, `Atendido`, `No atendido`, `Historia Clínica`, `filtros` ni `privacidad` (y que el backend rechaza cualquier intento directo con `401`/`403`).
-8. **Fallback de reconexión**: simular pérdida de conexión o volver foco a la pestaña y validar que **Actualizar** / `visibilitychange` resincroniza el estado sin errores.
+1. **Médico → Secretaria (en vivo)**: desde el perfil médico, abrir **Estado** y marcar `DILATAR_CON_CICLO` (y un segundo turno `DILATANDO`). Confirmar que aparecen al instante en la pestaña **En dilatación** de la secretaria con cronómetro corriendo y que la fila del médico conserva `lg:h-[68px]`.
+2. **Secretaria → Médico (`DILATADO` + cronómetro dual)**: desde la bandeja de secretaria, cambiar a `DILATADO`. Verificar que en la fila del médico cambia de color en vivo, conserva `iniciado_at` (total sigue corriendo) y muestra el tiempo hasta dilatar (`dilatado_at - iniciado_at`).
+3. **Turno sin `turnoId`**: probar sobre un turno `sinturno_enespera` (solo `meId`) y confirmar persistencia bajo `slot_key = "me:{meId}"` sin colisión.
+4. **Auto-clear al marcar `Atendido`**: el médico marca **Atendido** (o doble clic para abrir HC, que invoca `POST /api/mis-pacientes/atendido`) y la fila desaparece automáticamente de la bandeja de secretarias.
+5. **Reversión desde `ModalDetalleTurno.tsx`**: abrir **Detalle** de un turno atendido y ejecutar **No atendido**; confirmar que vuelve a `En espera` en Geclisa sin resucitar el estado de dilatación limpiado.
+6. **Aislamiento de permisos**: verificar que la secretaria en **Agenda por médico** no ve ni puede ejecutar `En curso`, `Atendido`, `No atendido`, `Historia Clínica`, `filtros`, `privacidad` ni doble clic de fila (y que el backend rechaza cualquier intento directo con `401`/`403`).
+7. **Fallback de reconexión**: simular desconexión/reconexión o volver foco a la pestaña y validar que `SUBSCRIBED`, **Actualizar** y `visibilitychange` resincronizan el `Map` sin regresiones ni llamadas a Geclisa.
