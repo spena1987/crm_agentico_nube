@@ -18,7 +18,6 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { supabase } from '@/lib/supabase'
 import {
   AuditoriaEventoItem,
   pendientesMedicosApi,
@@ -140,14 +139,18 @@ export default function BandejaPendientesMedicosDrawer({
 
   useEffect(() => {
     if (!reasignarDialog) return
-    ;(supabase as any)
-      .from('prestadores')
-      .select('id, nombre_apellido')
-      .eq('activo', true)
-      .order('nombre_apellido', { ascending: true })
-      .then(({ data }: { data: any }) => {
-        setPrestadores((data || []) as { id: string; nombre_apellido: string }[])
+    let cancelled = false
+    pendientesMedicosApi
+      .listarMedicosActivos()
+      .then((list) => {
+        if (!cancelled) setPrestadores(list)
       })
+      .catch(() => {
+        if (!cancelled) setPrestadores([])
+      })
+    return () => {
+      cancelled = true
+    }
   }, [reasignarDialog])
 
   const handleMarcarHecho = async (item: PedidoMedicoItem) => {

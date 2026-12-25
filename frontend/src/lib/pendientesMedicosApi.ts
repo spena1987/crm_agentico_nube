@@ -4,6 +4,13 @@ export type EstadoPedidoMedico = 'pendiente' | 'observado' | 'hecho' | 'cancelad
 export type WaEstadoPedido = 'no_aplica' | 'pendiente' | 'enviado' | 'fallido' | 'simulado_test'
 export type VistaPedidos = 'mis_pendientes' | 'observados' | 'seguimiento_todos'
 
+export interface MedicoDestinatarioOption {
+  id: string
+  nombre_apellido: string
+  rol?: string | null
+  especialidad?: string | null
+}
+
 export interface TipoPedidoMedico {
   id: string
   codigo: string
@@ -180,6 +187,23 @@ export const pendientesMedicosApi = {
     pmFetch<{ items: TipoPedidoMedico[] }>(
       `/tipos${incluirInactivos ? '?incluir_inactivos=true' : ''}`
     ),
+
+  listarMedicosActivos: async (): Promise<MedicoDestinatarioOption[]> => {
+    const headers = await getAuthHeaders()
+    const resp = await fetch(`${BACKEND_URL}/api/prestadores?solo_activos=true`, { headers })
+    if (!resp.ok) {
+      throw new Error(`No se pudo cargar el listado de médicos (${resp.status})`)
+    }
+    const data = await resp.json()
+    const list: MedicoDestinatarioOption[] = Array.isArray(data?.prestadores)
+      ? data.prestadores
+      : []
+    return list
+      .filter((p) => p && p.id && p.nombre_apellido)
+      .sort((a, b) =>
+        String(a.nombre_apellido).localeCompare(String(b.nombre_apellido), 'es')
+      )
+  },
 
   crearTipo: (payload: {
     codigo: string

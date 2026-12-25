@@ -54,17 +54,13 @@ export default function ModalCrearPedidoMedico({
     const loadCatalogs = async () => {
       setLoadingCatalogs(true)
       try {
-        const [tiposRes, prestRes] = await Promise.all([
+        const [tiposRes, prestList] = await Promise.all([
           pendientesMedicosApi.listarTipos(false),
-          (supabase as any)
-            .from('prestadores')
-            .select('id, nombre_apellido')
-            .eq('activo', true)
-            .order('nombre_apellido', { ascending: true }),
+          pendientesMedicosApi.listarMedicosActivos(),
         ])
         if (cancelled) return
         setTipos(tiposRes.items || [])
-        setPrestadores((prestRes.data || []) as PrestadorOption[])
+        setPrestadores(prestList as PrestadorOption[])
         if (tiposRes.items?.length && !tipoId) {
           setTipoId(tiposRes.items[0].id)
         }
