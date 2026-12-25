@@ -626,5 +626,48 @@ def test_agenda_otros_prestadores_filtra_por_dia_y_vigencia():
     mpr._prestadores_crono_cache["expires_at"] = 0.0
 
 
+def test_detalle_turno_permite_ver_agenda_otros_con_token_tecnico():
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "ver"), ("mis-pacientes", "ver_agenda_otros")], pre_id=None)
+
+    sample = {
+        "preId": 928,
+        "turFecha": "2026-12-29T00:00:00",
+        "turFechaSol": "2026-12-20T10:00:00",
+        "pacNroAfiliado": "123456",
+        "pacEdad": 40,
+        "pacSexo": "F",
+    }
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor), \
+         patch("app.routers.mis_pacientes_router.geclisa_client._obtener_token", return_value="tech-tok"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_turno_detalle", return_value=sample) as mock_det:
+        resp = client.get("/api/mis-pacientes/turno/500/detalle")
+
+    assert resp.status_code == 200
+    assert resp.json()["dias_anticipacion"] == 9
+    assert resp.json()["nro_afiliado"] == "123456"
+    assert mock_det.call_args.kwargs["token_override"] == "tech-tok"
+
+
+def test_turnos_ver_agenda_otros_mapea_circuit_breaker_a_503_y_propaga_500():
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "ver"), ("mis-pacientes", "ver_agenda_otros")], pre_id=None)
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor), \
+         patch("app.routers.mis_pacientes_router.geclisa_client._obtener_token", return_value="tech-tok"), \
+         patch("app.routers.mis_pacientes_router._fetch_turnos_core", side_effect=ConnectionError("circuit breaker")):
+        resp_503 = client.get("/api/mis-pacientes/turnos?fecha=2026-12-25&pre_id=928")
+    assert resp_503.status_code == 503
+
+    with patch(
+        "app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor",
+        side_effect=HTTPException(status_code=500, detail="DB error"),
+    ):
+        resp_500 = client.get("/api/mis-pacientes/turnos?fecha=2026-12-25&pre_id=928")
+    assert resp_500.status_code == 500
+
+
 
 

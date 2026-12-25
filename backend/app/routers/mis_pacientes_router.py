@@ -564,7 +564,7 @@ def obtener_catalogos(
                 _redis_set_json(f"mp:servicios:{pre_id}", servicios, int(_CATALOG_CACHE_TTL))
                 _redis_set_json(redis_key, static_data, int(_CATALOG_CACHE_TTL))
 
-        cronogramas = geclisa_client.get_prestadores_cronogramas_vigentes(token_override=token)
+        cronogramas = _get_prestadores_crono_cached(token)
         return {
             "pre_id": pre_id,
             **static_data,
@@ -731,7 +731,9 @@ def obtener_turnos_por_dia(
             request,
             allowed_permissions=[("mis-pacientes", "ver_agenda_otros")],
         )
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code not in (401, 403):
+            raise
         actor = None
 
     if actor is not None and actor.has_perm("mis-pacientes", "ver_agenda_otros"):
@@ -758,6 +760,18 @@ def obtener_turnos_por_dia(
                 )
             except GeclisaBulkheadFull as exc:
                 raise HTTPException(status_code=503, detail=str(exc))
+            except ConnectionError as exc:
+                logger.warning("mis_pacientes_agenda_otros_circuit_open pre_id=%s err=%s", target_pre_id, exc)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Geclisa se encuentra temporalmente degradado. Reintentá en unos segundos.",
+                )
+            except GeclisaUnauthorizedError as exc:
+                logger.error("mis_pacientes_agenda_otros_tech_unauth pre_id=%s err=%s", target_pre_id, exc)
+                raise HTTPException(
+                    status_code=503,
+                    detail="No se pudo autenticar el servicio técnico con Geclisa.",
+                )
             except Exception as exc:
                 logger.error("mis_pacientes_agenda_otros_error pre_id=%s err=%s", target_pre_id, exc)
                 raise HTTPException(status_code=502, detail="No se pudo consultar la agenda en Geclisa.")
@@ -995,18 +1009,53 @@ def _parse_iso_calendar_date(value: Any) -> Optional[Any]:
 
 @router.get("/turno/{turno_id}/detalle")
 def obtener_detalle_turno(
+    request: Request,
     turno_id: int,
-    ctx: Tuple[PhysicianContext, str] = Depends(_require_physician_geclisa_session),
+    _: str = Depends(_perm_ver),
 ):
-    physician, token = ctx
+    actor: Optional[MisPacientesActorContext] = None
+    try:
+        actor = resolve_authenticated_rbac_actor(
+            request,
+            allowed_permissions=[("mis-pacientes", "ver_agenda_otros")],
+        )
+    except HTTPException as exc:
+        if exc.status_code not in (401, 403):
+            raise
+        actor = None
 
-    data = _execute_geclisa(
-        physician,
-        "detalle_turno",
-        f"/api/Turnos/{turno_id}",
-        lambda: geclisa_client.get_turno_detalle(turno_id, token_override=token),
-        turno_id=turno_id,
-    )
+    allow_cross_pre = bool(actor is not None and actor.has_perm("mis-pacientes", "ver_agenda_otros"))
+    if allow_cross_pre:
+        try:
+            tech_token = geclisa_client._obtener_token()
+            data = geclisa_client.get_turno_detalle(turno_id, token_override=tech_token)
+        except GeclisaBulkheadFull as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except ConnectionError as exc:
+            logger.warning("mis_pacientes_detalle_circuit_open turno_id=%s err=%s", turno_id, exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Geclisa se encuentra temporalmente degradado. Reintentá en unos segundos.",
+            )
+        except GeclisaUnauthorizedError as exc:
+            logger.error("mis_pacientes_detalle_tech_unauth turno_id=%s err=%s", turno_id, exc)
+            raise HTTPException(
+                status_code=503,
+                detail="No se pudo autenticar el servicio técnico con Geclisa.",
+            )
+        except Exception as exc:
+            logger.error("mis_pacientes_detalle_readonly_error turno_id=%s err=%s", turno_id, exc)
+            raise HTTPException(status_code=502, detail="No se pudo obtener el detalle del turno en Geclisa.")
+    else:
+        physician, token = _require_physician_geclisa_session(request, _)
+        data = _execute_geclisa(
+            physician,
+            "detalle_turno",
+            f"/api/Turnos/{turno_id}",
+            lambda: geclisa_client.get_turno_detalle(turno_id, token_override=token),
+            turno_id=turno_id,
+        )
+
     if not isinstance(data, dict):
         return {
             "turno_id": turno_id,
@@ -1021,12 +1070,13 @@ def obtener_detalle_turno(
             "observaciones": None,
         }
 
-    raw_pre_id = data.get("preId")
-    if raw_pre_id is not None and int(raw_pre_id) > 0 and int(raw_pre_id) != physician.geclisa_pre_id:
-        raise HTTPException(
-            status_code=403,
-            detail="No tenés permiso para ver turnos de otro prestador.",
-        )
+    if not allow_cross_pre:
+        raw_pre_id = data.get("preId")
+        if raw_pre_id is not None and int(raw_pre_id) > 0 and int(raw_pre_id) != physician.geclisa_pre_id:
+            raise HTTPException(
+                status_code=403,
+                detail="No tenés permiso para ver turnos de otro prestador.",
+            )
 
     fecha_turno = data.get("turFecha")
     fecha_otorgado = data.get("turFechaSol") or data.get("fecAlta")

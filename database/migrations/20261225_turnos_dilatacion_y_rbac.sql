@@ -225,4 +225,18 @@ BEGIN
         ON CONFLICT (rol_id, modulo_codigo, accion)
         DO NOTHING;
     END IF;
+
+    -- Asegurar permisos explicitos en rol_permisos para admin/superadmin
+    INSERT INTO public.rol_permisos (rol_id, modulo_codigo, accion, permitido)
+    SELECT r.id, v.modulo_codigo, v.accion, true
+    FROM public.roles r
+    CROSS JOIN (
+        VALUES
+            ('mis-pacientes', 'ver'),
+            ('mis-pacientes', 'gestionar_dilatacion'),
+            ('mis-pacientes', 'ver_agenda_otros')
+    ) AS v(modulo_codigo, accion)
+    WHERE lower(r.codigo) IN ('admin', 'superadmin')
+    ON CONFLICT (rol_id, modulo_codigo, accion)
+    DO UPDATE SET permitido = EXCLUDED.permitido;
 END $$;
