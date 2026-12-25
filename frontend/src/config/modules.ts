@@ -275,6 +275,8 @@ export const SYSTEM_MODULES: ModuleDefinition[] = [
       { code: 'ver', label: 'Ver Mis Pacientes', description: 'Consultar grilla diaria de turnos, paciente en curso y deuda' },
       { code: 'gestionar_estado', label: 'Gestionar Estado', description: 'Marcar paciente en curso, atendido, no atendido y cerrar atención' },
       { code: 'configurar_filtros', label: 'Configurar Filtros y Privacidad', description: 'Guardar filtros por prestador y actualizar nivel de privacidad' },
+      { code: 'gestionar_dilatacion', label: 'Gestionar Dilatación', description: 'Ver bandeja En dilatación y cambiar estados (Dilatando, Ciclo, Dilatado)' },
+      { code: 'ver_agenda_otros', label: 'Ver Agenda de Otros Médicos', description: 'Selector multi-médico en modo solo lectura (sin mutaciones clínicas)' },
     ],
   },
 ]

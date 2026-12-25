@@ -600,6 +600,13 @@ try:
 except Exception as e:
     logger.warning(f"Aviso al cargar router de Mis Pacientes: {e}")
 
+# Módulo Asistente Diagnóstico Oftalmológico con IA (Feature-flagged via CLINICAL_AI_ENABLED)
+try:
+    from app.routers.clinical_ai_router import router as clinical_ai_router
+    app.include_router(clinical_ai_router)
+except Exception as e:
+    logger.warning(f"Aviso al cargar router de Clinical AI: {e}")
+
 # ====================================================================
 # SERVIDOR INTELIGENTE DE ESTÁTICOS Y PDFs ON-DEMAND (CON AUTO-REGENERACIÓN)
 # ====================================================================
@@ -11202,7 +11209,7 @@ def sincronizar_consulta_geclisa_endpoint(
         res = HistoriaOftalmoService.sincronizar_con_geclisa(consulta_id, usuario_actual=current_user)
         if not res.get("success"):
             err_msg = res.get("error") or res.get("motivo") or "Error al sincronizar con Geclisa"
-            raise HTTPException(status_code=400, detail=err_msg)
+            raise HTTPException(status_code=int(res.get("status_code") or 400), detail=err_msg)
         return res
     except HTTPException:
         raise
@@ -11225,6 +11232,55 @@ def validar_consulta_geclisa_endpoint(consulta_id: str):
     except Exception as e:
         logger.error(f"Error validando consulta {consulta_id} en Geclisa: {e}")
         return {"permitido": True, "error": str(e)}
+
+@app.get("/api/oftalmo/pacientes/{paciente_id}/quirofano")
+def obtener_quirofano_paciente_hce(
+    paciente_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Retorna turnos quirúrgicos y asesorías sin turno del paciente ordenados de más reciente a más antiguo."""
+    try:
+        turnos_raw = get_turnos_quirofano(paciente_id=paciente_id, incluir_cancelados=True) or []
+        asesorias_raw = get_asesorias_by_paciente(paciente_id) or []
+
+        turnos = sorted(
+            turnos_raw,
+            key=lambda t: (str(t.get("fecha_cirugia") or ""), str(t.get("hora_inicio") or "")),
+            reverse=True,
+        )
+        asesoria_ids_con_turno = {str(t.get("asesoria_id")) for t in turnos if t.get("asesoria_id")}
+        asesorias_sin_turno = [
+            a for a in asesorias_raw
+            if str(a.get("id") or "") not in asesoria_ids_con_turno
+        ]
+        asesorias_sin_turno.sort(
+            key=lambda a: str(a.get("fecha_definitiva_cirugia") or a.get("created_at") or ""),
+            reverse=True,
+        )
+
+        cirugias_completadas = [
+            {
+                "turno_id": t.get("id"),
+                "fecha_cx": t.get("fecha_cirugia") or "",
+                "ojo": t.get("ojo") or "OD",
+                "cx_realizada": t.get("practica_nombre") or (t.get("asesorias_quirurgicas") or {}).get("practica_nombre") or "",
+                "cirujano_nombre": t.get("cirujano_nombre") or "",
+                "estado": t.get("estado") or "",
+            }
+            for t in turnos
+            if str(t.get("estado") or "").lower() == "operado" or bool(t.get("parte_quirurgico_pdf_url"))
+        ]
+
+        return {
+            "success": True,
+            "paciente_id": paciente_id,
+            "turnos": turnos,
+            "asesorias_sin_turno": asesorias_sin_turno,
+            "cirugias_completadas": cirugias_completadas,
+        }
+    except Exception as e:
+        logger.error(f"Error obteniendo datos quirúrgicos HCE para paciente {paciente_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/oftalmo/ocr-ticket")
 async def ocr_ticket_endpoint(request: Request):

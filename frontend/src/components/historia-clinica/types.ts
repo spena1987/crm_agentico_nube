@@ -427,3 +427,52 @@ export interface HistoriaOftalmoPayload {
   recetas_farmacos: RecetaFarmacos[]
   pedidos_estudios: PedidoEstudio[]
 }
+
+export interface CirugiaCompletadaHce {
+  turno_id: string
+  fecha_cx: string
+  ojo: string
+  cx_realizada: string
+  cirujano_nombre?: string
+  estado?: string
+}
+
+export interface TurnoQuirofanoHce {
+  id: string
+  paciente_id?: string
+  asesoria_id?: string | null
+  fecha_cirugia?: string | null
+  hora_inicio?: string | null
+  ojo?: string | null
+  practica_nombre?: string | null
+  cirujano_nombre?: string | null
+  estado?: string | null
+  consentimiento_estado?: string | null
+  consentimiento_pdf_url?: string | null
+  parte_quirurgico_pdf_url?: string | null
+  asesorias_quirurgicas?: {
+    id?: string
+    practica_nombre?: string | null
+    estado?: string | null
+    fecha_definitiva_cirugia?: string | null
+  } | null
+}
+
+export interface AsesoriaQuirofanoHce {
+  id: string
+  paciente_id?: string
+  practica_nombre?: string | null
+  ojo?: string | null
+  cirujano_nombre?: string | null
+  estado?: string | null
+  fecha_definitiva_cirugia?: string | null
+  created_at?: string | null
+}
+
+export interface QuirofanoPacienteHceResponse {
+  success: boolean
+  paciente_id: string
+  turnos: TurnoQuirofanoHce[]
+  asesorias_sin_turno: AsesoriaQuirofanoHce[]
+  cirugias_completadas: CirugiaCompletadaHce[]
+}

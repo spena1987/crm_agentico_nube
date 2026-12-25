@@ -405,6 +405,114 @@ class PhysicianContext:
     matricula: str
 
 
+@dataclass
+class MisPacientesActorContext:
+    usuario_perfil_id: str
+    nombre_completo: str
+    rol_codigo: str
+    permisos: set
+    geclisa_pre_id: Optional[int] = None
+    prestador_id: Optional[str] = None
+
+    def has_perm(self, modulo_codigo: str, accion_codigo: str) -> bool:
+        return (modulo_codigo, accion_codigo) in self.permisos
+
+
+def resolve_authenticated_rbac_actor(
+    request: Request,
+    allowed_permissions: Sequence[Tuple[str, str]],
+) -> MisPacientesActorContext:
+    """
+    Valida que el usuario autenticado posea alguno de los permisos indicados en `rol_permisos`
+    (sin bypass para 'admin'). A diferencia de `resolve_authenticated_physician`, no exige
+    fila en `public.prestadores`; devuelve `geclisa_pre_id` opcional si existe vínculo activo.
+    """
+    user_state = getattr(request.state, "user", None) or {}
+    uid = (user_state.get("sub") or user_state.get("id") or "").strip()
+    jwt_role = (user_state.get("role") or "").strip().lower()
+    if not uid or jwt_role == "anon":
+        raise HTTPException(status_code=401, detail="Se requiere una sesión autenticada.")
+
+    try:
+        uuid.UUID(str(uid))
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Identificador de usuario inválido.")
+
+    from app.db import supabase
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    prof_res = (
+        supabase.table("usuarios_perfil")
+        .select("id, nombre_completo, email, activo, rol_id, roles(codigo)")
+        .eq("id", str(uid))
+        .limit(1)
+        .execute()
+    )
+    if not prof_res.data:
+        raise HTTPException(status_code=403, detail="Perfil de usuario no encontrado.")
+
+    prof = prof_res.data[0]
+    if prof.get("activo") is False:
+        raise HTTPException(status_code=403, detail="El usuario se encuentra inactivo.")
+
+    rol_obj = prof.get("roles") or {}
+    if isinstance(rol_obj, list):
+        rol_obj = rol_obj[0] if rol_obj else {}
+    rol_codigo = (rol_obj.get("codigo") or "").strip().lower()
+    rol_id = prof.get("rol_id")
+    if not rol_id:
+        raise HTTPException(status_code=403, detail="Tu usuario no tiene un rol asignado.")
+
+    perm_res = (
+        supabase.table("rol_permisos")
+        .select("modulo_codigo, accion, permitido")
+        .eq("rol_id", str(rol_id))
+        .eq("modulo_codigo", "mis-pacientes")
+        .eq("permitido", True)
+        .execute()
+    )
+    permisos_set = {
+        (str(row.get("modulo_codigo") or "").strip(), str(row.get("accion") or "").strip())
+        for row in (perm_res.data or [])
+    }
+
+    if not any((m, a) in permisos_set for m, a in allowed_permissions):
+        perms_label = ", ".join(f"'{m}:{a}'" for m, a in allowed_permissions)
+        raise HTTPException(
+            status_code=403,
+            detail=f"No tenés permiso ({perms_label}) para acceder a esta operación.",
+        )
+
+    geclisa_pre_id: Optional[int] = None
+    prestador_id: Optional[str] = None
+    nombre_completo = str(prof.get("nombre_completo") or prof.get("email") or uid)
+    prest_res = (
+        supabase.table("prestadores")
+        .select("id, nombre_apellido, geclisa_pre_id, activo")
+        .eq("usuario_perfil_id", str(uid))
+        .limit(1)
+        .execute()
+    )
+    if prest_res.data:
+        prest = prest_res.data[0]
+        if prest.get("activo") is not False:
+            prestador_id = str(prest.get("id") or "") or None
+            if prest.get("geclisa_pre_id"):
+                geclisa_pre_id = int(prest["geclisa_pre_id"])
+            if prest.get("nombre_apellido"):
+                nombre_completo = str(prest["nombre_apellido"])
+
+    return MisPacientesActorContext(
+        usuario_perfil_id=str(uid),
+        nombre_completo=nombre_completo,
+        rol_codigo=rol_codigo,
+        permisos=permisos_set,
+        geclisa_pre_id=geclisa_pre_id,
+        prestador_id=prestador_id,
+    )
+
+
 def resolve_authenticated_physician(
     request: Request,
     allowed_permissions: Optional[Sequence[Tuple[str, str]]] = None,

@@ -109,6 +109,12 @@ export default function CalculoLioPage() {
       if (sEst && ['todos', 'pendientes', 'calculados', 'stock_pendiente'].includes(sEst)) {
         setEstadoFiltro(sEst)
       }
+      const params = new URLSearchParams(window.location.search)
+      const qBusqueda = params.get('busqueda')
+      if (qBusqueda && qBusqueda.trim()) {
+        setBusqueda(qBusqueda.trim())
+        window.history.replaceState({}, '', window.location.pathname)
+      }
     } catch (e) {
       console.warn('Error cargando preferencias de calculo_lio:', e)
     }

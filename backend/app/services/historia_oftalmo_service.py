@@ -675,10 +675,13 @@ class HistoriaOftalmoService:
             if datos_postop.get("fecha_cx"):
                 datos_postop["dias_postop"] = calc_dias_postop(datos_postop.get("fecha_cx"), fecha_visita)
 
-            motivos_consulta = consulta_data.get("motivos_consulta")
-            motivo_texto = consulta_data.get("motivo_consulta", "")
-            if isinstance(motivos_consulta, list) and motivos_consulta and not motivo_texto:
-                motivo_texto = ", ".join(str(m) for m in motivos_consulta if m)
+            motivos_consulta_raw = consulta_data.get("motivos_consulta")
+            motivos_consulta = None
+            motivo_texto = (consulta_data.get("motivo_consulta") or "").strip()
+            if isinstance(motivos_consulta_raw, list):
+                motivos_consulta = [str(m).strip() for m in motivos_consulta_raw if str(m or "").strip()]
+                if motivos_consulta:
+                    motivo_texto = ", ".join(motivos_consulta)
 
             registro = {
                 "historia_id": historia_id,
@@ -930,10 +933,46 @@ class HistoriaOftalmoService:
 
             geclisa = GeclisaClient()
             existing_hc_id = c.get("geclisa_hc_id")
+            estado_legal = str(c.get("estado_legal") or "DRAFT").upper()
+            paciente_id = str(c.get("paciente_id") or paciente.get("id") or "")
 
-            # Coexistencia y validación previa si es una edición
-            if existing_hc_id and int(existing_hc_id) > 0:
-                val = geclisa.validar_editar_eliminar_hc(int(existing_hc_id))
+            # Resolver sesión médica personal en Geclisa (sub -> id)
+            lookup_uid = (
+                (usuario_actual.get("sub") or usuario_actual.get("id"))
+                if usuario_actual else None
+            ) or c.get("profesional_user_id")
+            physician_token = None
+            if lookup_uid:
+                try:
+                    from app.services.geclisa_auth_service import geclisa_physician_session_manager
+                    physician_token = geclisa_physician_session_manager.get_active_token(str(lookup_uid))
+                except Exception as tok_err:
+                    logger.debug(f"No se pudo obtener token médico Geclisa para {lookup_uid}: {tok_err}")
+
+            # Determinar si corresponde reemplazo seguro (insertar nueva -> actualizar Supabase -> intentar borrar vieja)
+            # Aplica únicamente a consultas SIGNED con geclisa_hc_id previo (no a AMENDED, preservando trazabilidad Ley 26.529).
+            is_signed_replacement = bool(existing_hc_id and int(existing_hc_id) > 0 and estado_legal == "SIGNED")
+
+            if is_signed_replacement:
+                grace_until_raw = c.get("grace_until")
+                if grace_until_raw:
+                    try:
+                        grace_dt = datetime.fromisoformat(str(grace_until_raw).replace("Z", "+00:00"))
+                        if grace_dt.tzinfo is None:
+                            grace_dt = grace_dt.replace(tzinfo=timezone.utc)
+                        if datetime.now(timezone.utc) > grace_dt:
+                            return {
+                                "success": False,
+                                "sincronizado": False,
+                                "status_code": 409,
+                                "motivo": "La ventana editable de esta evolución ya venció. Realice una enmienda/adenda.",
+                            }
+                    except Exception as g_err:
+                        logger.warning(f"No se pudo parsear grace_until '{grace_until_raw}': {g_err}")
+
+            # Coexistencia y validación previa SOLO cuando NO es reemplazo insert-first (ej. AMENDED o borrador legado)
+            if existing_hc_id and int(existing_hc_id) > 0 and not is_signed_replacement:
+                val = geclisa.validar_editar_eliminar_hc(int(existing_hc_id), token_override=physician_token)
                 if not val.get("permitido", True):
                     return {
                         "success": False,
@@ -951,6 +990,8 @@ class HistoriaOftalmoService:
 
             # Compilar evolución en texto clínico estructurado y legible
             texto_evolucion = formatear_evolucion_texto_geclisa(consulta=c, paciente=paciente)
+            import hashlib
+            prev_text_sha256 = hashlib.sha256((texto_evolucion or "").encode("utf-8")).hexdigest()
 
             # Extraer fecha y hora
             fecha_str = c.get("fecha") or str(date.today())
@@ -967,16 +1008,175 @@ class HistoriaOftalmoService:
             if usuario_actual:
                 pre_id = usuario_actual.get("geclisa_pre_id") or usuario_actual.get("pre_id")
                 me_id = usuario_actual.get("geclisa_me_id") or usuario_actual.get("me_id")
-            if not pre_id:
-                lookup_uid = (
-                    (usuario_actual.get("sub") or usuario_actual.get("id"))
-                    if usuario_actual else None
-                ) or c.get("profesional_user_id")
-                if lookup_uid:
-                    prof_info = HistoriaOftalmoService._resolve_profesional_perfil(lookup_uid)
-                    pre_id = prof_info.get("geclisa_pre_id") or prof_info.get("titular_geclisa_pre_id")
+            if not pre_id and lookup_uid:
+                prof_info = HistoriaOftalmoService._resolve_profesional_perfil(lookup_uid)
+                pre_id = prof_info.get("geclisa_pre_id") or prof_info.get("titular_geclisa_pre_id")
 
-            # Inyectar evolución nativa de texto libre en Geclisa
+            if is_signed_replacement:
+                old_hc_id = int(existing_hc_id)
+                res_geclisa = geclisa.grabar_texto_libre_hc(
+                    ficha_id=int(ficha_id),
+                    evolucion=texto_evolucion,
+                    fecha_evolucion=fecha_str,
+                    hora_evolucion=hora_str,
+                    hc_id=None,
+                    pre_id=pre_id,
+                    me_id=me_id,
+                    tev_cod="HC",
+                    token_override=physician_token,
+                    exclude_hc_id=old_hc_id,
+                )
+                if not res_geclisa.get("success"):
+                    return {
+                        "success": False,
+                        "sincronizado": False,
+                        "error": res_geclisa.get("error", "Error desconocido de Geclisa al grabar nueva evolución."),
+                    }
+
+                new_hc_id = res_geclisa.get("hc_id")
+                insert_used_physician_token = bool(res_geclisa.get("used_physician_token", bool(physician_token)))
+                now_iso = datetime.now(timezone.utc).isoformat()
+
+                if not new_hc_id or int(new_hc_id) == old_hc_id:
+                    HistoriaOftalmoService.registrar_audit_log(
+                        paciente_id=paciente_id,
+                        entidad="CONSULTA",
+                        entidad_id=str(consulta_id),
+                        accion="REINYECTAR_GECLISA",
+                        usuario_id=str(lookup_uid) if lookup_uid else None,
+                        usuario_nombre=(usuario_actual or {}).get("nombre_completo") or c.get("profesional_nombre"),
+                        detalles={
+                            "old_hc_id": old_hc_id,
+                            "new_hc_id": new_hc_id,
+                            "delete_status": "skipped_unverified_new_id",
+                            "insert_used_physician_token": insert_used_physician_token,
+                            "delete_used_physician_token": False,
+                            "prev_text_sha256": prev_text_sha256,
+                        },
+                    )
+                    return {
+                        "success": True,
+                        "sincronizado": True,
+                        "geclisa_hc_id": old_hc_id,
+                        "old_geclisa_hc_id": old_hc_id,
+                        "duplicado_en_geclisa": True,
+                        "es_actualizacion": True,
+                        "warning": f"Se inyectó la nueva evolución en Geclisa, pero no se pudo verificar el nuevo hcId (se conservó #{old_hc_id} para evitar pérdida de datos). Revise posibles duplicados en Geclisa.",
+                        "mensaje": "Evolución re-inyectada en Geclisa con advertencia de verificación.",
+                    }
+
+                new_hc_id_int = int(new_hc_id)
+                update_data = {
+                    "sincronizado_geclisa_at": now_iso,
+                    "geclisa_hc_id": new_hc_id_int,
+                }
+                db_updated = False
+                try:
+                    upd_res = (
+                        supabase.table("consultas_oftalmo")
+                        .update(update_data)
+                        .eq("id", consulta_id)
+                        .eq("geclisa_hc_id", old_hc_id)
+                        .execute()
+                    )
+                    db_updated = bool(upd_res.data)
+                except Exception as up_err:
+                    logger.error(f"Error actualizando geclisa_hc_id condicional en Supabase ({consulta_id}): {up_err}")
+
+                if not db_updated:
+                    HistoriaOftalmoService.registrar_audit_log(
+                        paciente_id=paciente_id,
+                        entidad="CONSULTA",
+                        entidad_id=str(consulta_id),
+                        accion="REINYECTAR_GECLISA",
+                        usuario_id=str(lookup_uid) if lookup_uid else None,
+                        usuario_nombre=(usuario_actual or {}).get("nombre_completo") or c.get("profesional_nombre"),
+                        detalles={
+                            "old_hc_id": old_hc_id,
+                            "new_hc_id": new_hc_id_int,
+                            "delete_status": "skipped_db_update_conflict",
+                            "insert_used_physician_token": insert_used_physician_token,
+                            "delete_used_physician_token": False,
+                            "prev_text_sha256": prev_text_sha256,
+                        },
+                    )
+                    return {
+                        "success": True,
+                        "sincronizado": True,
+                        "geclisa_hc_id": new_hc_id_int,
+                        "old_geclisa_hc_id": old_hc_id,
+                        "duplicado_en_geclisa": True,
+                        "es_actualizacion": True,
+                        "warning": f"Se creó la evolución #{new_hc_id_int} en Geclisa, pero no se pudo actualizar la referencia previa (#{old_hc_id}) en el CRM. No se eliminó #{old_hc_id} para evitar pérdida de datos.",
+                        "mensaje": f"Evolución creada (#{new_hc_id_int}) en Geclisa con advertencia de sincronización local.",
+                    }
+
+                # Solo ahora validar y eliminar la evolución anterior (sin fallback técnico si el médico tenía sesión)
+                val_del = geclisa.validar_editar_eliminar_hc(old_hc_id, token_override=physician_token)
+                delete_status = "deleted"
+                delete_error = None
+                delete_used_physician_token = bool(physician_token)
+                duplicado = False
+                warning_msg = None
+
+                if not val_del.get("permitido", True):
+                    delete_status = "blocked_by_geclisa_validation"
+                    delete_error = val_del.get("motivo") or "Geclisa no permite eliminar la evolución previa."
+                    duplicado = True
+                else:
+                    del_res = geclisa.eliminar_hc(
+                        old_hc_id,
+                        token_override=physician_token,
+                        allow_technical_fallback=not bool(physician_token),
+                    )
+                    delete_used_physician_token = bool(del_res.get("used_physician_token", bool(physician_token)))
+                    if not del_res.get("success"):
+                        delete_status = "delete_failed"
+                        delete_error = del_res.get("error") or "Error al eliminar la evolución previa."
+                        duplicado = True
+
+                if duplicado:
+                    warning_msg = (
+                        f"Se creó la nueva evolución #{new_hc_id_int} en Geclisa, pero no se pudo eliminar la anterior "
+                        f"(#{old_hc_id}): {delete_error}. Si corresponde, elimine manualmente #{old_hc_id} en Geclisa."
+                    )
+
+                HistoriaOftalmoService.registrar_audit_log(
+                    paciente_id=paciente_id,
+                    entidad="CONSULTA",
+                    entidad_id=str(consulta_id),
+                    accion="REINYECTAR_GECLISA",
+                    usuario_id=str(lookup_uid) if lookup_uid else None,
+                    usuario_nombre=(usuario_actual or {}).get("nombre_completo") or c.get("profesional_nombre"),
+                    detalles={
+                        "old_hc_id": old_hc_id,
+                        "new_hc_id": new_hc_id_int,
+                        "delete_status": delete_status,
+                        "delete_error": delete_error,
+                        "insert_used_physician_token": insert_used_physician_token,
+                        "delete_used_physician_token": delete_used_physician_token,
+                        "prev_text_sha256": prev_text_sha256,
+                    },
+                )
+
+                resp_payload = {
+                    "success": True,
+                    "sincronizado": True,
+                    "geclisa_hc_id": new_hc_id_int,
+                    "old_geclisa_hc_id": old_hc_id,
+                    "es_actualizacion": True,
+                    "duplicado_en_geclisa": duplicado,
+                    "mensaje": (
+                        f"Evolución reemplazada en Geclisa (#{old_hc_id} → #{new_hc_id_int})."
+                        if not duplicado
+                        else f"Nueva evolución creada en Geclisa (#{new_hc_id_int}). Quedó pendiente eliminar #{old_hc_id}."
+                    ),
+                }
+                if warning_msg:
+                    resp_payload["warning"] = warning_msg
+                return resp_payload
+
+            # Flujo normal para registros nuevos o AMENDED (sin borrar evolución previa)
             res_geclisa = geclisa.grabar_texto_libre_hc(
                 ficha_id=int(ficha_id),
                 evolucion=texto_evolucion,
@@ -985,7 +1185,8 @@ class HistoriaOftalmoService:
                 hc_id=existing_hc_id,
                 pre_id=pre_id,
                 me_id=me_id,
-                tev_cod="HC"
+                tev_cod="HC",
+                token_override=physician_token,
             )
 
             if not res_geclisa.get("success"):

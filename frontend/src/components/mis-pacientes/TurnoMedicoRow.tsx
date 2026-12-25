@@ -3,13 +3,12 @@
 import React from 'react'
 import {
   CheckCircle2,
-  Clock,
   Eye,
   FileText,
-  UserX,
 } from 'lucide-react'
-import { TurnoMisPacientes } from '@/lib/misPacientesApi'
-import { resolveTurnoVisualState } from './turnoVisualState'
+import { EstadoDilatacion, TurnoDilatacionRecord, TurnoMisPacientes } from '@/lib/misPacientesApi'
+import { formatDilatacionBadge, resolveTurnoVisualState } from './turnoVisualState'
+import EstadoDilatacionPopover from './EstadoDilatacionPopover'
 
 interface TurnoMedicoRowProps {
   turno: TurnoMisPacientes
@@ -17,9 +16,12 @@ interface TurnoMedicoRowProps {
   selectedLibreKey?: string | null
   onSelectLibre?: (slotKey: string) => void
   busy: boolean
+  readOnly?: boolean
+  dilatacion?: TurnoDilatacionRecord | null
+  canMutateDilatacion?: boolean
+  onChangeDilatacion?: (turno: TurnoMisPacientes, estado: EstadoDilatacion | null) => Promise<void>
   onMarcarEnCurso: (turno: TurnoMisPacientes) => void
   onMarcarAtendido: (turno: TurnoMisPacientes) => void
-  onMarcarNoAtendido: (turno: TurnoMisPacientes) => void
   onAbrirHistoriaClinica: (turno: TurnoMisPacientes) => void
   onDoubleClickAbrir: (turno: TurnoMisPacientes) => void
   onVerDetalle: (turno: TurnoMisPacientes) => void
@@ -90,19 +92,22 @@ export default function TurnoMedicoRow({
   selectedLibreKey,
   onSelectLibre,
   busy,
+  readOnly = false,
+  dilatacion = null,
+  canMutateDilatacion = false,
+  onChangeDilatacion,
   onMarcarEnCurso,
   onMarcarAtendido,
-  onMarcarNoAtendido,
   onAbrirHistoriaClinica,
   onDoubleClickAbrir,
   onVerDetalle,
 }: TurnoMedicoRowProps) {
   const visual = resolveTurnoVisualState(turno, selectedLibreKey)
   const pillLabel = formatStatusPillLabel(turno, visual.statusLabel, visual.statusClass, nowMs)
+  const dilatacionBadge = formatDilatacionBadge(dilatacion, nowMs ?? Date.now())
   const isEnCurso = Boolean(turno.enCurso || turno.enConsultorio)
   const isAtendido = turno.atendido === true
   const hasMeId = Boolean(turno.meId && Number(turno.meId) > 0)
-  const isNoAtendido = hasMeId && !isAtendido && !isEnCurso
   const hora = (turno.hsIni || turno.hora || turno.horaTurno || '--:--').toString().trim()
   const nombreRaw =
     turno.pacienteNombre ||
@@ -112,8 +117,14 @@ export default function TurnoMedicoRow({
     (visual.statusLabel || 'Turno Libre')
   const nombre = nombreRaw.toString().replace(/\s+/g, ' ').replace(/\s*,\s*/g, ', ').trim()
   const financiador = (turno.financiador || turno.obraSocial || turno.cobertura || '').toString().trim()
+  const financiadorSigla = (turno.financiadorSigla || '').toString().trim()
   const plan = (turno.plan || '').toString().trim()
   const cobertura = financiador ? (plan ? `${financiador} - ${plan}` : financiador) : plan || 'Particular'
+  const coberturaLabel = financiadorSigla
+    ? plan
+      ? `${financiadorSigla} - ${plan}`
+      : financiadorSigla
+    : cobertura
   const prestacion = (
     turno.nomenclador || turno.prestacion || turno.practica || turno.servicio || ''
   ).toString().trim()
@@ -121,6 +132,48 @@ export default function TurnoMedicoRow({
   const fichaId = turno.fichaId ?? turno.ficId
   const slotKey = String(turno.guid || turno.id || turno.turnoId || '')
   const requiresReceptionMsg = 'El paciente debe estar recepcionado (en espera con meId) para esta acción'
+
+  if (visual.isNonPatientSlot) {
+    const rawDetail = String(
+      turno.pacienteNombre ||
+        turno.nombreCompleto ||
+        turno.apellidoNombre ||
+        turno.paciente ||
+        turno.observaciones ||
+        ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+    const showDetail =
+      rawDetail.length > 0 && rawDetail.toLowerCase() !== visual.statusLabel.toLowerCase()
+
+    return (
+      <div
+        onClick={() => {
+          if (visual.statusClass === 'appointment-libre' && onSelectLibre && slotKey) {
+            onSelectLibre(slotKey)
+          }
+        }}
+        className={`${visual.className} mb-1 flex h-11 w-full items-center gap-3 rounded-lg px-3.5`}
+      >
+        <span className="inline-flex w-[60px] shrink-0 items-center justify-center rounded-lg bg-white/90 px-2 py-1 text-xs font-bold text-slate-900 shadow-xs">
+          {hora}
+        </span>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {visual.statusLabel && (
+            <span className="shrink-0 rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-slate-800">
+              {visual.statusLabel}
+            </span>
+          )}
+          {showDetail && (
+            <span className="truncate text-xs font-medium text-slate-800" title={rawDetail}>
+              {rawDetail}
+            </span>
+          )}
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div
@@ -130,16 +183,17 @@ export default function TurnoMedicoRow({
         }
       }}
       onDoubleClick={() => {
-        if (!visual.isNonPatientSlot && !visual.hasInconsistencia && fichaId && !busy) {
+        if (readOnly) return
+        if (!visual.hasInconsistencia && fichaId && !busy) {
           onDoubleClickAbrir(turno)
         }
       }}
       title={
-        !visual.isNonPatientSlot && fichaId
+        !readOnly && fichaId
           ? 'Doble clic para abrir Historia Clínica y marcar atendido'
           : undefined
       }
-      className={`${visual.className} mb-1 flex flex-col gap-2 rounded-lg px-3.5 py-2.5 lg:grid lg:h-[68px] lg:grid-cols-[68px_minmax(0,1fr)_auto] lg:items-center lg:gap-3`}
+      className={`${visual.className} mb-1 flex w-full flex-col gap-2 rounded-lg px-3.5 py-2.5 lg:grid lg:h-[68px] lg:grid-cols-[68px_minmax(0,1fr)_auto] lg:items-center lg:gap-3`}
     >
       <div className="flex items-center">
         <span className="inline-flex w-[60px] shrink-0 items-center justify-center rounded-lg bg-white/90 px-2 py-1 text-xs font-bold text-slate-900 shadow-xs">
@@ -155,6 +209,14 @@ export default function TurnoMedicoRow({
           {pillLabel && (
             <span className="shrink-0 rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-slate-800">
               {pillLabel}
+            </span>
+          )}
+          {dilatacionBadge && (
+            <span
+              title={dilatacionBadge.tooltip}
+              className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold ${dilatacionBadge.badgeClass}`}
+            >
+              {dilatacionBadge.label}
             </span>
           )}
           {visual.hasInconsistencia && (
@@ -174,7 +236,7 @@ export default function TurnoMedicoRow({
               title={cobertura}
               className="min-w-0 truncate rounded bg-amber-100/90 px-1.5 py-0.5 font-medium text-amber-950"
             >
-              {cobertura}
+              {coberturaLabel}
             </span>
           </div>
         )}
@@ -195,61 +257,42 @@ export default function TurnoMedicoRow({
             Detalle
           </button>
 
-          <button
-            type="button"
-            disabled={busy || visual.hasInconsistencia || !hasMeId}
-            onClick={(ev) => {
-              ev.stopPropagation()
-              onMarcarEnCurso(turno)
-            }}
-            title={hasMeId ? 'Marcar paciente en curso' : requiresReceptionMsg}
-            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
-              isEnCurso
-                ? 'border-teal-700 bg-teal-600 text-white hover:bg-teal-700'
-                : 'border-slate-200 bg-white/95 text-slate-700 hover:bg-white'
-            }`}
-          >
-            <Clock className={`h-3.5 w-3.5 ${isEnCurso ? 'text-white' : 'text-teal-600'}`} />
-            En curso
-          </button>
+          {(canMutateDilatacion && onChangeDilatacion) || (!readOnly && hasMeId) ? (
+            <EstadoDilatacionPopover
+              dilatacion={dilatacion}
+              nowMs={nowMs ?? Date.now()}
+              isEnCurso={isEnCurso}
+              canEnCurso={!readOnly && hasMeId}
+              canMutateDilatacion={canMutateDilatacion && Boolean(onChangeDilatacion)}
+              disabled={busy || visual.hasInconsistencia}
+              onSelectEnCurso={() => onMarcarEnCurso(turno)}
+              onSelectDilatacion={(estado) =>
+                onChangeDilatacion ? onChangeDilatacion(turno, estado) : Promise.resolve()
+              }
+            />
+          ) : null}
 
-          <button
-            type="button"
-            disabled={busy || visual.hasInconsistencia || !hasMeId}
-            onClick={(ev) => {
-              ev.stopPropagation()
-              onMarcarAtendido(turno)
-            }}
-            title={hasMeId ? 'Marcar atendido' : requiresReceptionMsg}
-            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
-              isAtendido
-                ? 'border-emerald-700 bg-emerald-600 text-white hover:bg-emerald-700'
-                : 'border-slate-200 bg-white/95 text-slate-700 hover:bg-emerald-50 hover:text-emerald-800'
-            }`}
-          >
-            <CheckCircle2 className={`h-3.5 w-3.5 ${isAtendido ? 'text-white' : 'text-emerald-600'}`} />
-            Atendido
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              disabled={busy || visual.hasInconsistencia || !hasMeId}
+              onClick={(ev) => {
+                ev.stopPropagation()
+                onMarcarAtendido(turno)
+              }}
+              title={hasMeId ? 'Marcar atendido' : requiresReceptionMsg}
+              className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
+                isAtendido
+                  ? 'border-emerald-700 bg-emerald-600 text-white hover:bg-emerald-700'
+                  : 'border-slate-200 bg-white/95 text-slate-700 hover:bg-emerald-50 hover:text-emerald-800'
+              }`}
+            >
+              <CheckCircle2 className={`h-3.5 w-3.5 ${isAtendido ? 'text-white' : 'text-emerald-600'}`} />
+              Atendido
+            </button>
+          )}
 
-          <button
-            type="button"
-            disabled={busy || visual.hasInconsistencia || !hasMeId}
-            onClick={(ev) => {
-              ev.stopPropagation()
-              onMarcarNoAtendido(turno)
-            }}
-            title={hasMeId ? 'Volver a no atendido (En espera)' : requiresReceptionMsg}
-            className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${
-              isNoAtendido
-                ? 'border-red-700 bg-red-600 text-white hover:bg-red-700'
-                : 'border-slate-200 bg-white/95 text-slate-700 hover:bg-red-50 hover:text-red-800'
-            }`}
-          >
-            <UserX className={`h-3.5 w-3.5 ${isNoAtendido ? 'text-white' : 'text-red-500'}`} />
-            No atendido
-          </button>
-
-          {fichaId ? (
+          {!readOnly && fichaId ? (
             <button
               type="button"
               disabled={busy}

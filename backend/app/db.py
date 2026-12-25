@@ -9070,7 +9070,8 @@ def get_turnos_quirofano(
     quirofano_id: Optional[str] = None,
     cirujano_id: Optional[int] = None,
     estado: Optional[str] = None,
-    incluir_cancelados: bool = True
+    incluir_cancelados: bool = True,
+    paciente_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     if not supabase:
         return []
@@ -9082,6 +9083,8 @@ def get_turnos_quirofano(
             "asesorias_quirurgicas(medico_derivador_nombre, medico_derivador_matricula, practica_nombre, practica_codigo, ojo, checklist_prequirurgico)"
         )
         q = supabase.table("turnos_quirofano").select(select_expr)
+        if paciente_id:
+            q = q.eq("paciente_id", paciente_id)
         if fecha_desde:
             q = q.gte("fecha_cirugia", fecha_desde)
         if fecha_hasta:

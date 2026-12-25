@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useMemo, useState, useRef, useEffect } from 'react'
-import { ConsultaOftalmo, RecetaAnteojos, HceConfigMap, CuadroKey } from '../types'
+import { ConsultaOftalmo, RecetaAnteojos, HceConfigMap, CuadroKey, CirugiaCompletadaHce } from '../types'
 import TagSelectorPopover from '../TagSelectorPopover'
 import ComboBuscable from '../ComboBuscable'
 import AgudezaVisualCard from './AgudezaVisualCard'
@@ -52,6 +52,7 @@ interface FormConsultaProps {
   onOpenVideosWA: (esp?: boolean) => void
   onGenerarRecetaAnteojos?: (receta: Omit<RecetaAnteojos, 'id' | 'paciente_id'>) => Promise<void>
   onOpenDrawer?: (tab: 'farmacos' | 'pedidos' | 'estudios') => void
+  cirugiasCompletadas?: CirugiaCompletadaHce[]
 }
 
 interface CompactClinicalInputProps {
@@ -132,7 +133,8 @@ export default function FormConsulta({
   onOpenResumenWA,
   onOpenVideosWA,
   onGenerarRecetaAnteojos,
-  onOpenDrawer
+  onOpenDrawer,
+  cirugiasCompletadas
 }: FormConsultaProps) {
   const { user } = useAuth()
   const { profile } = usePermissions()
@@ -181,7 +183,10 @@ export default function FormConsulta({
       // Si es una consulta previa sin motivos_consulta o con datos ya cargados, respetar motivo_consulta
       const conDatos = cuadrosConDatosNoVacios(consulta)
       if (isReadOnly || conDatos.length > 1 || (consulta.cuadros_activos && consulta.cuadros_activos.length > 1)) {
-        return [consulta.motivo_consulta]
+        return consulta.motivo_consulta
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean)
       }
     }
     return []
@@ -281,11 +286,29 @@ export default function FormConsulta({
       ordered = mergeCuadrosPreservingOrder(ordered, ['conducta'])
     }
     ordered = mergeCuadrosPreservingOrder(ordered, cuadrosConDatosNoVacios(consulta))
-    onChange({
+    const incluyePostop = nuevosMotivos.some(m => m.toLowerCase().includes('postop'))
+    const patch: Partial<ConsultaOftalmo> = {
       motivos_consulta: nuevosMotivos,
       motivo_consulta: nuevosMotivos.join(', '),
       cuadros_activos: ordered
-    })
+    }
+    if (incluyePostop && cirugiasCompletadas && cirugiasCompletadas.length > 0) {
+      const actual = consulta.datos_postop
+      const camposVacios = !actual?.fecha_cx && !actual?.cx_realizada
+      const esPlaceholder =
+        actual?.cx_realizada === 'Facoemulsificacion + LIO' &&
+        actual?.fecha_cx === new Date().toISOString().slice(0, 10)
+      if (camposVacios || esPlaceholder) {
+        const latest = cirugiasCompletadas[0]
+        patch.datos_postop = {
+          ...(actual || {}),
+          fecha_cx: latest.fecha_cx || '',
+          ojo: (latest.ojo as 'OD' | 'OI' | 'AO') || 'OD',
+          cx_realizada: latest.cx_realizada || ''
+        }
+      }
+    }
+    onChange(patch)
   }
 
   const handleAgregarCuadro = (key: CuadroKey) => {
@@ -998,9 +1021,47 @@ export default function FormConsulta({
                 return (
         <div key={cuadroKey} className="basis-full w-full bg-white border border-[#dde6ec] rounded-lg p-3 shadow-xs space-y-2 text-xs">
           <fieldset disabled={isReadOnly} className="contents">
-          <h2 className="text-xs font-black uppercase text-[#1a7f4b] tracking-wider border-b border-[#eef3f6] pb-1">
-            Datos de Cirugía (Postoperatorio)
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eef3f6] pb-1">
+            <h2 className="text-xs font-black uppercase text-[#1a7f4b] tracking-wider">
+              Datos de Cirugía (Postoperatorio)
+            </h2>
+            {cirugiasCompletadas && cirugiasCompletadas.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-[10px] font-bold text-[#728a99] mr-0.5">Cirugías realizadas:</span>
+                {cirugiasCompletadas.map((cx) => {
+                  const activa =
+                    consulta.datos_postop?.fecha_cx === cx.fecha_cx &&
+                    consulta.datos_postop?.ojo === cx.ojo &&
+                    consulta.datos_postop?.cx_realizada === cx.cx_realizada
+                  return (
+                    <button
+                      key={cx.turno_id}
+                      type="button"
+                      disabled={isReadOnly}
+                      onClick={() =>
+                        onChange({
+                          datos_postop: {
+                            ...(consulta.datos_postop || {}),
+                            fecha_cx: cx.fecha_cx || '',
+                            ojo: (cx.ojo as 'OD' | 'OI' | 'AO') || 'OD',
+                            cx_realizada: cx.cx_realizada || ''
+                          }
+                        })
+                      }
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border transition-colors ${
+                        activa
+                          ? 'bg-[#1a7f4b] text-white border-[#1a7f4b]'
+                          : 'bg-[#f4fbf7] text-[#1a7f4b] border-[#b8e5cb] hover:bg-[#e6f5ec]'
+                      }`}
+                      title={`${cx.fecha_cx || ''} · ${cx.ojo || ''} · ${cx.cx_realizada || ''}`}
+                    >
+                      {cx.ojo || 'CX'} · {cx.fecha_cx ? cx.fecha_cx.slice(5).split('-').reverse().join('/') : 's/f'}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
             <div className="md:col-span-2">
               <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Fecha Cirugía</label>

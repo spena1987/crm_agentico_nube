@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState } from 'react'
-import { ConsultaOftalmo, PacienteData, RecetaAnteojos, HceConfigMap } from '../types'
+import { ConsultaOftalmo, PacienteData, RecetaAnteojos, HceConfigMap, CirugiaCompletadaHce } from '../types'
 import FormConsulta from './FormConsulta'
 import TablaEvolucionClinica, { TipoEvolucion } from './TablaEvolucionClinica'
 import { 
@@ -47,6 +47,7 @@ interface TabEvolucionProps {
   actualizandoGracia?: boolean
   creandoConsulta?: boolean
   onAgregarEnmienda?: (consultaId: string, motivo: string, texto: string) => Promise<boolean>
+  cirugiasCompletadas?: CirugiaCompletadaHce[]
 }
 
 export default function TabEvolucion({
@@ -72,7 +73,8 @@ export default function TabEvolucion({
   onActualizarGracia,
   actualizandoGracia,
   creandoConsulta,
-  onAgregarEnmienda
+  onAgregarEnmienda,
+  cirugiasCompletadas
 }: TabEvolucionProps) {
   const [modoEvolucion, setModoEvolucion] = useState<TipoEvolucion | null>(null)
   const [modalEnmiendaOpen, setModalEnmiendaOpen] = useState(false)
@@ -447,6 +449,7 @@ export default function TabEvolucion({
               onOpenVideosWA={onOpenVideosWA}
               onGenerarRecetaAnteojos={onGenerarRecetaAnteojos}
               onOpenDrawer={onOpenDrawer}
+              cirugiasCompletadas={cirugiasCompletadas}
             />
 
             {/* Registro de Adendas y Modificaciones Foliadas (Art. 15 Ley 26.529) */}

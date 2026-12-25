@@ -1634,7 +1634,9 @@ class GeclisaClient:
         me_id: Optional[int] = None,
         pre_id: Optional[int] = None,
         esp_id: Optional[int] = None,
-        tev_cod: str = "HC"
+        tev_cod: str = "HC",
+        token_override: Optional[str] = None,
+        exclude_hc_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Inserta o actualiza una evolución clínica de texto libre estructurado en Geclisa.
@@ -1643,7 +1645,9 @@ class GeclisaClient:
         - Si hc_id es None o 0: Se inserta un nuevo registro y Geclisa asigna el próximo hcId.
         - Si hc_id > 0: Geclisa actualiza la evolución existente.
         """
-        token = self._obtener_token()
+        clean_override = (token_override or "").strip()
+        used_physician_token = bool(clean_override)
+        token = clean_override or self._obtener_token()
         url = f"{self.base_url}/api/Pantallas/texto-libre/{tev_cod}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -1711,14 +1715,24 @@ class GeclisaClient:
             if not assigned_hc_id and resp.text and resp.text.strip().isdigit():
                 assigned_hc_id = int(resp.text.strip())
 
-            # Si era nuevo y no vino el hcId en la respuesta, lo rescatamos consultando las evoluciones recientes
+            # Si era nuevo y no vino el hcId en la respuesta, intentar rescate seguro por coincidencia de contenido
             if not assigned_hc_id and not target_hc_id:
                 try:
                     resumen = self.obtener_historia_clinica_resumen(int(ficha_id))
                     if resumen and resumen.get("encontrado"):
                         evs = resumen.get("evoluciones_recientes") or []
-                        if evs:
-                            assigned_hc_id = evs[0].get("hc_id")
+                        probe = " ".join((evolucion or "").split())[:60].lower()
+                        excl_int = int(exclude_hc_id) if (exclude_hc_id and int(exclude_hc_id) > 0) else None
+                        for ev in evs:
+                            cand_id = ev.get("hc_id")
+                            if not cand_id:
+                                continue
+                            if excl_int is not None and int(cand_id) == excl_int:
+                                continue
+                            cand_text = " ".join(str(ev.get("evolucion") or ev.get("texto") or "").split()).lower()
+                            if probe and cand_text and probe in cand_text:
+                                assigned_hc_id = cand_id
+                                break
                 except Exception as ex_rec:
                     logger.warning(f"No se pudo recuperar hcId de evoluciones recientes: {ex_rec}")
 
@@ -1727,7 +1741,7 @@ class GeclisaClient:
                 modulo="GECLISA",
                 accion="GRABAR_TEXTO_LIBRE_HC",
                 mensaje=f"Evolución grabada en Geclisa para ficha #{ficha_id} (hcId asignado: {assigned_hc_id})",
-                detalles={"hc_id": assigned_hc_id, "tev_cod": tev_cod},
+                detalles={"hc_id": assigned_hc_id, "tev_cod": tev_cod, "used_physician_token": used_physician_token},
                 duracion_ms=duracion,
                 http_status=resp.status_code
             )
@@ -1735,6 +1749,7 @@ class GeclisaClient:
             return {
                 "success": True,
                 "hc_id": assigned_hc_id,
+                "used_physician_token": used_physician_token,
                 "data": res_data
             }
 
@@ -1746,14 +1761,26 @@ class GeclisaClient:
                 "error": str(e)
             }
 
-    def eliminar_hc(self, hc_id: int) -> Dict[str, Any]:
+    def eliminar_hc(
+        self,
+        hc_id: int,
+        token_override: Optional[str] = None,
+        allow_technical_fallback: bool = True,
+    ) -> Dict[str, Any]:
         """
         Elimina una evolución en Geclisa.
         Ruta: DELETE /api/HistoriaClinica/eliminar-hc/{hcId}
         """
         if not hc_id or int(hc_id) <= 0:
             return {"success": False, "error": "hcId inválido"}
-        token = self._obtener_token()
+        clean_override = (token_override or "").strip()
+        used_physician_token = bool(clean_override)
+        if clean_override:
+            token = clean_override
+        elif allow_technical_fallback:
+            token = self._obtener_token()
+        else:
+            return {"success": False, "error": "Se requiere sesión médica activa en Geclisa para eliminar la evolución previa."}
         url = f"{self.base_url}/api/HistoriaClinica/eliminar-hc/{hc_id}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -1761,10 +1788,15 @@ class GeclisaClient:
         }
         t_start = time.time()
         try:
-            resp = self._do_request("DELETE", url, headers=headers, timeout=15)
+            resp = self._do_request("DELETE", url, headers=headers, timeout=15, allow_retry=False)
             duracion = int((time.time() - t_start) * 1000)
             if resp.status_code >= 400:
-                return {"success": False, "status_code": resp.status_code, "error": resp.text}
+                return {
+                    "success": False,
+                    "status_code": resp.status_code,
+                    "used_physician_token": used_physician_token,
+                    "error": resp.text,
+                }
 
             res_data = None
             try:
@@ -1772,18 +1804,19 @@ class GeclisaClient:
             except Exception:
                 res_data = resp.text
 
-            return {"success": True, "hc_id": hc_id, "data": res_data}
+            return {"success": True, "hc_id": hc_id, "used_physician_token": used_physician_token, "data": res_data}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "used_physician_token": used_physician_token, "error": str(e)}
 
-    def validar_editar_eliminar_hc(self, hc_id: int) -> Dict[str, Any]:
+    def validar_editar_eliminar_hc(self, hc_id: int, token_override: Optional[str] = None) -> Dict[str, Any]:
         """
         Consulta si una evolución en Geclisa puede ser editada o eliminada según las reglas de negocio.
         Ruta: GET /api/HistoriaClinica/validar-editar-eliminar-hc/{hcId}
         """
         if not hc_id or int(hc_id) <= 0:
             return {"permitido": True, "mensaje": "Registro nuevo sin sincronizar previo"}
-        token = self._obtener_token()
+        clean_override = (token_override or "").strip()
+        token = clean_override or self._obtener_token()
         url = f"{self.base_url}/api/HistoriaClinica/validar-editar-eliminar-hc/{hc_id}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -3120,6 +3153,15 @@ class GeclisaClient:
             "GET", "/api/mis-pacientes/prestadores-cronogramas-vigentes", token_override
         )
 
+    def get_cronogramas_turnos(self, vigencia_al: str, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/Cronogramas/cronogramas-turnos",
+            token_override,
+            json_body={"vigenciaAl": vigencia_al, "servicios": []},
+            allow_retry=False,
+        )
+
     def get_niveles_privacidad(self, token_override: str) -> Any:
         return self._request_with_physician_token("GET", "/api/Taxonomy/niveles-privacidad", token_override)
 
@@ -3259,6 +3301,21 @@ class GeclisaClient:
             f"/api/Atenciones/validar-carga/{me_id}",
             token_override,
             params=params,
+        )
+
+    def get_turno_detalle(self, turno_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            f"/api/Turnos/{int(turno_id)}",
+            token_override,
+            allow_404_none=True,
+        )
+
+    def get_obras_sociales_all(self, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            "/api/ObrasSociales/all",
+            token_override,
         )
 
 # Instancia global reutilizable
