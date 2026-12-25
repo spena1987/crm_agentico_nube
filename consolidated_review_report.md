@@ -1,74 +1,68 @@
-# Consolidated EGM Review Report: Módulo "Mis Pacientes"
+# Consolidated Review Report (Re-Review) — Asistente Diagnóstico Oftalmológico con IA
 
-**Target:** `docs/designs/mis_pacientes_geclisa_medicos.md`  
-**Stages Consolidated:** Stage 5 (`zoom_out_report.md`), Stage 6 (`comprehension_report.md`), Stage 7 (`critic_report.md`), Stage 8 (`intermediate_zoom_out_report.md`), Stage 9 (`implementation_readiness_report.md`)
-
----
-
-## Executive Summary
-
-La revisión multi-etapa detectó **4 bloqueantes reales** que impedirían implementar o desplegar el diseño de forma segura tal como está redactado:
-1. El plan busca `geclisa_pre_id` en `usuarios_perfil`, cuando en el código real (`backend/app/auth.py`) vive en la tabla `prestadores` y `resolve_authenticated_physician()` exige `("prescripciones", "firmar_emitir")` (sin incluir `auth.py` en Target Files).
-2. `Q1` (`validar-carga/{meId}` sin `meId`) sigue abierto pero ya está comprometido en el Plan de Implementación Detallado sin ruta BFF ni llamada en frontend definidas.
-3. `Q2` (sesiones en RAM vs. múltiples workers o reinicios en Railway) deja expuesta la sesión única de jornada (`G2`).
-4. `Q3` (deuda bloqueante vs. informativa) y la matriz de transiciones/conflictos (`en-curso` concurrente en `page.tsx`, recuperación tras `401` con `allow_retry=False`) no están cerrados en `CUJ 2`/`CUJ 3`.
-
-Adicionalmente, Stage 9 detectó dos acoplamientos ocultos críticos en el código existente: `ModalSesionGeclisa` apunta a `/api/prescripciones/sesion-geclisa/*` (atado a `prescripciones:firmar_emitir`) y `apiFetch()` en `frontend/src/lib/api.ts` reintenta automáticamente todo HTTP `401`, lo que choca con `allow_retry=False` y los códigos `GECLISA_SESSION_REQUIRED`/`GECLISA_SESSION_EXPIRED`.
+* **Target:** `docs/designs/asistente_diagnostico_oftalmologico_ia.md`
+* **Flow:** Uninterrupted Full Flow (Stages 5, 6, 7, 8, 9)
+* **Date:** 2026-12-19
+* **Overall Verdict:** **NO LISTO PARA IMPLEMENTAR (Blocked)** — Se resolvieron los bloqueantes mayores de la primera pasada (integración real con `HistoriaOftalmoService` y `geclisa_client`, eliminación de SSE/`/confirm` y estandarización `OD`/`OI`), pero persisten 4 bloqueantes de contratos, límites de memoria/latencia, seguridad PHI e integración UI en `TabEstudios.tsx` / `TabGeclisaLegado.tsx`.
 
 ---
 
-## Actionable Items by Priority
+## 🔴 Blockers (Acción obligatoria antes de implementar)
 
-### 🔴 Blockers
+### B1. Presupuesto de latencia (`<= 20 s`) y paralelismo imposible en Etapa 1
+* **Problema:** `NFR` (L123) afirma `"8 s Etapa 1 en paralelo con descarga/contexto"`, pero Etapa 1 requiere los bytes descargados desde `geclisa` (solo puede paralelizarse con la lectura de historia clínica). Además, `8 s` (Etapa 1) + `7 s` (Etapa 2) + `4 s` (fallback) = `19 s` solo en Gemini, dejando `1 s` para descarga de hasta 4 PDFs (sin timeout definido) y lectura de HCE.
+* **Acción requerida:** Corregir el texto de paralelismo (descarga + contexto en paralelo, luego Etapa 1), fijar timeout explícito para descarga `geclisa` (ej. `3 s`) y ajustar presupuesto/deadline global (o validar primero latencia real en el piloto de 10–15 PDFs).
 
-1. **Corregir fuente de `geclisa_pre_id` (`prestadores` en lugar de `usuarios_perfil`) e incluir `backend/app/auth.py` en Target Files**
-   * Refactorizar o parametrizar `resolve_authenticated_physician()` en `backend/app/auth.py` para aceptar `(modulo, accion)` (ej. `("mis-pacientes", "ver")`) en lugar de hardcodear `("prescripciones", "firmar_emitir")`, leyendo `geclisa_pre_id` y `geclisa_username` desde `prestadores`.
-2. **Resolver `Q1` (`validar-carga/{meId}`) y alinear su contrato en BFF y frontend**
-   * Verificar en Centrovisión si `turnos-por-dia` devuelve `meId <= 0` antes de recepción y si `validar-carga/{meId}` bloquea o advierte. Si se mantiene en alcance, definir su endpoint BFF en `mis_pacientes_router.py`, su llamada en `misPacientesApi.ts`/`page.tsx`, y el origen de `pedEstId`, `esCopia` y `origenAtencion`; si no, diferirlo explícitamente.
-3. **Cerrar `Q2` sobre topología de sesión en Railway**
-   * Definir explícitamente una invariante de despliegue de 1 worker (`WEB_CONCURRENCY=1` con trade-off de reinicio documentado) o respaldar `GeclisaPhysicianSessionManager` con un almacén efímero cifrado (Redis con TTL corto o cookie `HttpOnly` sellada con AES-GCM).
-4. **Cerrar `Q3` (deuda) y definir matriz de transiciones, conflicto `en-curso` y recuperación tras `401`**
-   * Fijar si la deuda pendiente es badge informativo o bloqueo duro, fijar umbral de latencia para `turnos-por-dia`, documentar en `CUJ 2` y `Technical Plan` qué ocurre al confirmar el cambio cuando ya existe otro paciente `en-curso` (`cerrar-paciente-en-curso/{preId}` -> `marcar-paciente-en-curso`), y definir el manejo en UI cuando una mutación falla por `401` con `allow_retry=False`.
+### B2. Guardrail técnico de PHI/PII hacia AI Studio y saneamiento de texto libre
+* **Problema:** Se confía la protección en AI Studio a una regla operativa ("usar solo PDFs anonimizados") sin bloqueo *fail-closed* si `GOOGLE_GENAI_USE_VERTEXAI != true` en producción. Se menciona `"recorte determinista previo del encabezado"` (L93) sin ningún componente asignado. Además, `consulta_notes` y `últimas evoluciones` (texto libre) no tienen saneamiento ni *allowlist* de campos exactos definida en `HistoriaOftalmoService`.
+* **Acción requerida:** Añadir guardrail *fail-closed* en startup/router para entornos productivos, decidir si el recorte de encabezado se descarta en v1 en favor de datos sintéticos, y enumerar explícitamente la *allowlist* sin PII (excluyendo o saneando texto libre).
 
----
+### B3. Límites de payload inline (`< 15 MB`), conteo de páginas y riesgo de memoria
+* **Problema:** Enviar PDFs de hasta `14.5 MB` *inline* crece ~33% en base64 (`~19.3 MB`), al borde del límite REST de `20 MB` de Gemini; 4 PDFs × 15 MB = 60 MB en RAM por request sin semáforo de concurrencia. Además, para validar `10` páginas/PDF falta especificar la librería en `backend/requirements.txt` (p. ej. `pypdf`, ya presente en el entorno, o `pymupdf`) y el código HTTP de rechazo (`413`/`422`).
+* **Acción requerida:** Bajar el límite inline por PDF (p. ej. `<= 10 MB`), añadir semáforo de concurrencia, especificar `pypdf` para conteo de páginas y definir código HTTP ante exceso.
 
-### 🟡 Majors
-
-5. **Desacoplar `ModalSesionGeclisa` de `prescripciones:firmar_emitir` (o documentar dependencia explícita)**
-   * Ajustar `ModalSesionGeclisa.tsx` y/o los endpoints `/api/prescripciones/sesion-geclisa/*` (o exponerlos bajo un permiso compartido de médico en `auth.py`/`mis_pacientes_router.py`), corrigiendo el copy específico de `"Ley 27.553"` y la sincronización de `username` cuando `sesionEstado` carga de forma asíncrona.
-6. **Evitar retry automático de `apiFetch()` en `401` de sesión Geclisa**
-   * Documentar en `misPacientesApi.ts` (o modificar `frontend/src/lib/api.ts`) cómo omitir el refresh de Supabase y el reintento automático de `apiFetch()` cuando el backend devuelve `401` con `GECLISA_SESSION_REQUIRED` o `GECLISA_SESSION_EXPIRED`, especialmente en mutaciones `POST`.
-7. **Resolver contradicción entre bloqueo estricto de `preId` y filtro `profesionales` / `prestador`**
-   * Aclarar si `/mis-pacientes` es 1:1 con el `geclisa_pre_id` del médico (eliminando `profesionales`, `simpleporfiltro` y el filtro `prestador` de `MisPacientesFiltros.tsx`) o si existe lectura delegada multi-prestador separada de las mutaciones.
-8. **Definir estado vacío/onboarding cuando falta `geclisa_pre_id` en el landing page médico**
-   * Especificar en `CUJ 1` y `mis-pacientes/page.tsx` la pantalla informativa cuando un médico no tiene fila vinculada en `prestadores.geclisa_pre_id` (en lugar de atraparlo en un 403/401 al iniciar sesión).
-9. **Separar rutas BFF (`/api/mis-pacientes/*`) de rutas upstream de Geclisa y documentar `importar` + Mermaid**
-   * Listar en una tabla explícita qué ruta expone FastAPI (con schemas Pydantic de request/response) y qué ruta upstream llama `GeclisaClient`; actualizar el diagrama Mermaid para incluir `validar-carga/{meId}` y el paso por backend de `POST /api/geclisa/pacientes/importar`; documentar idempotencia/upsert (y casos sin DNI / drift demográfico) de `importar`.
-10. **Especificar migración/RBAC en `rol_permisos` y `roles` + auditoría `G5` + plan de verificación completo**
-    * Reemplazar la referencia genérica a `database/migrations/` por un archivo SQL concreto o checklist que cubra tanto `roles.landing_page` como `rol_permisos` (`mis-pacientes`: `ver`, `gestionar_estado`, `configurar_filtros`); definir campos de log/auditoría en backend (`G5`, sin JWT); agregar tests de RBAC 403, comando concreto de verificación Python y tests frontend para `401` e `importar`.
+### B4. Contratos Pydantic, Auth/IDOR, regla `OD`/`OI` e integración UI incompletos
+* **Problema:**
+  1. Faltan definiciones de `StudyRef`, `failed_studies`, `differential_diagnoses`, `therapeutic_approaches`, `model_used` y tipos exactos de `EyeMetricItem`.
+  2. Falta la regla concreta ante discrepancia de lateralidad post-extracción (`raw_laterality_label_detected` vs `od`/`oi`).
+  3. Falta elegir la dependencia exacta de `app/auth.py` (`resolve_authenticated_physician` vs `require_module_permission`), la fuente de verdad para validar IDOR `(as_id, am_id)` contra `paciente_id` y su código HTTP (`403`/`404`).
+  4. En frontend, `EstudioOftalmo` (`historia-clinica/types.ts`) no tiene `as_id`/`am_id` (hoy `TabGeclisaLegado.tsx` usa `GET /api/geclisa/pacientes/{paciente_id}/archivos` sin `am_id`, usando `am_id=1` por defecto) y `TabEstudios.tsx` no recibe `paciente` ni `onUpdateConsultaActiva`.
+* **Acción requerida:** Completar los esquemas Pydantic, definir la política ante mismatch `OD`/`OI`, especificar auth + fuente IDOR, y precisar los cambios en `ModalHistoriaClinica.tsx`, `TabEstudios.tsx` / `TabGeclisaLegado.tsx` y `types.ts`.
 
 ---
 
-### 🟢 Nits
+## 🟡 Majors (Simplificación, resiliencia y consistencia)
 
-11. **Glosario breve y consistencia terminológica/estructural**: Definir `Geclisa`/`Centrovisión`, `meId` vs. `turnoId` vs. `fichaId`, `HCE`, `niveles-privacidad`, `prestadores-cronogramas-vigentes`, `ocultarAtendidosNoRecep`, `soloSinDiagnostico`, `otras-atenciones-del-dia` y mapear explícitamente `asesoramiento-recepcion` -> `RecepcionPacientesDia`.
-12. **Limpieza de estilo y detalles en Target Files**: Unificar `### Data Flow` (línea 110), usar `/` inicial en todas las rutas, mover el inventario de endpoints de `G3` únicamente a Sección 2, precisar redacción en `CUJ 3`, indicar el ícono Lucide para `Navigation.tsx` y desglosar props de los 4 componentes de `frontend/src/components/mis-pacientes/`.
+### M1. Simplificar v1: diferir caché Redis y unificar matriz de modelos/fallbacks
+* **Hallazgo:** En consultas de 15 minutos cada estudio se analiza una vez; Redis en v1 (con wrappers síncronos, clave inconsistente `v1` vs `schema_version` y sin `study_type`) es optimización prematura. Además, `GEMINI_EXTRACTION_FALLBACK_MODEL` aparece en `.env.example` sin uso definido en el flujo, y se definen 4 rutas de modelos antes de medir el piloto.
+* **Acción requerida:** Omitir Redis en v1 (o unificar clave completa si se mantiene) y definir una política única y clara de modelos/fallback para Etapa 1 y Etapa 2.
+
+### M2. Manejo de fallo total en Etapa 1, doble timeout en Etapa 2 y `429 ResourceExhausted`
+* **Hallazgo:** Si todos los estudios fallan en Etapa 1, no debe ejecutarse Etapa 2 sin métricas objetivas. Si Etapa 2 agota primario y fallback, debe definirse si devuelve `ClinicalAnalysisResponse` parcial (solo `extracted_studies`) o error HTTP `504`/`502`. Falta estrategia concreta ante `429` y uso de `Structured Outputs` en Etapa 2.
+* **Acción requerida:** Documentar la matriz de fallos totales/parciales y la respuesta HTTP ante `429`.
+
+### M3. Convención de prefijo de routers en `main.py` y firma del hook React + *acknowledge*
+* **Hallazgo:** En el repo, los routers declaran `APIRouter(prefix="/api/...")` dentro del módulo y `main.py` hace `app.include_router(router)` sin `prefix` (evitar doble prefijo). En frontend, faltan los estados/métodos exactos de `useClinicalAiAnalysis` y las condiciones exactas que disparan el *acknowledge* obligatorio.
+* **Acción requerida:** Alinear montaje del router con la convención del repo y especificar la interfaz de `useClinicalAiAnalysis`.
+
+---
+
+## 🟢 Nits (Estilo, glosario y detalles menores)
+
+* **N1. Calibración de estilo y terminología:** Corregir `"resolución mínima (DPI) promedio"` en `Question 1`; calibrar redacción de Vertex AI/BAA (habilitador técnico sujeto a configuración en GCP); definir `geclisa`, `HCE`, `CRM`, `Ley 25.326`, `as_id`/`am_id`; reemplazar expresiones coloquiales/subjetivas (`"si hace falta"`, `"si falta"`, `"complejidad innecesaria"`, `"Rejected by author:"` en documento en español).
+* **N2. Ajustes menores de código y verificación:** Fijar `google-genai>=1.46.0` (verificada en `backend/venv`); usar `@router.post("/analyze")`; usar método de solo lectura (`get_historia_if_exists`) o contemplar side-effects de `get_or_create_historia`; definir si `CLINICAL_AI_ENABLED=false` oculta el panel en UI; eliminar condicionales en `Verification Plan` y añadir estimación de costo de tokens.
 
 ---
 
 ## Traceability Matrix
 
-| Consolidated Item | Stage 5 (`zoom_out`) | Stage 6 (`comprehension`) | Stage 7 (`critic`) | Stage 8 (`inter_zoom`) | Stage 9 (`impl_readiness`) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| 1. `prestadores.geclisa_pre_id` + `auth.py` | — | — | — | — | #1 (Blocker) |
-| 2. `Q1` (`validar-carga/{meId}`) | #2 (Blocker) | #1 (Major) | #4 (Major) | #2 (Blocker) | #2 (Blocker) |
-| 3. `Q2` (RAM vs. multi-worker) | #1 (Blocker) | — | #2 (Major) | #1 (Blocker) | — |
-| 4. `Q3`, `en-curso` conflict & post-401 | #2, #6 (Blocker/Major) | #5 (Major) | #4, #6 (Major) | #2 (Blocker) | — |
-| 5. `ModalSesionGeclisa` coupling | — | — | — | — | #3 (Major) |
-| 6. `apiFetch` 401 auto-retry conflict | — | — | — | — | #4 (Major) |
-| 7. `preId` isolation vs. `profesionales` | #3 (Major) | #2 (Major) | #3 (Major) | #3 (Major) | — |
-| 8. Missing `geclisa_pre_id` fallback UX | #5 (Major) | — | #4 (Major) | #3 (Major) | — |
-| 9. BFF vs. upstream + `importar` + Mermaid | #4 (Major) | — | #1, #6 (Major) | #4 (Major) | #5 (Major) |
-| 10. `rol_permisos`, audit `G5`, verification | #6, #7 (Major/Nit) | — | #5 (Major) | #5 (Major) | #6, #7 (Major) |
-| 11. Domain glossary & `RecepcionPacientesDia` | #7 (Nit) | #3, #4, #6–8 (Major/Nit) | #8 (Nit) | #5 (Major) | — |
-| 12. Style, icons, component props | — | — | #7–11 (Nit) | #5 (Major) | #8, #9 (Nit) |
+| Consolidated ID | Priority | Source Reports & Findings |
+| :--- | :--- | :--- |
+| **B1** (Latencia `<= 20 s` y paralelismo imposible) | 🔴 Blocker | Stage 6 (#6), Stage 7 (`design` #2; `structural` #1), Stage 5 (`inventive` #2), Stage 8 (#1) |
+| **B2** (Guardrail PHI/AI Studio, recorte y texto libre) | 🔴 Blocker | Stage 5 (`inventive` #1), Stage 7 (`design` #1; `style` F-M3), Stage 8 (M4), Stage 9 (`readiness` #4) |
+| **B3** (Payload `< 15 MB` vs 20 MB REST, RAM, `pypdf`) | 🔴 Blocker | Stage 6 (#3), Stage 7 (`design` #3), Stage 8 (M3), Stage 9 (`readiness` #3) |
+| **B4** (Esquemas, Auth/IDOR, mismatch `OD`/`OI`, UI Geclisa) | 🔴 Blocker | Stage 5 (`zoom_out` #3), Stage 6 (#1, #2, #4), Stage 7 (`design` #4, #6), Stage 8 (M5), Stage 9 (`readiness` #1, #2, #5, #6; `codebase` #1, #2) |
+| **M1** (Redis en v1 y matriz de fallbacks/modelos) | 🟡 Major | Stage 5 (`zoom_out` #1, #2), Stage 6 (#5), Stage 7 (`design` #7), Stage 8 (M1, M2), Stage 9 (`readiness` #1, #3) |
+| **M2** (Fallo total Etapa 1/2, `429`, Etapa 2 schema) | 🟡 Major | Stage 6 (#5), Stage 7 (`design` #5), Stage 9 (`readiness` #2, #4) |
+| **M3** (Prefijo router `main.py`, hook UI, *acknowledge*) | 🟡 Major | Stage 9 (`readiness` #5; `codebase` #3) |
+| **N1–N2** (Glosario, estilo, `google-genai>=1.46.0`, Nits) | 🟢 Nit | Stage 5 (`zoom_out` Nits; `inventive` #4), Stage 6 (#7, #8), Stage 7 (`structural` Nits; `style` Nits; `design` #9, #10), Stage 8 (Nits), Stage 9 (`readiness` Nits; `codebase` Nits) |

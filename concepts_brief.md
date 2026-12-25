@@ -1,66 +1,62 @@
-# Módulo "Mis Pacientes" (Perfil Profesional Médico)
+# Asistente Diagnóstico Oftalmológico con IA para Historia Clínica
 
 * **Author:** malko
-* **Date:** 2026-12-15
+* **Date:** 2026-12-18
 
 ## Overview
 
-El módulo "Mis Pacientes" reemplaza `agenda-geclisa` y `RecepcionPacientesDia` únicamente para el perfil profesional médico dentro del CRM. Permite que cada médico se autentique con su propio usuario de Geclisa (vinculado a su `preId`), consulte sus turnos por fecha, filtre por ubicación/consultorio/servicio, ajuste su nivel de privacidad, ejecute transiciones de estado en Geclisa (en curso, atendido, no atendido, verificación de deuda) y abra la Historia Clínica local del CRM con resolución o creación automática del paciente en Supabase.
+Este concepto incorpora un asistente de inteligencia artificial dentro de la historia clínica oftalmológica del CRM para analizar estudios diagnósticos seleccionados por el médico (topografías corneales en Oculus Pentacam, tomografías de coherencia óptica OCT y microscopías especulares, todos emitidos como imágenes rasterizadas en PDF) junto con los antecedentes y la historia clínica del paciente.
 
-Los roles no médicos (recepción, coordinación, asesoría y quirófano) conservan `agenda-geclisa` y `RecepcionPacientesDia` sin cambios.
+El sistema opera dentro de un presupuesto de latencia de hasta 20 segundos mientras el profesional conversa en una consulta de 15 minutos. Entrega hallazgos estructurados por ojo (OD/OS), diagnósticos diferenciales sugeridos, conductas terapéuticas propuestas y un borrador editable de evolución y conclusiones que el médico revisa, corrige y confirma en la ficha clínica.
 
 ## Analysis
 
-### Contradicciones Inventivas y Resolución
+### 1. Cómo lo resuelven otros CRM médicos en oftalmología
 
-1. **Identidad personal en Geclisa vs. fricción en consultorio**:
-   Cada acción de agenda y estado en Geclisa debe ejecutarse con el JWT del médico (`token_override` obligatorio en `GeclisaClient`, sin fallback al token de servicio técnico) para mantener auditoría real y preferencias por profesional. Pedir credenciales en cada pantalla rompería el flujo de atención. La resolución es unificar la sesión de "Mis Pacientes" con `GeclisaPhysicianSessionManager` y `ModalSesionGeclisa` (ya existentes para prescripciones electrónicas): el médico inicia sesión una vez al comenzar su jornada y reutiliza ese token en RAM tanto para su agenda como para firmar recetas en `ModalHistoriaClinica`.
+En la industria existen dos patrones según el tipo de archivo de entrada:
 
-2. **Agenda en vivo en Geclisa vs. Historia Clínica en Supabase**:
-   La agenda, la privacidad y los estados de atención viven en Geclisa, mientras que la Historia Clínica oftalmológica (`oftalmo_*`) vive en Supabase. Abrir `ModalHistoriaClinica` pasando directamente `ficha_id` (bug actual en `agenda-geclisa/page.tsx`) falla porque `GET /api/oftalmo/historia/{pacienteId}` espera el UUID local de `pacientes`. Sincronizar toda la agenda de forma masiva crearía pacientes fantasma que no asistieron. La resolución es ejecutar una importación/vinculación **just-in-time** vía `POST /api/geclisa/pacientes/importar` (patrón ya usado en `historias-clinicas/page.tsx`) recién cuando el médico abre la Historia Clínica.
+* **Imagen clínica cruda (DICOM sin reporte, retinografías crudas, B-scans volumétricos):** Sistemas como RetinAI o modelos médicos de pesos abiertos como MedSigLIP y MedGemma (Google) se usan para segmentar capas retinianas o cuantificar biomarcadores píxel a píxel integrados vía DICOMweb y FHIR. No están optimizados sin entrenamiento adicional para leer reportes PDF multi-panel heterogéneos de Pentacam o microscopía especular impresa, y requieren GPU o hosting propio.
+* **Reportes PDF emitidos por equipos diagnósticos + Orquestación clínica (caso actual):** Cuando el equipo ya emitió el PDF con métricas calculadas (Kmax, paquimetría, RNFL, conteo endotelial) y mapas de color, los CRM modernos usan modelos multimodales generales con salida estructurada (JSON Schema) para extraer las tablas y mapas, cruzarlos con la historia clínica del paciente y redactar el borrador de evolución. Para esta etapa del CRM, este segundo patrón resuelve el problema sin montar infraestructura GPU propia.
 
-3. **Dependencia de `meId` en `validar-carga/{meId}` vs. turnos sin atención generada**:
-   En `backend/swagger_geclisa.json`, `GET /api/Atenciones/validar-carga/{meId}` exige `meId` entero en el path, pero un turno listado por `turnos-por-dia` puede no tener `meId` hasta que sea recepcionado o pase a atención. Llamarlo con `0` o `null` fallará; omitirlo siempre podría saltarse bloqueos de negocio de Geclisa. La resolución propuesta es una compuerta condicional: ejecutar `validar-carga/{meId}` y `verificar-deuda-atencion/{meId}` solo cuando `meId > 0`, y usar `verificar-deuda-turno` cuando aún no existe `meId`, sujeto a verificación empírica del comportamiento real de Geclisa Web antes de implementar.
+### 2. Selección de modelo Gemini y configuración de API
 
-### Hallazgos de Arquitectura, Código y Riesgos Operativos
+* **Plataforma (AI Studio hoy vs. Vertex AI en producción):** En etapa de modelado/prototipado, la API de Google AI Studio (`GEMINI_API_KEY`, ya usada en `backend/app/services/copilot_service.py` con el SDK `google-genai`) permite iterar rápido. Sin embargo, para piloto clínico real o producción es necesario conmutar a **Vertex AI** (`vertexai=True`), porque ofrece acuerdos de cero retención de datos y no entrenamiento requeridos por la Ley 25.326 (Argentina) y estándares HIPAA. Desde el día 1 conviene omitir nombre y DNI del paciente en el prompt (enviar solo edad, sexo, antecedentes y los PDFs).
+* **Arquitectura recomendada (2 etapas paralelas vs. 1 sola pasada):**
+  * Enviar 2–4 PDFs densos en alta resolución a un modelo Pro con razonamiento alto en una sola llamada suele tardar entre 18 y 35+ segundos, superando el límite de 20 segundos.
+  * **Pipeline en 2 etapas con streaming (8–14 s estimados):**
+    1. **Etapa 1 — Extracción paralela por estudio (`~3–6 s`):** Llamadas concurrentes (`client.aio` + `asyncio.gather`) usando un modelo **Flash** (`gemini-3.5-flash` o `gemini-2.5-flash`) con `media_resolution="high"`, `temperature=0.0`, `thinking` mínimo/bajo y `response_schema` estricto en Pydantic. Extrae métricas separadas por `OD` y `OS` (con campos opcionales/`no_informado` para evitar que invente datos en estudios unilaterales) y alertas de baja legibilidad.
+    2. **Etapa 2 — Razonamiento clínico en texto puro con streaming (`~4–8 s`):** Un modelo de razonamiento (**Pro** o **Flash** con `thinking` medio/alto) recibe únicamente el JSON validado + el resumen de historia clínica (sin reenviar los PDFs) y transmite en streaming los diagnósticos diferenciales, conductas terapéuticas y borrador de evolución.
+* **Manejo de PDFs rasterizados:**
+  * Garantizar rasterización entre **150 y 300 DPI**; por debajo de ~100 DPI se confunden decimales, signos negativos y ejes en tablas de Pentacam/OCT.
+  * Usar `types.Part.from_bytes(..., mime_type="application/pdf")` para PDFs menores a 15 MB (evita un roundtrip extra de red) y `client.files.upload()` para archivos mayores.
+  * Cachear el JSON extraído de Etapa 1 en Redis/Supabase por hash SHA-256 del PDF para evitar reprocesar el mismo estudio.
 
-* **Diferencias de contrato en Centrovisión (`backend/swagger_geclisa.json`)**: A diferencia de los chunks capturados de `fertilidadmendoza.com.ar:98`, el Swagger de Centrovisión expone `paciente-en-curso/{preId}`, `marcar-paciente-en-curso` y `cerrar-paciente-en-curso/{preId}` (en lugar de `*-en-consultorio`) y no expone `/api/mis-pacientes/otras-atenciones-del-dia`. La vista del día debe apoyarse exclusivamente en `turnos-por-dia` + `paciente-en-curso/{preId}`.
-* **Sesiones en RAM ante múltiples workers**: `GeclisaPhysicianSessionManager` guarda las sesiones en memoria del proceso Python (`self._sessions`). Si el backend en Railway corre con más de un worker o se reinicia, el médico perderá su sesión Geclisa de forma intermitente. Con un único worker funciona tal como está; con múltiples workers requerirá sticky sessions o un almacén efímero compartido cifrado con TTL.
-* **Validación autoritativa de `preId` y perfil**: Todo médico debe tener `geclisa_pre_id` y `geclisa_username` configurados en `usuarios_perfil`. El backend debe tomar el `preId` desde el perfil autenticado o desde `/api/Usuarios/current`, nunca confiar en un `preId` arbitrario enviado por el cliente ni usar valores hardcodeados de respaldo.
-* **Modularidad**: Las rutas nuevas deben vivir en un router FastAPI dedicado fuera de `backend/app/main.py`, con una dependencia compartida que traduzca `GeclisaUnauthorizedError` en un código explícito (`GECLISA_SESSION_REQUIRED` / `GECLISA_SESSION_EXPIRED`) y mutaciones con `allow_retry=False` para evitar duplicar cambios de estado en Geclisa. En frontend, se registra `mis-pacientes` en `modules.ts` y `LANDING_PAGE_OPTIONS` para asignarlo como pantalla inicial del rol médico.
+### 3. Síntesis de riesgos y contradicciones (revisión multi-lente)
 
-### Trade-offs Secundarios y Resultado Final Ideal (IFR)
-
-* **Caché corto de catálogos vs. grilla en vivo**: Catálogos por `preId` (`datos-iniciales`, `profesionales`, `servicios`, `consultorios`, `ubicaciones-por-profesional`) pueden cachearse brevemente por sesión para agilizar la navegación entre fechas, mientras `turnos-por-dia` y `paciente-en-curso/{preId}` se consultan siempre en vivo.
-* **Resultado Final Ideal**: El médico entra al CRM en `/mis-pacientes`, autentica su sesión Geclisa una sola vez por jornada, gestiona sus turnos y estados del día sin salir del CRM y abre la Historia Clínica local en un clic con el paciente vinculado automáticamente, mientras recepción y administración continúan operando `agenda-geclisa` y `RecepcionPacientesDia` sin alteraciones.
+* **Riesgo de lateralidad (OD/OS) y lectura de decimales:** En reportes multi-panel rasterizados, los modelos de visión pueden invertir ojo derecho (OD) e izquierdo (OS) o confundir un dígito (`-1.75` vs `1.75`, `48.2` vs `43.2`). La interfaz debe separar explícitamente "Datos extraídos verificables (OD/OS)" de "Sugerencias clínicas" e indicar el documento/página de origen.
+* **Sesgo de automatización en consultas de 15 minutos:** Si el borrador aparece como un bloque continuo de texto fluido con diagnóstico y tratamiento, bajo presión de tiempo el médico tiende a confirmar sin contrastar cada número contra el PDF. Se requiere confirmación explícita del profesional y nunca autoguardado automático.
+* **Acoplamiento con el código actual:** `backend/app/main.py` supera las 11.500 líneas y `copilot_service.py` usa llamadas síncronas sin `media_resolution` ni `response_schema`. El asistente debe implementarse en un módulo y router dedicados (`clinical_ai_service.py` + `clinical_ai.py`) usando llamadas asíncronas (`client.aio`) y aprovechando `get_paciente_contexto_360` y `PHIMaskingFilter` ya existentes.
 
 ## Goals vs. Non-Goals
 
 * **In-Scope Goals:**
-  * Autenticación individual del médico contra Geclisa reutilizando `GeclisaPhysicianSessionManager` y `ModalSesionGeclisa`.
-  * Grilla por fecha (`turnos-por-dia`), filtros (`datos-iniciales`, `profesionales`, `servicios/{preId}`, `consultorios/{preId}`, `ubicaciones-por-profesional/{preId}`, `prestadores-cronogramas-vigentes`) y guardado de filtros (`config-turnos-patient-per-day-by-profesional`).
-  * Control de nivel de privacidad (`niveles-privacidad`, `actualizar-nivel-privacidad`).
-  * Acciones de estado en Geclisa: paciente en curso (`paciente-en-curso/{preId}`, `marcar-paciente-en-curso`, `cerrar-paciente-en-curso/{preId}`), marcar atendido / no atendido y verificación de deuda (`verificar-deuda-atencion/{meId}`, `verificar-deuda-turno`).
-  * Apertura de `ModalHistoriaClinica` del CRM resolviendo o creando automáticamente el paciente local vía `POST /api/geclisa/pacientes/importar`.
-  * Reemplazo de `agenda-geclisa` y `RecepcionPacientesDia` en navegación y landing page exclusivamente para el perfil médico.
+  * Seleccionar uno o más PDFs (Pentacam, OCT, microscopía especular) desde la ficha del paciente y enviarlos junto con antecedentes/historia clínica.
+  * Extraer métricas OD/OS estructuradas en JSON y generar diagnósticos diferenciales, conductas terapéuticas sugeridas y borrador editable de evolución y conclusiones en `<= 20 s`.
+  * Permitir al médico editar y confirmar explícitamente el texto antes de persistirlo en la historia clínica.
+  * Abstraer el cliente `google-genai` para conmutar entre AI Studio (prototipo) y Vertex AI (producción).
 * **Out-of-Scope Non-Goals:**
-  * Videoconsulta (`verificar-configuracion-videoconsulta`, `configuracion-videoconsulta`, `enviar-email-videoconsulta`).
-  * Validación de sobreturnos (`validar-entreturno`).
-  * Integración de acciones propias del pipeline del CRM de `RecepcionPacientesDia` (pulseras, escáner QR, consentimientos pre-quirúrgicos).
-  * Modificación o retiro de `agenda-geclisa` y `RecepcionPacientesDia` para recepción, coordinación u otros roles no médicos.
+  * Diagnóstico autónomo sin validación médica o autoguardado en historia clínica sin confirmación humana.
+  * Procesamiento de archivos DICOM volumétricos crudos o segmentación píxel a píxel de B-scans sin reporte emitido (requeriría MedGemma/RetinAI en una fase posterior).
+  * Certificación regulatoria como dispositivo médico (SaMD) durante esta etapa de modelado.
 
 ## Alternatives Weighed
 
-* **Usar cuenta técnica compartida de Geclisa en el backend**: Descartado porque impide auditar cambios de estado bajo el médico real y pisa filtros guardados y niveles de privacidad entre profesionales.
-* **Sincronizar toda la agenda diaria en Supabase al cargar el día**: Descartado porque genera registros de pacientes que no asisten y crea dos fuentes de verdad desincronizadas frente a Geclisa.
-* **Pasar `ficha_id` directamente a `ModalHistoriaClinica` (patrón actual de `agenda-geclisa`)**: Descartado porque `ModalHistoriaClinica` consulta `GET /api/oftalmo/historia/{uuid}` con el UUID de `pacientes` en Supabase y falla con un ID numérico de Geclisa.
+* **Single-pass con Gemini Pro (`thinking` alto) enviando todos los PDFs juntos:** Descartado como flujo principal porque con 2–3 PDFs en alta resolución supera con frecuencia el presupuesto de 20 segundos y dificulta auditar qué dato salió de qué estudio.
+* **Desplegar MedGemma / MedSigLIP propio desde el inicio:** Descartado para esta fase porque las entradas son PDFs con reportes impresos (tablas y mapas multi-panel de Pentacam/OCT/microscopía) y no imágenes DICOM crudas; sumar GPU propia agrega complejidad operativa innecesaria en etapa de modelado.
+* **Single-pass con Gemini Flash y `thinking` mínimo:** Mantenido únicamente como fallback de emergencia si la Etapa 2 excede timeout, no como camino principal para sugerir conductas terapéuticas.
 
 ## Key Decisions & Staging for Next Steps
 
-1. **Unificación de sesión**: Reutilizar `geclisa_physician_session_manager` y `ModalSesionGeclisa` como sesión única de jornada para "Mis Pacientes" y prescripciones.
-2. **Contratos verificados contra Centrovisión**: Usar `*-en-curso` y no depender de `otras-atenciones-del-dia` (ausente en `backend/swagger_geclisa.json`).
-3. **Resolución lazy de paciente**: Invocar `POST /api/geclisa/pacientes/importar` antes de abrir `ModalHistoriaClinica`.
-4. **Pendiente antes de `/egm-draft` / implementación**:
-   * Confirmar con traza real o chunk de Centrovisión qué devuelve `turnos-por-dia` cuando no hay `meId` y si `validar-carga/{meId}` aplica solo con `meId > 0` o si `marcar-paciente-en-curso` lo genera.
-   * Verificar si el despliegue en Railway corre con 1 worker o múltiples workers para definir si `GeclisaPhysicianSessionManager` en RAM es suficiente.
-   * Definir umbrales concretos de aceptación (ej. latencia máxima aceptable de carga y manejo de errores de Geclisa) para reemplazar el criterio subjetivo de "experiencia fluida".
+1. **Arquitectura de 2 etapas paralelas + streaming:** Etapa 1 con Flash (`media_resolution="high"`, `temperature=0.0`, `response_schema` Pydantic) en paralelo por PDF; Etapa 2 con razonamiento en texto puro + streaming hacia el frontend.
+2. **Privacidad por diseño desde el prototipo:** No enviar nombre ni DNI del paciente al LLM aunque se use AI Studio en modelado, y dejar preparado el adaptador hacia Vertex AI.
+3. **Validación empírica previa al diseño detallado (`/egm-draft`):** Probar el pipeline de 2 etapas con 10–15 PDFs reales anonimizados de Pentacam, OCT y microscopía especular midiendo exactitud numérica OD/OS, latencia P50/P95 (`<= 20 s`) y tasa de edición médica.

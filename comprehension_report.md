@@ -1,48 +1,36 @@
-# Stage 6: Comprehension Report
+# Comprehension Test Report (Stage 6 — Re-Review)
 
-**Target:** `docs/designs/mis_pacientes_geclisa_medicos.md` (`FeatureRange: 1..155`, `DetailedRange: 156..213`)  
-**Reviewer:** `egm-comprehension`
-
----
-
-**What this proposes**
-This document proposes adding a new `/mis-pacientes` ("Mis Pacientes") module and landing page exclusively for users with the medical professional role, replacing their current use of `agenda-geclisa` and `RecepcionPacientesDia` without altering views for reception or other roles. Doctors authenticate once per shift with their personal Geclisa credentials via `ModalSesionGeclisa` and `GeclisaPhysicianSessionManager`, which stores their JWT in backend RAM and reuses it across both `/mis-pacientes` and electronic prescriptions. Through a new FastAPI BFF router (`mis_pacientes_router.py`) and dedicated methods in `GeclisaClient`, doctors can view daily appointments, manage filters and privacy levels, check debt, and execute patient consultation state transitions (`en-curso`, `atendido`, `no-atendido`). When opening a clinical record, the system resolves or creates the patient in Supabase via `POST /api/geclisa/pacientes/importar` to obtain a local UUID before launching `ModalHistoriaClinica`.
-
-**How the existing system works, per this document**
-Currently, doctors in the CRM must switch between three separate places: `agenda-geclisa` (appointment list), `historias-clinicas` (manual patient search), and `ModalSesionGeclisa` (which only prompts for authentication when signing prescriptions). When opening a clinical record from `frontend/src/app/agenda-geclisa/page.tsx`, the UI passes a numeric `ficha_id` from Geclisa directly to `ModalHistoriaClinica`, which fails or returns empty records because `ModalHistoriaClinica` queries `GET /api/oftalmo/historia/{pacienteId}` expecting a local Supabase UUID from the `pacientes` table. Meanwhile, `historias-clinicas/page.tsx` already uses `POST /api/geclisa/pacientes/importar` to resolve or create patients in Supabase by `geclisa_ficha_id` or `dni`. Additionally, the current agenda view does not let doctors perform Geclisa consultation-room state transitions, privacy updates, or per-provider filter persistence under their own authenticated Geclisa session.
+* **Target:** `docs/designs/asistente_diagnostico_oftalmologico_ia.md`
+* **FeatureRange:** lines 1–126 | **DetailedRange:** lines 127–196
+* **Reviewer:** `egm-comprehension`
 
 ---
 
-### Findings
+## FeatureRange paraphrase
 
-1. **Severity**: Major  
-   **Affected Scope**: `meId` and `validar-carga/{meId}` gate (`Open Questions` Q1 line 43, `CUJ 3` line 65, `Technical Plan` lines 97–98, `Detailed Implementation Plan` lines 166, 174)  
-   **Discrepancy Description & Rationale**: The document never defines what `meId` represents in the domain or how it differs from `turnoId` and `fichaId`. Furthermore, the "Compuerta condicional de apertura HCE" (lines 97–98) does not explain what `GET /api/Atenciones/validar-carga/{meId}` actually validates, what happens if it fails when `meId > 0` (hard block vs. warning), or where its required parameters (`pedEstId`, `esCopia`, `origenAtencion`) come from.
+**Lo que propone:**
+El documento propone incorporar un asistente de IA en la historia clínica oftalmológica del CRM para analizar estudios diagnósticos en PDF rasterizados (Pentacam, OCT y microscopía especular) junto con los antecedentes clínicos del paciente dentro de un presupuesto objetivo de `<= 20 segundos`. La arquitectura utiliza un endpoint `POST /api/clinical-ai/analyze` con un pipeline paralelo en dos etapas: la Etapa 1 extrae métricas estructuradas por ojo (`OD` y `OI`) mediante Gemini Flash (con caché en Redis por `sha256` del PDF) y la Etapa 2 ejecuta razonamiento clínico en texto puro con Gemini Pro (con *fallback* a Flash) para generar diagnósticos diferenciales, conductas terapéuticas y un borrador editable de evolución y conclusiones. El profesional debe revisar, reconocer advertencias de legibilidad/lateralidad y confirmar manualmente el borrador antes de persistirlo en la historia clínica, manteniendo además la capacidad de conmutar nativamente el SDK `google-genai` entre AI Studio (etapa de modelado con PDFs anonimizados) y Vertex AI (producción regulada).
 
-2. **Severity**: Major  
-   **Affected Scope**: `prestador` / `profesionales` filtering vs. `preId` locking (`Goals` G3 line 29, `Technical Plan` lines 76, 85, 150, `Detailed Implementation Plan` lines 162, 190)  
-   **Discrepancy Description & Rationale**: Lines 76 and 150 state that `preId` is strictly resolved from the authenticated user's profile and that cross-provider queries are blocked. However, lines 29 and 85 introduce `GET /api/mis-pacientes/profesionales` and `GET /api/prestadores/simpleporfiltro`, and line 190 includes a `prestador` filter in `MisPacientesFiltros.tsx`.
+**Cómo funciona el sistema existente según este documento:**
+Actualmente, los reportes PDF de los equipos diagnósticos se almacenan en el sistema clínico externo `geclisa` y el backend los descarga mediante `geclisa_client`, mientras que la historia clínica oftalmológica se gestiona en `HistoriaOftalmoService` y se visualiza en el frontend (`ModalHistoriaClinica.tsx`, `TabEstudios.tsx`, `FormConsulta` y `TabEvolucion`). Durante consultas presenciales de 15 minutos, el oftalmólogo debe abrir manualmente cada PDF, ubicar los valores por ojo, cruzarlos con antecedentes y cirugías previas, y redactar la evolución y conclusiones sin asistencia automatizada.
 
-3. **Severity**: Major  
-   **Affected Scope**: `RecepcionPacientesDia` vs. `asesoramiento-recepcion` (`Overview` line 11, `Goals` G1 line 27, `Non-Goals` NG3 line 37, `Technical Plan` line 107, `Detailed Implementation Plan` line 198, `Verification Plan` line 209)  
-   **Discrepancy Description & Rationale**: Overview and Goals state `/mis-pacientes` replaces `agenda-geclisa` and `RecepcionPacientesDia` for doctors, while RBAC sections (lines 107, 198) disable `agenda-geclisa` and `asesoramiento-recepcion` without defining `asesoramiento-recepcion` or clarifying whether it is the module code for `RecepcionPacientesDia`.
+## DetailedRange paraphrase
 
-4. **Severity**: Major  
-   **Affected Scope**: Undefined external systems and domain concepts: `Geclisa` / `Centrovisión` and `niveles-privacidad` (`Overview` lines 11–13, `Goals` G3 line 29, `Technical Plan` lines 87, 93, `Detailed Implementation Plan` line 190)  
-   **Discrepancy Description & Rationale**: The document assumes the reader already knows what "Geclisa" and "Centrovisión" are and how they relate, and does not explain what clinic behavior "nivel de privacidad" (`niveles-privacidad`, `actualizar-nivel-privacidad`) controls.
+**Lo que propone:**
+La sección detalla la creación y modificación de archivos específicos en backend y frontend: esquemas Pydantic en `backend/app/schemas/clinical_ai.py`, el servicio asíncrono de dos etapas en `backend/app/services/clinical_ai_service.py`, el router FastAPI `backend/app/routers/clinical_ai_router.py` montado en `backend/app/main.py`, dependencias en `backend/requirements.txt`, variables de entorno en `.env.example`, tipos y hook React (`clinicalAi.ts` y `useClinicalAiAnalysis.ts`), el componente `ClinicalAiStudyAssistant.tsx` integrado en `ModalHistoriaClinica.tsx` y `TabEstudios.tsx`, y pruebas con `pytest` usando mocks. Además, define un plan de verificación con compilación/tipado (`npm run build`, `npx tsc --noEmit`), pruebas unitarias/integración, linting y una validación clínica empírica pre-piloto con 10–15 PDFs anonimizados.
 
-5. **Severity**: Major  
-   **Affected Scope**: Concurrent `en-curso` confirmation (`CUJ 2` lines 55–59 vs. `Detailed Implementation Plan` item 9, line 194)  
-   **Discrepancy Description & Rationale**: Line 194 introduces "confirmación preventiva si ya existe otro paciente en curso" in `frontend/src/app/mis-pacientes/page.tsx`, which is not described in CUJ 2 or the Technical Plan, leaving unclear what happens after confirmation.
+**Cómo funciona el sistema existente según este documento:**
+Según esta sección, el backend existente cuenta con `backend/app/main.py`, autenticación/autorización en `app/auth.py`, un servicio síncrono previo llamado `copilot_service.py`, el servicio `HistoriaOftalmoService` (con el endpoint `POST /api/oftalmo/consultas/{paciente_id}`) y `geclisa_client.py` (que provee descarga de archivos y helpers de Redis). En el frontend, existe una aplicación React/TypeScript que utiliza un cliente API con `getAuthHeaders()` y un modal de historia clínica con pestañas (`TabEstudios.tsx`, `TabEvolucion`, `FormConsulta`).
 
-6. **Severity**: Nit  
-   **Affected Scope**: Undefined acronym `HCE` (`Technical Plan` line 97)  
-   **Discrepancy Description & Rationale**: Line 97 uses `HCE` without defining it anywhere in the document.
+---
 
-7. **Severity**: Nit  
-   **Affected Scope**: Unexplained endpoint and query flags (`Goals` G3 line 29, `Technical Plan` lines 86, 88, `Detailed Implementation Plan` line 162)  
-   **Discrepancy Description & Rationale**: `prestadores-cronogramas-vigentes` and `turnos-por-dia` flags `ocultarAtendidosNoRecep` and `soloSinDiagnostico` are listed without brief definitions.
+## Hallazgos
 
-8. **Severity**: Nit  
-   **Affected Scope**: `Non-Goals` NG5 (`otras-atenciones-del-dia`, line 39)  
-   **Discrepancy Description & Rationale**: NG5 excludes `otras-atenciones-del-dia` without explaining what it is or why it was expected.
+1. **Major** — `geclisa`, `as_id`, `am_id` sin explicar qué representan ni cómo los obtiene el frontend.
+2. **Major** — Validación IDOR de pertenencia estudio–paciente sin fuente ni código HTTP (`403` vs `404`).
+3. **Major** — Rechazo de PDFs por tamaño/páginas sin código HTTP (`400`/`413`/`422`) ni librería de conteo de páginas.
+4. **Major** — Validación post-extracción de lateralidad `OD`/`OI` sin acción definida ante inconsistencia.
+5. **Major** — Activación del fallback de Etapa 1 (`GEMINI_EXTRACTION_FALLBACK_MODEL`) y manejo de `429 ResourceExhausted` sin especificar.
+6. **Major** — Presupuesto de latencia `<= 20 s` vs. timeouts internos (`19 s` en Gemini sin timeout de descarga).
+7. **Nit** — Acrónimos/referencias sin expandir inline (`HCE`, `CRM`, `Ley 25.326`, `PHIMaskingFilter`, `copilot_service.py`, `getAuthHeaders()`, `Railway`).
+8. **Nit** — `StudyRef` no definido, `model_used` omitido en prosa, y "recorte determinista de encabezados" sin componente que lo implemente.

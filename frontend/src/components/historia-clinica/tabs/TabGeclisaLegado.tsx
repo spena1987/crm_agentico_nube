@@ -25,6 +25,7 @@ import {
   X
 } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
+import ClinicalAiStudyAssistant from '../ClinicalAiStudyAssistant'
 
 type TabTipo = 'evoluciones' | 'indicaciones' | 'archivos'
 
@@ -71,9 +72,10 @@ interface TabGeclisaLegadoProps {
     dni?: string | null
     geclisa_ficha_id?: number | null
   }
+  onApplyDraftToConsulta?: (draft: { evolution: string; conclusions: string }) => void
 }
 
-export default function TabGeclisaLegado({ paciente }: TabGeclisaLegadoProps) {
+export default function TabGeclisaLegado({ paciente, onApplyDraftToConsulta }: TabGeclisaLegadoProps) {
   const [activeTab, setActiveTab] = useState<TabTipo>('evoluciones')
   const [cargandoEvoluciones, setCargandoEvoluciones] = useState(false)
   const [cargandoIndicaciones, setCargandoIndicaciones] = useState(false)
@@ -382,7 +384,13 @@ export default function TabGeclisaLegado({ paciente }: TabGeclisaLegadoProps) {
               {errorArchivos}
             </div>
           ) : dataArchivos?.archivos?.length ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            <div className="space-y-3">
+              <ClinicalAiStudyAssistant
+                pacienteId={paciente.id}
+                archivos={dataArchivos.archivos}
+                onApplyDraftToConsulta={onApplyDraftToConsulta}
+              />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               {dataArchivos.archivos.map(arch => (
                 <div
                   key={arch.as_id}
@@ -404,6 +412,7 @@ export default function TabGeclisaLegado({ paciente }: TabGeclisaLegadoProps) {
                   </button>
                 </div>
               ))}
+              </div>
             </div>
           ) : (
             <div className="py-8 text-center text-xs text-[#728a99] italic">

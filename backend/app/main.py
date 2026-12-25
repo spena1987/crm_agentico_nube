@@ -600,6 +600,13 @@ try:
 except Exception as e:
     logger.warning(f"Aviso al cargar router de Mis Pacientes: {e}")
 
+# Módulo Asistente Diagnóstico Oftalmológico con IA (Feature-flagged via CLINICAL_AI_ENABLED)
+try:
+    from app.routers.clinical_ai_router import router as clinical_ai_router
+    app.include_router(clinical_ai_router)
+except Exception as e:
+    logger.warning(f"Aviso al cargar router de Clinical AI: {e}")
+
 # ====================================================================
 # SERVIDOR INTELIGENTE DE ESTÁTICOS Y PDFs ON-DEMAND (CON AUTO-REGENERACIÓN)
 # ====================================================================

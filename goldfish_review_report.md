@@ -1,126 +1,86 @@
-# Goldfish Annotated Review Report
+# Goldfish Annotated Review Report (Re-Review Pass 2)
 
-**Status:** resolved  
-**Target:** `docs/designs/mis_pacientes_geclisa_medicos.md` (`full file: 1..213`)
+**Status:** resolved
+**Target:** `docs/designs/asistente_diagnostico_oftalmologico_ia.md` (`full file`, lines 1–196)
 
 ## Prioritized Findings & AI Suggestions
 
-### 1. Incorrect source table for `geclisa_pre_id` (`usuarios_perfil` vs. `prestadores`) and missing `auth.py` refactor [`egm-codebase-details`, `egm-implementation-readiness`] - Severity: Blocker
-*   **Affected Scope:** [Lines 150-174](docs/designs/mis_pacientes_geclisa_medicos.md#L150-L174) (`Non-Functional Requirements`, `Detailed Implementation Plan`)
-*   **Discrepancy Description:** The plan states that `mis_pacientes_router.py` resolves `geclisa_pre_id` from `usuarios_perfil.geclisa_pre_id`. In `backend/app/auth.py` (lines 428–475), `usuarios_perfil` does not store `geclisa_pre_id`; it lives in `prestadores` (linked by `usuario_perfil_id`) and is resolved by `resolve_authenticated_physician()`, which hardcodes `("prescripciones", "firmar_emitir")`. `backend/app/auth.py` is omitted from Target Files.
-*   **Rationale:** Querying `usuarios_perfil.geclisa_pre_id` fails against the Supabase schema, and reusing `resolve_authenticated_physician()` as-is returns HTTP 403 for doctors without `prescripciones:firmar_emitir`.
+### [Issue 1 (B1)] [`egm-design` / `egm-structural` / `egm-zoom-out` / `egm-comprehension`] - Severity: Blocker
+*   **Affected Scope:** [L60-L83](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L60-L83) (`Technical Plan §1`) & [L123](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L123) (`Non-Functional Requirements`)
+*   **Discrepancy Description:** `NFR` afirma `"8 s Etapa 1 en paralelo con descarga/contexto"`, lo cual es imposible respecto a la descarga de PDFs desde `geclisa` (Etapa 1 necesita los bytes). Además, `8 s + 7 s + 4 s = 19 s` solo en Gemini deja `1 s` para descarga (sin timeout) y lectura HCE.
+*   **Rationale:** El presupuesto `<= 20 s` no es realizable en peor caso sin acotar I/O y corregir la dependencia secuencial.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Verified directly in `backend/app/auth.py` lines 428–475. Adding `backend/app/auth.py` to Target Files and updating table references to `prestadores.geclisa_pre_id` resolves the blocker.
+*   ***Justification:*** Aritmética de latencia verificada.
 *   ***Proposed Edit:***
-    *   Location: Lines 51, 150, 166, 174 and new Target File entry in `Detailed Implementation Plan`
-    *   Change: Replace `usuarios_perfil.geclisa_pre_id` with `prestadores.geclisa_pre_id` (linked by `usuario_perfil_id`) and add `backend/app/auth.py (Modify)` to extract/parameterize `resolve_authenticated_physician(required_module, required_action)`.
+    *   Location: `Technical Plan §1`, `Non-Functional Requirements` y `Detailed Implementation Plan > Ítem 2`
+    *   Change: Explicitar que la **descarga de PDFs (`timeout 3 s`) + lectura HCE** ocurren en paralelo *antes* de Etapa 1; ajustar Etapa 1 a `7 s`, Etapa 2 a `6 s` y fallback a `3 s` (`3 + 7 + 6 + 3 = 19 s <= 20 s`) bajo `asyncio.timeout(19)`.
 
-### 2. Unresolved `Q1` (`validar-carga/{meId}`) baked into Detailed Implementation Plan [`egm-zoom-out`, `egm-implementation-readiness`] - Severity: Blocker
-*   **Affected Scope:** [Lines 43, 65, 98, 162-174](docs/designs/mis_pacientes_geclisa_medicos.md#L43-L174) (`Open Questions`, `CUJ 3`, `Technical Plan`, `Detailed Implementation Plan`)
-*   **Discrepancy Description:** Targets #1, #2, and #4 commit to implementing and testing `validar-carga/{meId}` while `Q1` leaves unverified whether `turnos-por-dia` returns `meId <= 0` before reception, whether `marcar-paciente-en-curso` generates it, and whether `validar-carga` blocks or warns. No BFF route or frontend call site is defined for it.
-*   **Rationale:** Implementing conditional clinical gates without knowing the upstream Centrovisión contract risks blocking doctors from opening patient records.
-*   ***AI Suggestion:*** ESCALATE
-*   ***Justification:*** Confirming the real payload of `turnos-por-dia` / `validar-carga/{meId}` in Centrovisión (or deciding to defer `validar-carga/{meId}` behind a follow-up) requires external trace/stakeholder input outside the repo.
-*   ***Proposed Edit:***
-    *   Location: `Open Questions` Q1, `Technical Plan` line 98, `Detailed Implementation Plan`
-    *   Change: Either defer `validar-carga/{meId}` out of v1 or provide the Centrovisión payload behavior and exact BFF route.
-
-### 3. In-RAM session store (`Q2`) vs. multi-worker / restart topology in Railway [`egm-zoom-out`, `egm-design`] - Severity: Blocker
-*   **Affected Scope:** [Lines 28, 44, 75, 115, 150, 166, 206](docs/designs/mis_pacientes_geclisa_medicos.md#L28-L206) (`Goals`, `Open Questions`, `Technical Plan`, `NFRs`)
-*   **Discrepancy Description:** `Q2` leaves unresolved whether production Railway runs 1 worker or multiple workers while committing to `GeclisaPhysicianSessionManager` in Python process RAM.
-*   **Rationale:** Multi-worker routing or container restarts mid-shift will intermittently break both `/mis-pacientes` and prescription signing with `401 GECLISA_SESSION_EXPIRED`.
-*   ***AI Suggestion:*** ESCALATE
-*   ***Justification:*** Production Railway worker count (`WEB_CONCURRENCY`) and choice between single-worker invariant vs. ephemeral encrypted Redis/cookie store is an infrastructure/ops decision outside the codebase.
-*   ***Proposed Edit:***
-    *   Location: `Open Questions` Q2 & `Non-Functional Requirements`
-    *   Change: Record the chosen deployment invariant (`WEB_CONCURRENCY=1` vs. shared ephemeral encrypted store).
-
-### 4. Unresolved `Q3` (debt blocking), `en-curso` conflict handling, and post-401 mutation recovery [`egm-zoom-out`, `egm-comprehension`, `egm-design`] - Severity: Blocker
-*   **Affected Scope:** [Lines 31, 45, 58-59, 81, 94-98, 151, 186, 194](docs/designs/mis_pacientes_geclisa_medicos.md#L31-L194) (`Q3`, `CUJ 2`, `Technical Plan`, `page.tsx`)
-*   **Discrepancy Description:** `Q3` leaves open whether pending debt is informational or blocking and omits latency thresholds; `page.tsx` (line 194) adds preventive confirmation for concurrent `en-curso` without specifying auto-close vs. abort in `CUJ 2`; and post-`401` behavior with `allow_retry=False` is unspecified.
-*   **Rationale:** Doctors need deterministic behavior on debt alerts, concurrent `en-curso` switching, and `401` mid-mutation.
-*   ***AI Suggestion:*** ESCALATE
-*   ***Justification:*** Whether pending debt blocks consultation/HCE or only displays a badge is a clinic product rule that cannot be inferred from the codebase.
-*   ***Proposed Edit:***
-    *   Location: `Open Questions` Q3, `CUJ 2`, `Technical Plan`, `NFRs`
-    *   Change: Specify debt policy (badge vs. block), latency SLO, `en-curso` conflict auto-close flow, and post-`401` 1-click retry prompt.
-
-### 5. Hidden coupling of `ModalSesionGeclisa` to `/api/prescripciones/sesion-geclisa/*` and `prescripciones:firmar_emitir` [`egm-codebase-details`, `egm-implementation-readiness`] - Severity: Major
-*   **Affected Scope:** [Lines 186, 194](docs/designs/mis_pacientes_geclisa_medicos.md#L186-L194) (`Detailed Implementation Plan` Targets #7, #9)
-*   **Discrepancy Description:** `ModalSesionGeclisa.tsx` calls `prescripcionesApi.loginSesionGeclisa()` / `logoutSesionGeclisa()` (`/api/prescripciones/sesion-geclisa/*`), which require `prescripciones:firmar_emitir`, display `"Ley 27.553"` copy, and do not sync `username` if `sesionEstado` loads asynchronously.
-*   **Rationale:** Reusing `ModalSesionGeclisa` as-is will fail with 403 for doctors without `prescripciones:firmar_emitir` and show prescription-only copy on `/mis-pacientes`.
+### [Issue 2 (B2)] [`egm-design` / `egm-inventive-catalyst` / `egm-implementation-readiness` / `egm-style`] - Severity: Blocker
+*   **Affected Scope:** [L26](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L26), [L74](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L74), [L93](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L93), [L146](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L146) (Guardrails PHI/AI Studio y *allowlist*)
+*   **Discrepancy Description:** Falta bloqueo técnico *fail-closed* si `GOOGLE_GENAI_USE_VERTEXAI != true` en producción; `"recorte determinista previo del encabezado"` no tiene componente; y no se enumera la *allowlist* exacta sin PII (ni cómo se trata el texto libre de `últimas evoluciones` y `consulta_notes`).
+*   **Rationale:** Una regla meramente procedimental no impide fugas de PHI en AI Studio si se configura mal el entorno.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Add `ModalSesionGeclisa.tsx` and `backend/app/routers/prescripciones.py` (or a shared `/api/geclisa/sesion` dependency) to Target Files so session login/status/logout are decoupled from `prescripciones:firmar_emitir` and support generic clinical copy.
+*   ***Justification:*** Defensa en profundidad en startup y contrato explícito de datos enviados al LLM.
 *   ***Proposed Edit:***
-    *   Location: `Detailed Implementation Plan`
-    *   Change: Add `frontend/src/components/prescripciones/ModalSesionGeclisa.tsx (Modify)` and `backend/app/routers/prescripciones.py (Modify)` (or shared `/api/geclisa/sesion` routes) to Target Files.
+    *   Location: `Goals`, `Technical Plan §1 y §3`, `NFR` y `Detailed Implementation Plan`
+    *   Change: Añadir guardrail *fail-closed* (`ENVIRONMENT == "production"` + `CLINICAL_AI_ENABLED=true` sin `GOOGLE_GENAI_USE_VERTEXAI=true` -> rechaza ejecución con `503`); eliminar el recorte determinista de v1 (operar solo con PDFs sintéticos/anonimizados en modelado); listar la *allowlist* exacta (`edad`, `sexo`, `antecedentes_oculares`, `antecedentes_generales`, `medicacion_habitual`, `alergias`, `cirugias_previas`, excluyendo texto libre sin sanear de `últimas evoluciones`); y suprimir `input_value` en logs de errores Pydantic.
 
-### 6. `apiFetch()` automatically retries HTTP 401 responses, conflicting with `allow_retry=False` [`egm-codebase-details`] - Severity: Major
-*   **Affected Scope:** [Line 186](docs/designs/mis_pacientes_geclisa_medicos.md#L186) (`Detailed Implementation Plan` Target #7)
-*   **Discrepancy Description:** `frontend/src/lib/api.ts` intercepts every HTTP 401 in `apiFetch()`, refreshes the Supabase session, and retries the request once—even for `POST` mutations—before `misPacientesApi.ts` can inspect `detail.code` (`GECLISA_SESSION_REQUIRED` / `GECLISA_SESSION_EXPIRED`).
-*   **Rationale:** Automatic retry on `POST` violates `allow_retry=False` and triggers unnecessary Supabase token refreshes on Geclisa 401s.
+### [Issue 3 (B3)] [`egm-design` / `egm-comprehension` / `egm-implementation-readiness`] - Severity: Blocker
+*   **Affected Scope:** [L92](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L92), [L146](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L146), [L160](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L160) (Payload inline, RAM y conteo de páginas)
+*   **Discrepancy Description:** PDFs de `< 15 MB` crecen a `~19.3 MB` en base64 (borde del límite REST de `20 MB` de Gemini) y `4 × 15 MB = 60 MB` en RAM sin semáforo de concurrencia. No se especifica librería de conteo de páginas (`pypdf`) ni código HTTP de rechazo.
+*   **Rationale:** Riesgo de fallo 4xx en Gemini y picos de memoria OOM en Railway.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** `misPacientesApi.ts` must either bypass `apiFetch` 401 auto-retry or pass an option to `frontend/src/lib/api.ts` to skip Supabase refresh/retry when `detail.code` is a Geclisa session error.
+*   ***Justification:*** Límites conservadores con margen real y librería ya disponible (`pypdf>=4.0.0`).
 *   ***Proposed Edit:***
-    *   Location: `Detailed Implementation Plan` Target #7 (and add `frontend/src/lib/api.ts` if modified)
-    *   Change: Specify bypassing `apiFetch()` 401 auto-retry for `/api/mis-pacientes/*` when `detail.code` starts with `GECLISA_SESSION_`.
+    *   Location: `Technical Plan §3` y `Detailed Implementation Plan > Ítems 2 y 4`
+    *   Change: Bajar límite inline a `<= 10 MB` por PDF; añadir `asyncio.Semaphore(4)` global para concurrencia; especificar `pypdf.PdfReader` para validar `<= 10` páginas; y definir códigos HTTP (`413 Payload Too Large` por tamaño, `422 Unprocessable Entity` por exceso de páginas o PDF corrupto).
 
-### 7. Contradiction between strict `preId` isolation and `profesionales` / `prestador` filter [`egm-zoom-out`, `egm-comprehension`, `egm-design`] - Severity: Major
-*   **Affected Scope:** [Lines 29, 76, 85, 150, 162, 174, 190](docs/designs/mis_pacientes_geclisa_medicos.md#L29-L190) (`Goals`, `Technical Plan`, `NFRs`, `Detailed Implementation Plan`)
-*   **Discrepancy Description:** `Identidad` and `NFRs` lock queries to the authenticated physician's `geclisa_pre_id` and block cross-provider queries, while `G3`, `Capa Backend`, and `MisPacientesFiltros.tsx` expose `profesionales`, `simpleporfiltro`, and a `prestador` filter.
-*   **Rationale:** Exposing a `prestador` selector when the backend rejects any other `preId` creates dead UI or 403 errors.
+### [Issue 4 (B4)] [`egm-implementation-readiness` / `egm-codebase-details` / `egm-comprehension` / `egm-design`] - Severity: Blocker
+*   **Affected Scope:** [L131-L139](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L131-L139), [L147](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L147), [L154](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L154), [L175-L179](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L175-L179) (Contratos Pydantic, lateralidad, Auth/IDOR e integración UI)
+*   **Discrepancy Description:** Faltan `StudyRef`, tipos de `EyeMetricItem`/`failed_studies`/`differential_diagnoses`/`therapeutic_approaches`/`model_used`; regla concreta ante discrepancia `OD`/`OI`; dependencia exacta de `app/auth.py` y fuente IDOR (`403`/`404`); y desajuste en frontend porque `EstudioOftalmo` no declara `as_id`/`am_id` (`TabGeclisaLegado.tsx` consume `GET /api/geclisa/pacientes/{paciente_id}/archivos` sin `am_id`) y `TabEstudios.tsx` no recibe `paciente` ni `onUpdateConsultaActiva`.
+*   **Rationale:** Sin estos contratos, el implementador debe tomar decisiones de arquitectura y seguridad por su cuenta.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Remove `profesionales`, `simpleporfiltro`, and the `prestador` filter from `/mis-pacientes` for the locked 1:1 medical profile so UI, BFF, and security invariants match.
+*   ***Justification:*** Verificado contra `types.ts`, `TabGeclisaLegado.tsx`, `app/auth.py` y `geclisa_client.py`.
 *   ***Proposed Edit:***
-    *   Location: Lines 29, 85, 162, 190
-    *   Change: Remove `profesionales`, `simpleporfiltro`, and the `prestador` filter from `/mis-pacientes`, keeping only `servicios/{preId}`, `consultorios/{preId}`, `ubicaciones-por-profesional/{preId}`, and `prestadores-cronogramas-vigentes`.
+    *   Location: `Technical Plan §1 y §4` y `Detailed Implementation Plan > Ítems 1, 2, 3 y 7`
+    *   Change: Especificar todos los modelos Pydantic (`StudyRef`, `EyeMetricItem`, `FailedStudy`, `DifferentialDiagnosis`, `TherapeuticApproach`, `ClinicalAnalysisResponse`); definir política ante mismatch `OD`/`OI` (`legible=False`, `laterality_mismatch=True`, warning bloqueante en UI y exclusión de razonamiento confiable en Etapa 2); fijar `resolve_authenticated_physician` de `app/auth.py` + verificación IDOR contra `geclisa_client.listar_archivos_historia_clinica(ficha_id)` (`403 Forbidden`); y montar `ClinicalAiStudyAssistant.tsx` en `ModalHistoriaClinica.tsx` / `TabGeclisaLegado.tsx` (consumiendo `/api/geclisa/pacientes/{paciente_id}/archivos` con `am_id=1` por defecto y callback `onApplyDraftToConsulta`).
 
-### 8. Missing fallback UX when `prestadores.geclisa_pre_id` is unconfigured on medical landing page [`egm-zoom-out`, `egm-design`] - Severity: Major
-*   **Affected Scope:** [Lines 51, 107, 152, 174](docs/designs/mis_pacientes_geclisa_medicos.md#L51-L174) (`CUJ 1`, `Frontend y RBAC`, `Rollout`, `test_mis_pacientes.py`)
-*   **Discrepancy Description:** `/mis-pacientes` becomes the medical role's `landing_page`, but there is no defined UI state if a doctor logs in without a linked `prestadores.geclisa_pre_id`.
-*   **Rationale:** A missing `geclisa_pre_id` would trap the doctor on a broken 403/401 screen immediately after login.
+### [Issue 5 (M1)] [`egm-zoom-out` / `egm-implementation-readiness` / `egm-design`] - Severity: Major
+*   **Affected Scope:** [L65](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L65), [L76-L82](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L76-L82), [L147](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L147), [L166](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L166) (Redis en v1 y matriz de fallbacks)
+*   **Discrepancy Description:** Caché en Redis en v1 agrega complejidad de invalidación y versionado antes de demostrar re-análisis frecuentes en el piloto. Además, `GEMINI_EXTRACTION_FALLBACK_MODEL` aparece en `.env.example` sin uso definido y existen 4 rutas de modelos.
+*   **Rationale:** Simplificar v1 reduce superficie de fallos e inconsistencias entre doc y `.env.example`.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Define an explicit empty/onboarding state in `CUJ 1` and `mis-pacientes/page.tsx` instructing the user/admin to link `geclisa_pre_id` in `prestadores`.
+*   ***Justification:*** Alineado con Stage 5 y Stage 8 Zoom Out.
 *   ***Proposed Edit:***
-    *   Location: `CUJ 1` and Target #9 (`frontend/src/app/mis-pacientes/page.tsx`)
-    *   Change: Add handling for unlinked `prestadores` / `geclisa_pre_id` showing a clear onboarding message instead of a generic error.
+    *   Location: `Technical Plan §1`, Mermaid, `Detailed Implementation Plan > Ítems 2 y 5`
+    *   Change: Diferir caché Redis a una iteración posterior tras medir el piloto (manteniendo únicamente `GEMINI_EXTRACTION_MODEL` y `GEMINI_REASONING_MODEL`, con Etapa 2 fallback reutilizando `GEMINI_EXTRACTION_MODEL` en texto puro).
 
-### 9. BFF vs. upstream route ambiguity, missing `importar` idempotency/contract, and incomplete Mermaid [`egm-design`, `egm-structural`, `egm-implementation-readiness`] - Severity: Major
-*   **Affected Scope:** [Lines 23, 83-98, 102, 112-122, 162, 166, 186, 194](docs/designs/mis_pacientes_geclisa_medicos.md#L23-L194) (`Technical Plan`, `Detailed Implementation Plan`)
-*   **Discrepancy Description:** Section 2 mixes BFF `/api/mis-pacientes/*` paths with upstream Geclisa paths without Pydantic request/response schemas; `POST /api/geclisa/pacientes/importar` lacks contract, concurrency/upsert idempotency, and missing-DNI handling; and Mermaid omits `validar-carga/{meId}` and the backend boundary.
-*   **Rationale:** Implementers need unambiguous BFF routes, schemas, and safe concurrent patient import behavior.
+### [Issue 6 (M2)] [`egm-design` / `egm-implementation-readiness` / `egm-comprehension`] - Severity: Major
+*   **Affected Scope:** [L76-L83](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L76-L83), [L123](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L123), [L148](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L148) (Fallo total de Etapa 1/2, `429` y Structured Outputs en Etapa 2)
+*   **Discrepancy Description:** No se define qué pasa si fallan todos los estudios en Etapa 1, si Etapa 2 agota primario + fallback, ni cómo se responde ante `429 ResourceExhausted` o si Etapa 2 usa `response_schema`.
+*   **Rationale:** Evita alucinaciones sin datos objetivos y comportamientos HTTP ambiguos.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Standardize all BFF routes under `/api/mis-pacientes/*` mapped cleanly to upstream `GeclisaClient` calls, document `importar` idempotency/payload, and update the Mermaid diagram.
+*   ***Justification:*** Completa la matriz de resiliencia de ambas etapas.
 *   ***Proposed Edit:***
-    *   Location: `Technical Plan` Sections 2–3, `Flujo de Datos`, and Targets #2, #7
-    *   Change: Add a BFF-to-Geclisa mapping table with request/response shapes, document `importar` idempotency (`geclisa_ficha_id` / `dni`), and update Mermaid.
+    *   Location: `Technical Plan §1` y `Detailed Implementation Plan > Ítem 2`
+    *   Change: Si `extracted_studies` está vacío, omitir Etapa 2 y devolver `ClinicalAnalysisResponse` con `failed_studies` y `reasoning_error`; si Etapa 2 falla en ambos intentos, devolver los `extracted_studies` con `reasoning_error` (preservando el trabajo de Etapa 1); ante `429`, responder HTTP `429` con cabecera `Retry-After`; usar `response_schema=ClinicalSynthesisOutput` en Etapa 2.
 
-### 10. Underspecified `rol_permisos` migration, unbacked `G5` audit logging, and missing RBAC/frontend tests [`egm-structural`, `egm-implementation-readiness`, `egm-codebase-details`] - Severity: Major
-*   **Affected Scope:** [Lines 31, 150, 166, 196-209](docs/designs/mis_pacientes_geclisa_medicos.md#L31-L209) (`Goals`, `NFRs`, `Target #10`, `Verification Plan`)
-*   **Discrepancy Description:** Target #10 names a directory (`database/migrations/`) instead of a concrete SQL file/checklist and omits `rol_permisos` rows (`ver`, `gestionar_estado`, `configurar_filtros`); `G5` promises traceability without defining backend audit log fields; and `Verification Plan` lacks RBAC 403 tests, concrete Python check command, and frontend `401`/import tests.
-*   **Rationale:** Without `rol_permisos` rows, `require_module_permission("mis-pacientes", "ver")` returns 403 for all non-admin doctors.
+### [Issue 7 (M3)] [`egm-codebase-details` / `egm-implementation-readiness`] - Severity: Major
+*   **Affected Scope:** [L154](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L154), [L160](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L160), [L172](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L172), [L178](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L178) (Prefijo de router, hook React y condiciones de *acknowledge*)
+*   **Discrepancy Description:** `main.py` monta los routers con `app.include_router(router)` sin `prefix` (el prefijo vive en `APIRouter(prefix="/api/...")`); faltan la firma de retorno de `useClinicalAiAnalysis` y las condiciones exactas de *acknowledge*.
+*   **Rationale:** Evita doble prefijo de ruta (`/api/clinical-ai/api/clinical-ai/analyze`) y ambigüedad en frontend.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Verified `rol_permisos` requirement in `backend/app/auth.py` lines 450–459.
+*   ***Justification:*** Verificado en `main.py`, `mis_pacientes_router.py` y `prescripciones.py`.
 *   ***Proposed Edit:***
-    *   Location: `NFRs`, Target #4, Target #10, `Verification Plan`
-    *   Change: Add structured audit logging fields (no JWT), specify `rol_permisos` + `roles.landing_page` SQL/checklist, add RBAC 403 tests, `python -m py_compile` check, and frontend `misPacientesApi.ts` 401 tests.
+    *   Location: `Detailed Implementation Plan > Ítems 3, 4, 6 y 7`
+    *   Change: Declarar `APIRouter(prefix="/api/clinical-ai")` en `clinical_ai_router.py` con `@router.post("/analyze")` y montar con `app.include_router(clinical_ai_router)` en `main.py`; definir retorno de `useClinicalAiAnalysis` (`{ status, data, error, analyze, cancel, reset }`); y listar condiciones exactas de *acknowledge* (`legibility_warnings.length > 0 || laterality_mismatch || status === "ilegible" || degraded_fallback || failed_studies.length > 0 || Boolean(reasoning_error)`).
 
-### 11. Domain glossary and `RecepcionPacientesDia` -> `asesoramiento-recepcion` mapping [`egm-comprehension`, `egm-zoom-out`] - Severity: Nit
-*   **Affected Scope:** [Lines 11, 27, 29, 38-39, 43, 86-88, 97, 107, 198](docs/designs/mis_pacientes_geclisa_medicos.md#L11-L198)
-*   **Discrepancy Description:** Terms like `Geclisa`/`Centrovisión`, `meId` vs. `turnoId` vs. `fichaId`, `HCE`, `niveles-privacidad`, `prestadores-cronogramas-vigentes`, `ocultarAtendidosNoRecep`, `soloSinDiagnostico`, `otras-atenciones-del-dia`, and the link between `RecepcionPacientesDia` and module code `asesoramiento-recepcion` are left implicit.
-*   **Rationale:** A brief glossary makes the design self-contained for any engineer or reviewer.
+### [Issue 8 (N1 & N2)] [`egm-style` / `egm-comprehension` / `egm-codebase-details`] - Severity: Nit
+*   **Affected Scope:** [L11-L38](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L11-L38), [L88](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L88), [L107-L119](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L107-L119), [L160](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L160), [L190-L192](docs/designs/asistente_diagnostico_oftalmologico_ia.md#L190-L192)
+*   **Discrepancy Description:** Corregir `"resolución mínima (DPI) promedio"`, calibrar redacción BAA/Vertex AI, expandir acrónimos (`HCE`, `CRM`, `Ley 25.326`, `as_id`/`am_id`), fijar `google-genai>=1.46.0` (verificada en venv), aclarar `asyncio.to_thread` en `descargar_archivo_historia_clinica` y side-effects de `get_or_create_historia`, controlar visibilidad en UI con `NEXT_PUBLIC_CLINICAL_AI_ENABLED` y limpiar condicionales de `Verification Plan`.
+*   **Rationale:** Pulido final de precisión, estilo y alineación con el repositorio.
 *   ***AI Suggestion:*** PROPOSE FIX
-*   ***Justification:*** Worth adding a concise 6–8 bullet domain glossary and clarifying `asesoramiento-recepcion` (`RecepcionPacientesDia.tsx`).
+*   ***Justification:*** Cambios puntuales de bajo costo que cierran todos los nits abiertos.
 *   ***Proposed Edit:***
-    *   Location: `Overview` (or dedicated `Domain Glossary` subsection) and `RBAC` lines 107, 198
-    *   Change: Add brief definitions and state `asesoramiento-recepcion` (`RecepcionPacientesDia.tsx`).
-
-### 12. Minor style, heading language, Lucide icon, and component props formatting [`egm-style`, `egm-codebase-details`] - Severity: Nit
-*   **Affected Scope:** [Lines 29, 65, 86, 94-95, 110, 182, 188-190](docs/designs/mis_pacientes_geclisa_medicos.md#L29-L190)
-*   **Discrepancy Description:** `### Flujo de Datos` mixes Spanish under English headings; `G3` lists 16 endpoint names; Target #6 uses `...` instead of a Lucide icon; Target #8 groups 4 components under one heading.
-*   **Rationale:** Minor cosmetic/formatting nits.
-*   ***AI Suggestion:*** DECLINE
-*   ***Justification:*** Cosmetic formatting nits that do not block comprehension or implementation; can be cleaned up opportunistically if other edits touch those lines.
-*   ***Proposed Edit:***
-    *   Location: N/A (Declined)
-    *   Change: None required.
+    *   Location: Secciones correspondientes a lo largo del documento
+    *   Change: Aplicar todas las precisiones textuales y `google-genai>=1.46.0`.
