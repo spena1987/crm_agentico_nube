@@ -107,3 +107,45 @@
 .appointment-inconsistencia-consultorio.appointment-sobreturno:hover {
   background-color: rgba(245, 123, 0, 0.8);
 }
+
+/* Badges y botones de dilatacion */
+.dilatacion-badge-dilatando {
+  background-color: #dbeafe;
+  color: #1e40af;
+  border: 1px solid #93c5fd;
+}
+.dilatacion-badge-ciclo {
+  background-color: #f3e8ff;
+  color: #6b21a8;
+  border: 1px solid #d8b4fe;
+}
+.dilatacion-badge-dilatado {
+  background-color: #dcfce7;
+  color: #166534;
+  border: 1px solid #86efac;
+}
+
+.dilatacion-btn-dilatando {
+  border-color: #2563eb;
+  background-color: #2563eb;
+  color: #ffffff;
+}
+.dilatacion-btn-dilatando:hover {
+  background-color: #1d4ed8;
+}
+.dilatacion-btn-ciclo {
+  border-color: #7e22ce;
+  background-color: #7e22ce;
+  color: #ffffff;
+}
+.dilatacion-btn-ciclo:hover {
+  background-color: #6b21a8;
+}
+.dilatacion-btn-dilatado {
+  border-color: #16a34a;
+  background-color: #16a34a;
+  color: #ffffff;
+}
+.dilatacion-btn-dilatado:hover {
+  background-color: #15803d;
+}

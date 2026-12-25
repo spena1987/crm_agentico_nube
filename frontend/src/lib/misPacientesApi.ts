@@ -80,15 +80,69 @@ export interface TurnosQueryParams {
   serv_id?: number
   cons_id?: number
   ubic_id?: number
+  pre_id?: number
   ocultar_turnos_libres?: boolean
   ocultar_atendidos_no_recep?: boolean
   solo_sin_diagnostico?: boolean
+}
+
+export interface TurnosPorDiaResult {
+  items: TurnoMisPacientes[]
+  readOnly: boolean
+}
+
+export type EstadoDilatacion = 'DILATANDO' | 'DILATAR_CON_CICLO' | 'DILATADO'
+
+export interface TurnoDilatacionRecord {
+  id: string
+  fecha: string
+  slot_key: string
+  turno_id: number | null
+  me_id: number | null
+  ficha_id: number | null
+  geclisa_pre_id: number
+  estado: EstadoDilatacion | null
+  iniciado_at: string | null
+  dilatado_at: string | null
+  cleared_at: string | null
+  cleared_reason: string | null
+  paciente_nombre: string
+  hora_turno: string | null
+  prestador_nombre: string | null
+  ubic_id: number | null
+  ubicacion_nombre: string | null
+  cons_id: number | null
+  consultorio_nombre: string | null
+  updated_by: string | null
+  updated_at: string
+}
+
+export interface DilatacionMutationPayload {
+  fecha: string
+  geclisa_pre_id: number
+  turno_id?: number | null
+  me_id?: number | null
+  ficha_id?: number | null
+  estado: EstadoDilatacion | null
+  paciente_nombre?: string | null
+  hora_turno?: string | null
+  prestador_nombre?: string | null
+  ubic_id?: number | null
+  ubicacion_nombre?: string | null
+  cons_id?: number | null
+  consultorio_nombre?: string | null
+}
+
+export interface PrestadorSelectorItem {
+  geclisa_pre_id: number
+  nombre: string
 }
 
 export interface TurnoEstadoActionPayload {
   turno_id?: number
   me_id?: number | null
   ficha_id?: number | null
+  fecha?: string
   payload?: Record<string, any>
 }
 
@@ -146,12 +200,16 @@ export const misPacientesApi = {
     return handleMisPacientesResponse<MisPacientesCatalogos>(res)
   },
 
-  async getTurnosPorDia(params: TurnosQueryParams, signal?: AbortSignal): Promise<TurnoMisPacientes[]> {
+  async getTurnosPorDiaResult(
+    params: TurnosQueryParams,
+    signal?: AbortSignal
+  ): Promise<TurnosPorDiaResult> {
     const qs = new URLSearchParams()
     if (params.fecha) qs.set('fecha', params.fecha)
     if (params.serv_id != null) qs.set('serv_id', String(params.serv_id))
     if (params.cons_id != null) qs.set('cons_id', String(params.cons_id))
     if (params.ubic_id != null) qs.set('ubic_id', String(params.ubic_id))
+    if (params.pre_id != null) qs.set('pre_id', String(params.pre_id))
     qs.set('ocultar_turnos_libres', String(Boolean(params.ocultar_turnos_libres)))
     qs.set('ocultar_atendidos_no_recep', String(Boolean(params.ocultar_atendidos_no_recep)))
     qs.set('solo_sin_diagnostico', String(Boolean(params.solo_sin_diagnostico)))
@@ -161,11 +219,41 @@ export const misPacientesApi = {
       signal,
     })
     const data = await handleMisPacientesResponse<any>(res)
-    if (Array.isArray(data)) return data
-    if (Array.isArray(data?.items)) return data.items
-    if (Array.isArray(data?.turnos)) return data.turnos
-    if (Array.isArray(data?.data)) return data.data
-    return []
+    if (Array.isArray(data)) return { items: data, readOnly: false }
+    if (Array.isArray(data?.items)) return { items: data.items, readOnly: Boolean(data?.readOnly) }
+    if (Array.isArray(data?.turnos)) return { items: data.turnos, readOnly: Boolean(data?.readOnly) }
+    if (Array.isArray(data?.data)) return { items: data.data, readOnly: Boolean(data?.readOnly) }
+    return { items: [], readOnly: Boolean(data?.readOnly) }
+  },
+
+  async getTurnosPorDia(params: TurnosQueryParams, signal?: AbortSignal): Promise<TurnoMisPacientes[]> {
+    const result = await this.getTurnosPorDiaResult(params, signal)
+    return result.items
+  },
+
+  async getDilataciones(fecha: string, signal?: AbortSignal): Promise<TurnoDilatacionRecord[]> {
+    const qs = new URLSearchParams({ fecha })
+    const res = await apiFetch(`/api/mis-pacientes/dilatacion?${qs.toString()}`, {
+      timeoutMs: 15000,
+      signal,
+    })
+    const data = await handleMisPacientesResponse<{ items?: TurnoDilatacionRecord[] }>(res)
+    return Array.isArray(data?.items) ? data.items : []
+  },
+
+  async setDilatacion(payload: DilatacionMutationPayload): Promise<TurnoDilatacionRecord> {
+    const res = await apiFetch('/api/mis-pacientes/dilatacion', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    return handleMisPacientesResponse<TurnoDilatacionRecord>(res)
+  },
+
+  async getPrestadores(): Promise<PrestadorSelectorItem[]> {
+    const res = await apiFetch('/api/mis-pacientes/prestadores', { timeoutMs: 15000 })
+    const data = await handleMisPacientesResponse<{ items?: PrestadorSelectorItem[] }>(res)
+    return Array.isArray(data?.items) ? data.items : []
   },
 
   async getPacienteEnCurso(): Promise<any> {
