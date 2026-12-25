@@ -31,70 +31,76 @@ export default function GlobalTopBar({
     <header className="w-full h-12 shrink-0 border-b border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-xs pl-14 lg:pl-4 pr-4 flex items-center justify-between gap-3 z-30">
       <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
         {canVerPedidos && (
-          <button
-            type="button"
-            onClick={() => onOpenDrawer('pedidos')}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--border)] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-xs font-semibold text-[var(--foreground)] cursor-pointer shrink-0"
-            title="Abrir bandeja de Pendientes Médicos"
+          <div
+            role="group"
+            aria-label="Pendientes médicos"
+            className="inline-flex items-center gap-1 p-0.5 rounded-lg border border-[var(--border)] shrink-0"
           >
-            <ClipboardCheck size={15} className="text-blue-600 shrink-0" />
-            <span className="hidden sm:inline">Pendientes</span>
-            {resumen.pendientes_medicos > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-bold min-w-[20px] text-center">
-                {resumen.pendientes_medicos > 99 ? '99+' : resumen.pendientes_medicos}
-              </span>
-            )}
+            <button
+              type="button"
+              onClick={() => onOpenDrawer('pedidos')}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-xs font-semibold text-[var(--foreground)] cursor-pointer shrink-0"
+              title="Abrir bandeja de Pendientes Médicos"
+            >
+              <ClipboardCheck size={15} className="text-blue-600 shrink-0" />
+              <span className="hidden sm:inline">Pendientes</span>
+              {resumen.pendientes_medicos > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-bold min-w-[20px] text-center">
+                  {resumen.pendientes_medicos > 99 ? '99+' : resumen.pendientes_medicos}
+                </span>
+              )}
+              {resumen.demorados_count > 0 && (
+                <span
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[10px] font-bold"
+                  title="Pendientes médicos arrastrados de días anteriores"
+                >
+                  <AlertTriangle size={11} />
+                  {resumen.demorados_count}
+                </span>
+              )}
+            </button>
+
             {resumen.observados_recepcion > 0 && (
-              <span
-                role="button"
-                tabIndex={0}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onOpenDrawer('pedidos', 'observados')
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.stopPropagation()
-                    onOpenDrawer('pedidos', 'observados')
-                  }
-                }}
-                className="px-1.5 py-0.5 rounded-full bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold min-w-[20px] text-center"
+              <button
+                type="button"
+                onClick={() => onOpenDrawer('pedidos', 'observados')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold transition-colors cursor-pointer shrink-0"
                 title="Pedidos observados devueltos a recepción"
               >
-                Obs {resumen.observados_recepcion > 99 ? '99+' : resumen.observados_recepcion}
-              </span>
+                <span>Obs {resumen.observados_recepcion > 99 ? '99+' : resumen.observados_recepcion}</span>
+                {(resumen.demorados_observados || 0) > 0 && (
+                  <span
+                    className="inline-flex items-center gap-0.5 px-1 rounded-full bg-rose-600 text-white text-[9px] font-bold"
+                    title="Observados demorados de días anteriores"
+                  >
+                    <AlertTriangle size={9} />
+                    {resumen.demorados_observados}
+                  </span>
+                )}
+              </button>
             )}
+
             {resumen.devoluciones_pendientes > 0 && (
-              <span
-                role="button"
-                tabIndex={0}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  onOpenDrawer('pedidos', 'devoluciones')
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.stopPropagation()
-                    onOpenDrawer('pedidos', 'devoluciones')
-                  }
-                }}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-violet-600 hover:bg-violet-700 text-white text-[10px] font-bold min-w-[20px] text-center"
+              <button
+                type="button"
+                onClick={() => onOpenDrawer('pedidos', 'devoluciones')}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-violet-600 hover:bg-violet-700 text-white text-[10px] font-bold transition-colors cursor-pointer shrink-0"
                 title="Devoluciones pendientes de llamar/comunicar al paciente"
               >
                 <PhoneCall size={10} />
-                Dev {resumen.devoluciones_pendientes > 99 ? '99+' : resumen.devoluciones_pendientes}
-              </span>
+                <span>Dev {resumen.devoluciones_pendientes > 99 ? '99+' : resumen.devoluciones_pendientes}</span>
+                {(resumen.demorados_devoluciones || 0) > 0 && (
+                  <span
+                    className="inline-flex items-center gap-0.5 px-1 rounded-full bg-rose-600 text-white text-[9px] font-bold"
+                    title="Devoluciones demoradas de días anteriores"
+                  >
+                    <AlertTriangle size={9} />
+                    {resumen.demorados_devoluciones}
+                  </span>
+                )}
+              </button>
             )}
-            {resumen.demorados_count > 0 && (
-              <span
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[10px] font-bold"
-                title="Pedidos arrastrados de días anteriores"
-              >
-                <AlertTriangle size={11} />
-                {resumen.demorados_count}
-              </span>
-            )}
-          </button>
+          </div>
         )}
 
         {canVerFirmas && (

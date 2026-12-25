@@ -34,6 +34,8 @@ export interface ResumenPendientes {
   observados_recepcion: number
   devoluciones_pendientes: number
   demorados_count: number
+  demorados_observados: number
+  demorados_devoluciones: number
   total_badge: number
   puede_ver_pedidos: boolean
   puede_ver_firmas: boolean

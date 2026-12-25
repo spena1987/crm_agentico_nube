@@ -23,6 +23,10 @@ interface PrestadorOption {
   nombre_apellido: string
 }
 
+function sanitizeSearchTerm(raw: string): string {
+  return raw.replace(/[,()%*\\"]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
 export default function ModalCrearPedidoMedico({
   isOpen,
   onClose,
@@ -59,11 +63,12 @@ export default function ModalCrearPedidoMedico({
           pendientesMedicosApi.listarMedicosActivos(),
         ])
         if (cancelled) return
-        setTipos(tiposRes.items || [])
+        const activeTipos = tiposRes.items || []
+        setTipos(activeTipos)
         setPrestadores(prestList as PrestadorOption[])
-        if (tiposRes.items?.length && !tipoId) {
-          setTipoId(tiposRes.items[0].id)
-        }
+        setTipoId((prev) =>
+          activeTipos.some((t) => t.id === prev) ? prev : activeTipos[0]?.id || ''
+        )
       } catch (err: any) {
         if (!cancelled) setError(err?.message || 'Error cargando catálogos.')
       } finally {
@@ -79,7 +84,7 @@ export default function ModalCrearPedidoMedico({
 
   useEffect(() => {
     if (!isOpen) return
-    const q = pacienteQuery.trim()
+    const q = sanitizeSearchTerm(pacienteQuery)
     if (q.length < 2 || selectedPaciente) {
       setPacienteResults([])
       return
@@ -114,6 +119,7 @@ export default function ModalCrearPedidoMedico({
     setPacienteQuery('')
     setPacienteResults([])
     setSelectedPaciente(null)
+    setMedicoId('')
     setDetalle('')
     setError(null)
     setSuccessMsg(null)

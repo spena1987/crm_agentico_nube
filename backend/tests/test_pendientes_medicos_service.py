@@ -562,3 +562,208 @@ def test_transicionar_pendiente_devolucion_sin_nota_omite_param_rpc():
 def test_handle_rpc_error_invalid_nota_422():
     exc = svc._handle_rpc_error(Exception("INVALID_NOTA: nota de comunicación excede 1000 caracteres"))
     assert exc.status_code == 422
+
+
+def test_ver_todos_solo_lectura_bloquea_transiciones_403():
+    from app.schemas.pendientes_medicos import IntentoContactoRequest
+
+    pedido = {
+        "id": "ped-1",
+        "estado": "pendiente_devolucion",
+        "medico_asignado_id": "med-otro",
+        "creado_por_usuario_id": "rec-1",
+        "tipo_pedido_id": "tipo-1",
+        "paciente_id": "pac-1",
+        "wa_telefono_destino": "5492615551234",
+    }
+    sb = FakeSupabase(tables={"pedidos_medicos": [pedido]})
+    actor = _make_actor(
+        uid="auditor-1",
+        rol="supervisor",
+        prestador_id=None,
+        perms=[("pendientes-medicos", "ver"), ("pendientes-medicos", "ver_todos")],
+    )
+    with patch.object(svc, "_get_sb", return_value=sb):
+        for target_estado in ("hecho", "pendiente", "cancelado"):
+            with pytest.raises(HTTPException) as exc:
+                svc.transicionar_pedido(actor, "ped-1", PedidoEstadoUpdate(estado=target_estado, motivo="motivo valido"))
+            assert exc.value.status_code == 403
+
+        with pytest.raises(HTTPException) as exc_int:
+            svc.registrar_intento_contacto(actor, "ped-1", IntentoContactoRequest(nota="intento"))
+        assert exc_int.value.status_code == 403
+
+        with pytest.raises(HTTPException) as exc_wa:
+            svc.preparar_reintento_whatsapp(actor, "ped-1")
+        assert exc_wa.value.status_code == 403
+
+
+def test_admin_sin_prestador_puede_resolver_y_cancelar():
+    pedido = {
+        "id": "ped-1",
+        "estado": "pendiente",
+        "medico_asignado_id": "med-otro",
+        "creado_por_usuario_id": "rec-1",
+        "tipo_pedido_id": "tipo-1",
+        "paciente_id": "pac-1",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    updated_hecho = {**pedido, "estado": "hecho"}
+    updated_cancelado = {**pedido, "estado": "cancelado"}
+    actor = _make_actor(
+        uid="admin-1",
+        rol="admin",
+        prestador_id=None,
+        perms=[("pendientes-medicos", "ver"), ("pendientes-medicos", "resolver"), ("pendientes-medicos", "crear")],
+    )
+    sb1 = FakeSupabase(
+        tables={
+            "pedidos_medicos": [pedido],
+            "pacientes": [{"id": "pac-1", "nombre": "Ana"}],
+            "tipos_pedido_medico": [{"id": "tipo-1", "nombre": "Receta"}],
+            "prestadores": [{"id": "med-otro", "nombre_apellido": "Dra. Test"}],
+            "usuarios_perfil": [{"id": "rec-1", "nombre_completo": "Recep"}],
+        },
+        rpc_results={"transicionar_pedido_medico": [updated_hecho]},
+    )
+    with patch.object(svc, "_get_sb", return_value=sb1):
+        out, _ = svc.transicionar_pedido(actor, "ped-1", PedidoEstadoUpdate(estado="hecho"))
+    assert out["estado"] == "hecho"
+
+    sb2 = FakeSupabase(
+        tables={
+            "pedidos_medicos": [pedido],
+            "pacientes": [{"id": "pac-1", "nombre": "Ana"}],
+            "tipos_pedido_medico": [{"id": "tipo-1", "nombre": "Receta"}],
+            "prestadores": [{"id": "med-otro", "nombre_apellido": "Dra. Test"}],
+            "usuarios_perfil": [{"id": "rec-1", "nombre_completo": "Recep"}],
+        },
+        rpc_results={"transicionar_pedido_medico": [updated_cancelado]},
+    )
+    with patch.object(svc, "_get_sb", return_value=sb2):
+        out2, _ = svc.transicionar_pedido(actor, "ped-1", PedidoEstadoUpdate(estado="cancelado", motivo="Error carga"))
+    assert out2["estado"] == "cancelado"
+
+
+def test_recepcion_con_crear_puede_cancelar_pedido_de_otra_recepcionista():
+    pedido = {
+        "id": "ped-1",
+        "estado": "observado",
+        "medico_asignado_id": "med-otro",
+        "creado_por_usuario_id": "rec-otra",
+        "tipo_pedido_id": "tipo-1",
+        "paciente_id": "pac-1",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    updated = {**pedido, "estado": "cancelado"}
+    sb = FakeSupabase(
+        tables={
+            "pedidos_medicos": [pedido],
+            "pacientes": [{"id": "pac-1", "nombre": "Ana"}],
+            "tipos_pedido_medico": [{"id": "tipo-1", "nombre": "Receta"}],
+            "prestadores": [{"id": "med-otro", "nombre_apellido": "Dra. Test"}],
+            "usuarios_perfil": [{"id": "rec-otra", "nombre_completo": "Recep A"}],
+        },
+        rpc_results={"transicionar_pedido_medico": [updated]},
+    )
+    actor = _make_actor(uid="rec-b", rol="recepcion", prestador_id=None, perms=[("pendientes-medicos", "crear")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        out, _ = svc.transicionar_pedido(actor, "ped-1", PedidoEstadoUpdate(estado="cancelado", motivo="Ya resuelto"))
+    assert out["estado"] == "cancelado"
+
+
+def test_recepcion_con_crear_puede_ver_auditoria_de_otro_creador():
+    pedido = {
+        "id": "ped-1",
+        "medico_asignado_id": "med-otro",
+        "creado_por_usuario_id": "rec-a",
+    }
+    sb = FakeSupabase(
+        tables={
+            "pedidos_medicos": [pedido],
+            "pedidos_medicos_auditoria": [
+                {
+                    "id": "aud-1",
+                    "pedido_id": "ped-1",
+                    "evento": "creado",
+                    "actor_usuario_id": "rec-a",
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            ],
+            "usuarios_perfil": [{"id": "rec-a", "nombre_completo": "Recep A"}],
+        }
+    )
+    actor = _make_actor(uid="rec-b", rol="recepcion", prestador_id=None, perms=[("pendientes-medicos", "crear")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        items = svc.obtener_auditoria_pedido(actor, "ped-1")
+    assert len(items) == 1
+    assert items[0]["actor_nombre"] == "Recep A"
+
+
+def test_sanitize_postgrest_search_y_busqueda_vacia():
+    assert svc._sanitize_postgrest_search("PEÑA, JUAN") == "PEÑA JUAN"
+    assert svc._sanitize_postgrest_search("a(b)%c*d\"e\\f") == "a b c d e f"
+    assert svc._sanitize_postgrest_search(",,,%%%()") == ""
+
+    sb = FakeSupabase(tables={"pacientes": [{"id": "pac-1"}]})
+    actor = _make_actor(uid="rec-1", rol="recepcion", prestador_id=None, perms=[("pendientes-medicos", "ver"), ("pendientes-medicos", "crear")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        res = svc.listar_pedidos(actor, vista="observados", paciente_q=",,,%%%")
+    assert res == {"items": [], "total": 0, "limit": 50, "offset": 0}
+
+
+def test_crear_y_reasignar_medico_inactivo_422():
+    sb = FakeSupabase(
+        tables={
+            "pacientes": [{"id": "pac-1"}],
+            "tipos_pedido_medico": [{"id": "tipo-1", "activo": True}],
+            "prestadores": [{"id": "med-inactivo", "activo": False}],
+        }
+    )
+    actor = _make_actor(perms=[("pendientes-medicos", "crear"), ("pendientes-medicos", "reasignar")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        with pytest.raises(HTTPException) as exc_create:
+            svc.crear_pedido(
+                actor,
+                PedidoMedicoCreate(
+                    paciente_id="pac-1",
+                    tipo_pedido_id="tipo-1",
+                    medico_asignado_id="med-inactivo",
+                    detalle="Detalle valido",
+                ),
+            )
+        assert exc_create.value.status_code == 422
+
+        with pytest.raises(HTTPException) as exc_reas:
+            svc.reasignar_pedido(
+                actor,
+                "ped-1",
+                PedidoReasignarRequest(medico_asignado_id="med-inactivo", motivo="cambio"),
+            )
+        assert exc_reas.value.status_code == 422
+
+
+def test_resumen_demorados_separados_observados_y_devoluciones():
+    counts_seq = [
+        MagicMock(data=[], count=3),  # observados_recepcion
+        MagicMock(data=[], count=2),  # demorados_observados
+        MagicMock(data=[], count=4),  # devoluciones_pendientes
+        MagicMock(data=[], count=1),  # demorados_devoluciones
+    ]
+    mock_sb = MagicMock()
+    mock_table = MagicMock()
+    mock_table.select.return_value = mock_table
+    mock_table.eq.return_value = mock_table
+    mock_table.lt.return_value = mock_table
+    mock_table.execute.side_effect = counts_seq
+    mock_sb.table.return_value = mock_table
+
+    actor = _make_actor(uid="rec-1", rol="recepcion", prestador_id=None, perms=[("pendientes-medicos", "crear")])
+    with patch.object(svc, "_get_sb", return_value=mock_sb):
+        res = svc.obtener_resumen_pendientes(actor)
+
+    assert res["observados_recepcion"] == 3
+    assert res["demorados_observados"] == 2
+    assert res["devoluciones_pendientes"] == 4
+    assert res["demorados_devoluciones"] == 1
+    assert res["demorados_count"] == 0

@@ -36,15 +36,28 @@ export default function TiposPedidoMedicoSettingsCard() {
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
     setFeedback(null)
-    if (!newCodigo.trim() || !newNombre.trim()) {
+    const cleanCodigo = newCodigo.trim().toLowerCase()
+    const cleanNombre = newNombre.trim()
+    if (!cleanCodigo || !cleanNombre) {
       setFeedback({ type: 'error', msg: 'Código y nombre son obligatorios.' })
+      return
+    }
+    if (!/^[a-z0-9_]{2,64}$/.test(cleanCodigo)) {
+      setFeedback({
+        type: 'error',
+        msg: 'El código debe tener entre 2 y 64 caracteres usando solo letras minúsculas, números y guión bajo (_).',
+      })
+      return
+    }
+    if (cleanNombre.length < 2 || cleanNombre.length > 120) {
+      setFeedback({ type: 'error', msg: 'El nombre debe tener entre 2 y 120 caracteres.' })
       return
     }
     setCreating(true)
     try {
       await pendientesMedicosApi.crearTipo({
-        codigo: newCodigo.trim().toLowerCase(),
-        nombre: newNombre.trim(),
+        codigo: cleanCodigo,
+        nombre: cleanNombre,
         permite_whatsapp: newPermiteWa,
         whatsapp_mensaje_default: newMsgWa.trim() || null,
         orden: Number(newOrden) || 100,

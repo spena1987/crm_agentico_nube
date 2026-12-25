@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -87,13 +87,17 @@ export default function BandejaPendientesMedicosDrawer({
   const [vista, setVista] = useState<VistaPedidos>('mis_pendientes')
   const [estadoFiltro, setEstadoFiltro] = useState('')
   const [pacienteQ, setPacienteQ] = useState('')
+  const [debouncedPacienteQ, setDebouncedPacienteQ] = useState('')
   const [soloDemorados, setSoloDemorados] = useState(false)
 
   const [items, setItems] = useState<PedidoMedicoItem[]>([])
   const [total, setTotal] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [actionId, setActionId] = useState<string | null>(null)
+  const requestSeqRef = useRef(0)
 
   const [motivoDialog, setMotivoDialog] = useState<{
     id: string
@@ -114,18 +118,22 @@ export default function BandejaPendientesMedicosDrawer({
   const [enviarWaComunicar, setEnviarWaComunicar] = useState(false)
   const [comunicarError, setComunicarError] = useState<string | null>(null)
   const [motivoText, setMotivoText] = useState('')
+  const [motivoError, setMotivoError] = useState<string | null>(null)
   const [notaResolucionText, setNotaResolucionText] = useState('')
   const [detalleCorregido, setDetalleCorregido] = useState('')
 
   const [reasignarDialog, setReasignarDialog] = useState<{ id: string; medicoActualId: string } | null>(null)
   const [nuevoMedicoId, setNuevoMedicoId] = useState('')
+  const [reasignarError, setReasignarError] = useState<string | null>(null)
   const [prestadores, setPrestadores] = useState<{ id: string; nombre_apellido: string }[]>([])
   const [loadingPrestadores, setLoadingPrestadores] = useState(false)
   const [prestadoresError, setPrestadoresError] = useState<string | null>(null)
 
   const [auditoriaOpenId, setAuditoriaOpenId] = useState<string | null>(null)
   const [auditoriaItems, setAuditoriaItems] = useState<AuditoriaEventoItem[]>([])
+  const [auditoriaError, setAuditoriaError] = useState<string | null>(null)
   const [loadingAuditoria, setLoadingAuditoria] = useState(false)
+  const auditoriaOpenIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (!isOpen) return
@@ -148,33 +156,75 @@ export default function BandejaPendientesMedicosDrawer({
     }
   }, [isOpen, initialTab, initialVista, canVerPedidos, canVerFirmas, canVerTodos, canResolver, canCrear, pendientesMedicosCount])
 
-  const cargarPedidos = useCallback(async () => {
-    if (!canVerPedidos) return
-    setLoading(true)
-    setError(null)
-    try {
-      const res = await pendientesMedicosApi.listarPedidos({
-        vista,
-        estado: estadoFiltro || undefined,
-        paciente_q: pacienteQ.trim() || undefined,
-        solo_demorados: soloDemorados,
-        limit: 50,
-        offset: 0,
-      })
-      setItems(res.items || [])
-      setTotal(res.total || 0)
-    } catch (err: any) {
-      setError(err?.message || 'Error al cargar pedidos médicos.')
-    } finally {
-      setLoading(false)
+  useEffect(() => {
+    if (vista !== 'seguimiento_todos' && estadoFiltro !== '') {
+      setEstadoFiltro('')
     }
-  }, [canVerPedidos, vista, estadoFiltro, pacienteQ, soloDemorados])
+  }, [vista, estadoFiltro])
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedPacienteQ(pacienteQ.trim())
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [pacienteQ])
+
+  const cargarPedidos = useCallback(
+    async (options?: { append?: boolean }) => {
+      if (!canVerPedidos) return
+      const append = Boolean(options?.append)
+      const seq = ++requestSeqRef.current
+      const offset = append ? items.length : 0
+
+      if (append) {
+        setLoadingMore(true)
+      } else {
+        setLoading(true)
+      }
+      setError(null)
+
+      try {
+        const res = await pendientesMedicosApi.listarPedidos({
+          vista,
+          estado: vista === 'seguimiento_todos' && estadoFiltro ? estadoFiltro : undefined,
+          paciente_q: debouncedPacienteQ || undefined,
+          solo_demorados: soloDemorados,
+          limit: 50,
+          offset,
+        })
+        if (seq !== requestSeqRef.current) return
+        const incoming = res.items || []
+        const newTotal = res.total || 0
+        setTotal(newTotal)
+        if (append) {
+          setItems((prev) => {
+            const seen = new Set(prev.map((it) => it.id))
+            const merged = [...prev, ...incoming.filter((it) => !seen.has(it.id))]
+            setHasMore(merged.length < newTotal && incoming.length > 0)
+            return merged
+          })
+        } else {
+          setItems(incoming)
+          setHasMore(incoming.length < newTotal && incoming.length > 0)
+        }
+      } catch (err: any) {
+        if (seq !== requestSeqRef.current) return
+        setError(err?.message || 'Error al cargar pedidos médicos.')
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setLoading(false)
+          setLoadingMore(false)
+        }
+      }
+    },
+    [canVerPedidos, vista, estadoFiltro, debouncedPacienteQ, soloDemorados, items.length]
+  )
 
   useEffect(() => {
     if (isOpen && activeTab === 'pedidos' && canVerPedidos) {
-      void cargarPedidos()
+      void cargarPedidos({ append: false })
     }
-  }, [isOpen, activeTab, canVerPedidos, cargarPedidos])
+  }, [isOpen, activeTab, canVerPedidos, vista, estadoFiltro, debouncedPacienteQ, soloDemorados])
 
   const cargarPrestadores = useCallback(async () => {
     setLoadingPrestadores(true)
@@ -263,14 +313,14 @@ export default function BandejaPendientesMedicosDrawer({
 
   const handleConfirmMotivoDialog = async () => {
     if (!motivoDialog) return
-    setError(null)
+    setMotivoError(null)
 
     const { id, accion } = motivoDialog
     if (
       (accion === 'observado' || accion === 'cancelado' || accion === 'devolver_a_medico') &&
       motivoText.trim().length < 3
     ) {
-      setError('Ingresá un motivo de al menos 3 caracteres.')
+      setMotivoError('Ingresá un motivo de al menos 3 caracteres.')
       return
     }
 
@@ -297,11 +347,12 @@ export default function BandejaPendientesMedicosDrawer({
       }
       setMotivoDialog(null)
       setMotivoText('')
+      setMotivoError(null)
       setDetalleCorregido('')
-      await cargarPedidos()
+      await cargarPedidos({ append: false })
       onDataChanged()
     } catch (err: any) {
-      setError(err?.message || 'Error actualizando el pedido.')
+      setMotivoError(err?.message || 'Error actualizando el pedido.')
     } finally {
       setActionId(null)
     }
@@ -310,7 +361,7 @@ export default function BandejaPendientesMedicosDrawer({
   const handleConfirmReasignar = async () => {
     if (!reasignarDialog || !nuevoMedicoId) return
     setActionId(reasignarDialog.id)
-    setError(null)
+    setReasignarError(null)
     try {
       await pendientesMedicosApi.reasignarPedido(reasignarDialog.id, {
         medico_asignado_id: nuevoMedicoId,
@@ -319,10 +370,11 @@ export default function BandejaPendientesMedicosDrawer({
       setReasignarDialog(null)
       setNuevoMedicoId('')
       setMotivoText('')
-      await cargarPedidos()
+      setReasignarError(null)
+      await cargarPedidos({ append: false })
       onDataChanged()
     } catch (err: any) {
-      setError(err?.message || 'Error al reasignar el pedido.')
+      setReasignarError(err?.message || 'Error al reasignar el pedido.')
     } finally {
       setActionId(null)
     }
@@ -333,7 +385,7 @@ export default function BandejaPendientesMedicosDrawer({
     setError(null)
     try {
       await pendientesMedicosApi.reintentarWhatsapp(item.id)
-      await cargarPedidos()
+      await cargarPedidos({ append: false })
       onDataChanged()
     } catch (err: any) {
       setError(err?.message || 'No se pudo reintentar el envío de WhatsApp.')
@@ -344,18 +396,28 @@ export default function BandejaPendientesMedicosDrawer({
 
   const toggleAuditoria = async (pedidoId: string) => {
     if (auditoriaOpenId === pedidoId) {
+      auditoriaOpenIdRef.current = null
       setAuditoriaOpenId(null)
+      setAuditoriaError(null)
       return
     }
+    auditoriaOpenIdRef.current = pedidoId
     setAuditoriaOpenId(pedidoId)
+    setAuditoriaItems([])
+    setAuditoriaError(null)
     setLoadingAuditoria(true)
     try {
       const res = await pendientesMedicosApi.getAuditoria(pedidoId)
+      if (auditoriaOpenIdRef.current !== pedidoId) return
       setAuditoriaItems(res.items || [])
-    } catch {
+    } catch (err: any) {
+      if (auditoriaOpenIdRef.current !== pedidoId) return
       setAuditoriaItems([])
+      setAuditoriaError(err?.message || 'No se pudo cargar el historial.')
     } finally {
-      setLoadingAuditoria(false)
+      if (auditoriaOpenIdRef.current === pedidoId) {
+        setLoadingAuditoria(false)
+      }
     }
   }
 
@@ -562,7 +624,8 @@ export default function BandejaPendientesMedicosDrawer({
                     const canWaReintentar =
                       item.estado === 'hecho' &&
                       (item.wa_estado === 'fallido' || item.wa_estado === 'pendiente') &&
-                      Boolean(item.wa_telefono_destino)
+                      Boolean(item.wa_telefono_destino) &&
+                      (canCrear || canResolver)
                     const intentos = item.intentos_contacto || 0
 
                     return (
@@ -709,6 +772,7 @@ export default function BandejaPendientesMedicosDrawer({
                                   onClick={() => {
                                     setMotivoDialog({ id: item.id, accion: 'observado', detalleActual: item.detalle })
                                     setMotivoText('')
+                                    setMotivoError(null)
                                   }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold disabled:opacity-50"
                                 >
@@ -719,7 +783,7 @@ export default function BandejaPendientesMedicosDrawer({
                             )}
 
                             {/* Recepción en estado pendiente_devolucion */}
-                            {item.estado === 'pendiente_devolucion' && (canCrear || canVerTodos || canResolver) && (
+                            {item.estado === 'pendiente_devolucion' && (canCrear || canResolver) && (
                               <>
                                 <button
                                   type="button"
@@ -740,6 +804,7 @@ export default function BandejaPendientesMedicosDrawer({
                                   disabled={busy}
                                   onClick={() => {
                                     setMotivoText('')
+                                    setMotivoError(null)
                                     setMotivoDialog({
                                       id: item.id,
                                       accion: 'intento_contacto',
@@ -751,12 +816,13 @@ export default function BandejaPendientesMedicosDrawer({
                                   <PhoneCall size={11} />
                                   Registrar intento
                                 </button>
-                                {(canCrear || canVerTodos) && (
+                                {canCrear && (
                                   <button
                                     type="button"
                                     disabled={busy}
                                     onClick={() => {
                                       setMotivoText('')
+                                      setMotivoError(null)
                                       setMotivoDialog({
                                         id: item.id,
                                         accion: 'devolver_a_medico',
@@ -773,7 +839,7 @@ export default function BandejaPendientesMedicosDrawer({
                             )}
 
                             {/* Recepción en estado observado */}
-                            {item.estado === 'observado' && (canCrear || canVerTodos) && (
+                            {item.estado === 'observado' && canCrear && (
                               <button
                                 type="button"
                                 disabled={busy}
@@ -781,6 +847,7 @@ export default function BandejaPendientesMedicosDrawer({
                                   setMotivoDialog({ id: item.id, accion: 'reenviar', detalleActual: item.detalle })
                                   setDetalleCorregido(item.detalle)
                                   setMotivoText('')
+                                  setMotivoError(null)
                                 }}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold"
                               >
@@ -797,6 +864,7 @@ export default function BandejaPendientesMedicosDrawer({
                                   setReasignarDialog({ id: item.id, medicoActualId: item.medico_asignado_id })
                                   setNuevoMedicoId('')
                                   setMotivoText('')
+                                  setReasignarError(null)
                                 }}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border)] text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold"
                               >
@@ -806,13 +874,14 @@ export default function BandejaPendientesMedicosDrawer({
                             )}
 
                             {(item.estado === 'pendiente' || item.estado === 'observado' || item.estado === 'pendiente_devolucion') &&
-                              (canCrear || canResolver || canVerTodos) && (
+                              (canCrear || canResolver) && (
                                 <button
                                   type="button"
                                   disabled={busy}
                                   onClick={() => {
                                     setMotivoDialog({ id: item.id, accion: 'cancelado', detalleActual: item.detalle })
                                     setMotivoText('')
+                                    setMotivoError(null)
                                   }}
                                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-semibold"
                                 >
@@ -848,6 +917,8 @@ export default function BandejaPendientesMedicosDrawer({
                           <div className="pt-2 border-t border-dashed border-[var(--border)] space-y-1">
                             {loadingAuditoria ? (
                               <div className="text-[11px] text-[var(--secondary)]">Cargando historial...</div>
+                            ) : auditoriaError ? (
+                              <div className="text-[11px] text-rose-600 dark:text-rose-400">{auditoriaError}</div>
                             ) : auditoriaItems.length === 0 ? (
                               <div className="text-[11px] text-[var(--secondary)]">Sin eventos registrados.</div>
                             ) : (
@@ -876,6 +947,25 @@ export default function BandejaPendientesMedicosDrawer({
                       </div>
                     )
                   })
+                )}
+
+                {items.length > 0 && !loading && (
+                  <div className="pt-2 flex flex-col items-center gap-2">
+                    <span className="text-[11px] text-[var(--secondary)]">
+                      Mostrando {items.length} de {total}
+                    </span>
+                    {hasMore && (
+                      <button
+                        type="button"
+                        disabled={loadingMore}
+                        onClick={() => void cargarPedidos({ append: true })}
+                        className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-[var(--foreground)] disabled:opacity-50"
+                      >
+                        {loadingMore && <Loader2 size={13} className="animate-spin" />}
+                        {loadingMore ? 'Cargando...' : 'Cargar más'}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
@@ -1142,19 +1232,31 @@ export default function BandejaPendientesMedicosDrawer({
               />
             </div>
 
+            {motivoError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300">
+                {motivoError}
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setMotivoDialog(null)}
-                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold"
+                disabled={actionId === motivoDialog.id}
+                onClick={() => {
+                  setMotivoError(null)
+                  setMotivoDialog(null)
+                }}
+                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold disabled:opacity-50"
               >
                 Cerrar
               </button>
               <button
                 type="button"
+                disabled={actionId === motivoDialog.id}
                 onClick={() => void handleConfirmMotivoDialog()}
-                className="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
               >
+                {actionId === motivoDialog.id && <Loader2 size={12} className="animate-spin" />}
                 Confirmar
               </button>
             </div>
@@ -1204,20 +1306,30 @@ export default function BandejaPendientesMedicosDrawer({
               placeholder="Motivo opcional..."
               className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
             />
+            {reasignarError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-700 dark:text-rose-300">
+                {reasignarError}
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setReasignarDialog(null)}
-                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold"
+                disabled={actionId === reasignarDialog.id}
+                onClick={() => {
+                  setReasignarError(null)
+                  setReasignarDialog(null)
+                }}
+                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold disabled:opacity-50"
               >
                 Cerrar
               </button>
               <button
                 type="button"
-                disabled={!nuevoMedicoId}
+                disabled={!nuevoMedicoId || actionId === reasignarDialog.id}
                 onClick={() => void handleConfirmReasignar()}
-                className="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
               >
+                {actionId === reasignarDialog.id && <Loader2 size={12} className="animate-spin" />}
                 Reasignar
               </button>
             </div>

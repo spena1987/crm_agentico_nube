@@ -9,6 +9,8 @@ const EMPTY_RESUMEN: ResumenPendientes = {
   observados_recepcion: 0,
   devoluciones_pendientes: 0,
   demorados_count: 0,
+  demorados_observados: 0,
+  demorados_devoluciones: 0,
   total_badge: 0,
   puede_ver_pedidos: false,
   puede_ver_firmas: false,

@@ -9,6 +9,7 @@ Servicio de dominio para Pendientes Administrativos Médicos.
 
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException
@@ -54,6 +55,26 @@ def _get_sb():
 
 def _now_ar() -> datetime:
     return datetime.now(_AR_TZ)
+
+
+def _hoy_inicio_ar_utc_z() -> str:
+    return (
+        _now_ar()
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(timezone.utc)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+
+
+def _is_admin_actor(actor: MisPacientesActorContext) -> bool:
+    return (actor.rol_codigo or "").strip().lower() in ("admin", "superadmin")
+
+
+def _sanitize_postgrest_search(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    cleaned = re.sub(r'[,()%*\\"]+', " ", str(raw))
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _parse_iso(value: Optional[str]) -> Optional[datetime]:
@@ -214,33 +235,36 @@ def obtener_resumen_pendientes(actor: MisPacientesActorContext) -> Dict[str, Any
     firmas_pendientes = 0
     observados_recepcion = 0
     devoluciones_pendientes = 0
+    demorados_observados = 0
+    demorados_devoluciones = 0
 
-    hoy_inicio_ar = _now_ar().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+    hoy_inicio_ar = _hoy_inicio_ar_utc_z()
 
     if puede_ver_pedidos and actor.prestador_id:
         p_res = (
             sb.table("pedidos_medicos")
-            .select("id", count="exact")
+            .select("id", count="exact", head=True)
             .eq("medico_asignado_id", actor.prestador_id)
             .eq("estado", "pendiente")
             .execute()
         )
         pendientes_medicos = int(p_res.count or 0)
 
-        d_res = (
-            sb.table("pedidos_medicos")
-            .select("id", count="exact")
-            .eq("medico_asignado_id", actor.prestador_id)
-            .eq("estado", "pendiente")
-            .lt("created_at", hoy_inicio_ar)
-            .execute()
-        )
-        demorados_count = int(d_res.count or 0)
+        if pendientes_medicos > 0:
+            d_res = (
+                sb.table("pedidos_medicos")
+                .select("id", count="exact", head=True)
+                .eq("medico_asignado_id", actor.prestador_id)
+                .eq("estado", "pendiente")
+                .lt("created_at", hoy_inicio_ar)
+                .execute()
+            )
+            demorados_count = int(d_res.count or 0)
 
     if puede_ver_firmas and actor.prestador_id:
         f_res = (
             sb.table("prescripciones_electronicas")
-            .select("id", count="exact")
+            .select("id", count="exact", head=True)
             .eq("prestador_asignado_id", actor.prestador_id)
             .eq("estado", "borrador_pendiente")
             .execute()
@@ -250,19 +274,39 @@ def obtener_resumen_pendientes(actor: MisPacientesActorContext) -> Dict[str, Any
     if puede_ver_observados:
         o_res = (
             sb.table("pedidos_medicos")
-            .select("id", count="exact")
+            .select("id", count="exact", head=True)
             .eq("estado", "observado")
             .execute()
         )
         observados_recepcion = int(o_res.count or 0)
 
+        if observados_recepcion > 0:
+            do_res = (
+                sb.table("pedidos_medicos")
+                .select("id", count="exact", head=True)
+                .eq("estado", "observado")
+                .lt("created_at", hoy_inicio_ar)
+                .execute()
+            )
+            demorados_observados = int(do_res.count or 0)
+
         dev_res = (
             sb.table("pedidos_medicos")
-            .select("id", count="exact")
+            .select("id", count="exact", head=True)
             .eq("estado", "pendiente_devolucion")
             .execute()
         )
         devoluciones_pendientes = int(dev_res.count or 0)
+
+        if devoluciones_pendientes > 0:
+            dd_res = (
+                sb.table("pedidos_medicos")
+                .select("id", count="exact", head=True)
+                .eq("estado", "pendiente_devolucion")
+                .lt("resuelto_at", hoy_inicio_ar)
+                .execute()
+            )
+            demorados_devoluciones = int(dd_res.count or 0)
 
     total_badge = pendientes_medicos + firmas_pendientes + observados_recepcion + devoluciones_pendientes
     return {
@@ -271,6 +315,8 @@ def obtener_resumen_pendientes(actor: MisPacientesActorContext) -> Dict[str, Any
         "observados_recepcion": observados_recepcion,
         "devoluciones_pendientes": devoluciones_pendientes,
         "demorados_count": demorados_count,
+        "demorados_observados": demorados_observados,
+        "demorados_devoluciones": demorados_devoluciones,
         "total_badge": total_badge,
         "puede_ver_pedidos": puede_ver_pedidos,
         "puede_ver_firmas": puede_ver_firmas,
@@ -393,11 +439,7 @@ def listar_pedidos(
     if vista == "mis_pendientes":
         if not actor.prestador_id:
             return {"items": [], "total": 0, "limit": limit, "offset": offset}
-        q = q.eq("medico_asignado_id", actor.prestador_id)
-        if estado:
-            q = q.eq("estado", estado)
-        else:
-            q = q.eq("estado", "pendiente")
+        q = q.eq("medico_asignado_id", actor.prestador_id).eq("estado", "pendiente")
     elif vista == "observados":
         q = q.eq("estado", "observado")
         if medico_id:
@@ -421,14 +463,28 @@ def listar_pedidos(
             q = q.lte("created_at", fecha_hasta)
 
     if solo_demorados:
-        hoy_inicio_ar = _now_ar().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
+        hoy_inicio_ar = _hoy_inicio_ar_utc_z()
         if vista == "devoluciones":
             q = q.lt("resuelto_at", hoy_inicio_ar)
+        elif vista in ("mis_pendientes", "observados"):
+            q = q.lt("created_at", hoy_inicio_ar)
         else:
-            q = q.in_("estado", ["pendiente", "observado", "pendiente_devolucion"]).lt("created_at", hoy_inicio_ar)
+            if estado in ("hecho", "cancelado"):
+                return {"items": [], "total": 0, "limit": limit, "offset": offset}
+            elif estado == "pendiente_devolucion":
+                q = q.lt("resuelto_at", hoy_inicio_ar)
+            elif estado in ("pendiente", "observado"):
+                q = q.lt("created_at", hoy_inicio_ar)
+            else:
+                q = q.or_(
+                    f"and(estado.in.(pendiente,observado),created_at.lt.{hoy_inicio_ar}),"
+                    f"and(estado.eq.pendiente_devolucion,resuelto_at.lt.{hoy_inicio_ar})"
+                )
 
     if paciente_q and paciente_q.strip():
-        term = paciente_q.strip()
+        term = _sanitize_postgrest_search(paciente_q)
+        if not term:
+            return {"items": [], "total": 0, "limit": limit, "offset": offset}
         p_res = (
             sb.table("pacientes")
             .select("id")
@@ -484,6 +540,8 @@ def crear_pedido(actor: MisPacientesActorContext, payload: PedidoMedicoCreate) -
     med_res = sb.table("prestadores").select("id, activo").eq("id", payload.medico_asignado_id).limit(1).execute()
     if not med_res.data:
         raise HTTPException(status_code=404, detail="Médico destinatario no encontrado.")
+    if med_res.data[0].get("activo") is False:
+        raise HTTPException(status_code=422, detail="El médico destinatario se encuentra inactivo.")
 
     # Deduplicación corta (30s) ante doble clic
     hace_30s = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
@@ -554,42 +612,42 @@ def transicionar_pedido(
 
     puede_resolver = actor.has_perm(MODULO_PENDIENTES, "resolver")
     puede_crear = actor.has_perm(MODULO_PENDIENTES, "crear")
-    puede_ver_todos = actor.has_perm(MODULO_PENDIENTES, "ver_todos")
+    es_admin = _is_admin_actor(actor)
     es_medico_asignado = bool(actor.prestador_id and str(actual.get("medico_asignado_id")) == str(actor.prestador_id))
-    es_creador = str(actual.get("creado_por_usuario_id")) == str(actor.usuario_perfil_id)
 
-    # Validar ownership y permiso por par (estado_actual, nuevo_estado)
+    # Validar ownership y permiso por par (estado_actual, nuevo_estado).
+    # `ver_todos` es estrictamente solo lectura.
     if estado_actual == "pendiente" and nuevo_estado in ("hecho", "observado", "pendiente_devolucion"):
-        if not puede_resolver or (not es_medico_asignado and not puede_ver_todos):
+        if not (es_admin or (puede_resolver and es_medico_asignado)):
             raise HTTPException(
                 status_code=403,
                 detail="Solo el médico asignado (con permiso resolver) puede completar, observar o derivar este pedido.",
             )
     elif estado_actual == "pendiente_devolucion" and nuevo_estado == "hecho":
-        if not (puede_crear or puede_ver_todos or (puede_resolver and es_medico_asignado)):
+        if not (es_admin or puede_crear or (puede_resolver and es_medico_asignado)):
             raise HTTPException(
                 status_code=403,
                 detail="No tenés permiso para marcar esta devolución como comunicada.",
             )
     elif estado_actual == "pendiente_devolucion" and nuevo_estado == "pendiente":
-        if not (puede_crear or puede_ver_todos):
+        if not (es_admin or puede_crear):
             raise HTTPException(
                 status_code=403,
                 detail="No tenés permiso para devolver este pedido al médico.",
             )
     elif estado_actual == "observado" and nuevo_estado == "pendiente":
-        if not (puede_crear or puede_ver_todos):
+        if not (es_admin or puede_crear):
             raise HTTPException(status_code=403, detail="No tenés permiso para reenviar pedidos observados.")
     elif nuevo_estado == "cancelado":
         autorizado_cancelar = (
-            puede_ver_todos
-            or (puede_crear and (es_creador or estado_actual == "pendiente_devolucion"))
+            es_admin
+            or puede_crear
             or (puede_resolver and es_medico_asignado)
         )
         if not autorizado_cancelar:
             raise HTTPException(status_code=403, detail="No tenés permiso para cancelar este pedido.")
     elif nuevo_estado in ("hecho", "observado", "pendiente_devolucion"):
-        if not (puede_resolver or puede_crear or puede_ver_todos):
+        if not (es_admin or puede_resolver or puede_crear):
             raise HTTPException(status_code=403, detail="No tenés permiso para ejecutar esta transición.")
 
     # Validar motivo obligatorio en observado / cancelado / pendiente_devolucion -> pendiente
@@ -682,9 +740,9 @@ def registrar_intento_contacto(
     pedido = _get_pedido_raw(sb, pedido_id)
 
     puede_crear = actor.has_perm(MODULO_PENDIENTES, "crear")
-    puede_ver_todos = actor.has_perm(MODULO_PENDIENTES, "ver_todos")
+    es_admin = _is_admin_actor(actor)
     es_medico = bool(actor.prestador_id and str(pedido.get("medico_asignado_id")) == str(actor.prestador_id))
-    if not (puede_crear or puede_ver_todos or (actor.has_perm(MODULO_PENDIENTES, "resolver") and es_medico)):
+    if not (es_admin or puede_crear or (actor.has_perm(MODULO_PENDIENTES, "resolver") and es_medico)):
         raise HTTPException(status_code=403, detail="No tenés permiso para registrar intentos de contacto.")
 
     try:
@@ -711,9 +769,11 @@ def reasignar_pedido(
     payload: PedidoReasignarRequest,
 ) -> Dict[str, Any]:
     sb = _get_sb()
-    med_res = sb.table("prestadores").select("id").eq("id", payload.medico_asignado_id).limit(1).execute()
+    med_res = sb.table("prestadores").select("id, activo").eq("id", payload.medico_asignado_id).limit(1).execute()
     if not med_res.data:
         raise HTTPException(status_code=404, detail="Médico destinatario no encontrado.")
+    if med_res.data[0].get("activo") is False:
+        raise HTTPException(status_code=422, detail="El médico destinatario se encuentra inactivo.")
 
     try:
         rpc_res = sb.rpc(
@@ -738,10 +798,12 @@ def obtener_auditoria_pedido(actor: MisPacientesActorContext, pedido_id: str) ->
     sb = _get_sb()
     pedido = _get_pedido_raw(sb, pedido_id)
 
+    es_admin = _is_admin_actor(actor)
     puede_ver_todos = actor.has_perm(MODULO_PENDIENTES, "ver_todos")
+    puede_crear = actor.has_perm(MODULO_PENDIENTES, "crear")
     es_medico = bool(actor.prestador_id and str(pedido.get("medico_asignado_id")) == str(actor.prestador_id))
     es_creador = str(pedido.get("creado_por_usuario_id")) == str(actor.usuario_perfil_id)
-    if not (puede_ver_todos or es_medico or es_creador):
+    if not (es_admin or puede_ver_todos or puede_crear or es_medico or es_creador):
         raise HTTPException(status_code=403, detail="No tenés permiso para consultar la auditoría de este pedido.")
 
     res = (
@@ -796,10 +858,10 @@ def preparar_reintento_whatsapp(actor: MisPacientesActorContext, pedido_id: str)
     sb = _get_sb()
     pedido = _get_pedido_raw(sb, pedido_id)
 
+    es_admin = _is_admin_actor(actor)
     puede_crear = actor.has_perm(MODULO_PENDIENTES, "crear")
-    puede_ver_todos = actor.has_perm(MODULO_PENDIENTES, "ver_todos")
     es_medico = bool(actor.prestador_id and str(pedido.get("medico_asignado_id")) == str(actor.prestador_id))
-    if not (puede_crear or puede_ver_todos or (actor.has_perm(MODULO_PENDIENTES, "resolver") and es_medico)):
+    if not (es_admin or puede_crear or (actor.has_perm(MODULO_PENDIENTES, "resolver") and es_medico)):
         raise HTTPException(status_code=403, detail="No tenés permiso para reintentar el envío de WhatsApp.")
 
     if pedido.get("estado") != "hecho":

@@ -82,6 +82,8 @@ class ResumenPendientesResponse(BaseModel):
     observados_recepcion: int = 0
     devoluciones_pendientes: int = 0
     demorados_count: int = 0
+    demorados_observados: int = 0
+    demorados_devoluciones: int = 0
     total_badge: int = 0
     puede_ver_pedidos: bool = False
     puede_ver_firmas: bool = False

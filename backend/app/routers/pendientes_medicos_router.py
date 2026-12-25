@@ -54,7 +54,6 @@ _perm_reintentar_wa = require_any_module_permission(
     [
         (MODULO_PENDIENTES, "crear"),
         (MODULO_PENDIENTES, "resolver"),
-        (MODULO_PENDIENTES, "ver_todos"),
     ]
 )
 _perm_leer_tipos = require_any_module_permission(
@@ -158,7 +157,6 @@ def reintentar_whatsapp_api(
         [
             (MODULO_PENDIENTES, "crear"),
             (MODULO_PENDIENTES, "resolver"),
-            (MODULO_PENDIENTES, "ver_todos"),
         ],
     )
     updated = preparar_reintento_whatsapp(actor, pedido_id)
@@ -178,7 +176,6 @@ def registrar_intento_contacto_api(
         [
             (MODULO_PENDIENTES, "crear"),
             (MODULO_PENDIENTES, "resolver"),
-            (MODULO_PENDIENTES, "ver_todos"),
         ],
     )
     return registrar_intento_contacto(actor, pedido_id, payload)
