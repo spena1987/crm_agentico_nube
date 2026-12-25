@@ -607,6 +607,13 @@ try:
 except Exception as e:
     logger.warning(f"Aviso al cargar router de Clinical AI: {e}")
 
+# Módulo de Pendientes Administrativos Médicos y Notificaciones
+try:
+    from app.routers.pendientes_medicos_router import router as pendientes_medicos_router
+    app.include_router(pendientes_medicos_router)
+except Exception as e:
+    logger.warning(f"Aviso al cargar router de Pendientes Médicos: {e}")
+
 # ====================================================================
 # SERVIDOR INTELIGENTE DE ESTÁTICOS Y PDFs ON-DEMAND (CON AUTO-REGENERACIÓN)
 # ====================================================================

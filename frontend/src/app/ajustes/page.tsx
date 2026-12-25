@@ -46,6 +46,7 @@ import PrestadoresSettingsCard from '@/components/settings/PrestadoresSettingsCa
 import LioSettingsCard from '@/components/settings/LioSettingsCard'
 import EstudiosOftalmologicosSettingsCard from '@/components/settings/EstudiosOftalmologicosSettingsCard'
 import HceConfigSettingsCard from '@/components/settings/HceConfigSettingsCard'
+import TiposPedidoMedicoSettingsCard from '@/components/settings/TiposPedidoMedicoSettingsCard'
 import { usePermissions } from '@/hooks/usePermissions'
 
 type TabType = 
@@ -59,6 +60,7 @@ type TabType =
   | 'quirurgico' 
   | 'estudios_oftalmologicos'
   | 'config_hce'
+  | 'tipos_pedido_medico'
   | 'clinica' 
   | 'nomenclador' 
   | 'plantilla_presupuesto' 
@@ -77,6 +79,7 @@ const TAB_PERMISSION_MAP: Record<TabType, string> = {
   quirurgico: 'ver_quirurgico',
   estudios_oftalmologicos: 'ver_estudios_oftalmologicos',
   config_hce: 'ver_config_hce',
+  tipos_pedido_medico: 'ver_tipos_pedido_medico',
   clinica: 'ver_clinica',
   nomenclador: 'ver_nomencladores',
   plantilla_presupuesto: 'ver_plantilla_presupuesto',
@@ -142,6 +145,7 @@ const tabCategories: TabCategory[] = [
     icon: ShieldCheck,
     items: [
       { id: 'seguridad', label: 'Seguridad & Sesión', icon: ShieldCheck, description: 'Inactividad y bloqueo de pantalla' },
+      { id: 'tipos_pedido_medico', label: 'Tipos de Pedido Médico', icon: SlidersHorizontal, description: 'Catálogo de pendientes médicos y WhatsApp opcional' },
       { id: 'logs', label: 'Monitor de Logs & Auditoría', icon: Terminal, description: 'Consola técnica en tiempo real' },
     ]
   }
@@ -163,6 +167,9 @@ function AjustesContent() {
     }
     if (tabId === 'estudios_oftalmologicos') {
       return can('ajustes', 'ver_estudios_oftalmologicos') || can('ajustes', 'ver_clinica')
+    }
+    if (tabId === 'tipos_pedido_medico') {
+      return can('ajustes', 'ver_tipos_pedido_medico') || can('pendientes-medicos', 'configurar_catalogo')
     }
     const permAction = TAB_PERMISSION_MAP[tabId]
     return permAction ? can('ajustes', permAction) : true
@@ -509,6 +516,7 @@ function AjustesContent() {
             {activeTab === 'plantilla_indicaciones' && isTabAllowed('plantilla_indicaciones') && <IndicacionesTemplateDesignerCard />}
             {activeTab === 'estudios_oftalmologicos' && isTabAllowed('estudios_oftalmologicos') && <EstudiosOftalmologicosSettingsCard initialSubSection={subParam} />}
             {activeTab === 'config_hce' && isTabAllowed('config_hce') && <HceConfigSettingsCard />}
+            {activeTab === 'tipos_pedido_medico' && isTabAllowed('tipos_pedido_medico') && <TiposPedidoMedicoSettingsCard />}
             {activeTab === 'seguridad' && isTabAllowed('seguridad') && <SecuritySettingsCard />}
             {activeTab === 'logs' && isTabAllowed('logs') && <SystemLogsCard />}
           </div>

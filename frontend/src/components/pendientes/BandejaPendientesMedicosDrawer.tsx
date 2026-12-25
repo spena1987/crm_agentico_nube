@@ -1,0 +1,777 @@
+'use client'
+
+import React, { useCallback, useEffect, useState } from 'react'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardCheck,
+  Clock,
+  FileSignature,
+  History,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Stethoscope,
+  UserCheck,
+  X,
+  XCircle,
+} from 'lucide-react'
+import { supabase } from '@/lib/supabase'
+import {
+  AuditoriaEventoItem,
+  pendientesMedicosApi,
+  PedidoMedicoItem,
+  VistaPedidos,
+} from '@/lib/pendientesMedicosApi'
+import { useGlobalHceModal } from '@/context/GlobalHceModalContext'
+import { BandejaFirmaMedicaContent } from '@/components/prescripciones/BandejaFirmaMedicaDrawer'
+
+interface BandejaPendientesMedicosDrawerProps {
+  isOpen: boolean
+  initialTab?: 'pedidos' | 'firmas'
+  canVerPedidos: boolean
+  canVerFirmas: boolean
+  canCrear: boolean
+  canResolver: boolean
+  canReasignar: boolean
+  canVerTodos: boolean
+  onClose: () => void
+  onDataChanged: () => void
+}
+
+const ESTADO_BADGE: Record<string, string> = {
+  pendiente: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800',
+  observado: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800',
+  hecho: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800',
+  cancelado: 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+}
+
+const WA_BADGE: Record<string, string> = {
+  no_aplica: '',
+  pendiente: 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300',
+  enviado: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300',
+  fallido: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300',
+  simulado_test: 'bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/40 dark:text-violet-300',
+}
+
+export default function BandejaPendientesMedicosDrawer({
+  isOpen,
+  initialTab = 'pedidos',
+  canVerPedidos,
+  canVerFirmas,
+  canCrear,
+  canResolver,
+  canReasignar,
+  canVerTodos,
+  onClose,
+  onDataChanged,
+}: BandejaPendientesMedicosDrawerProps) {
+  const { openPatientHce } = useGlobalHceModal()
+
+  const [activeTab, setActiveTab] = useState<'pedidos' | 'firmas'>(initialTab)
+  const [vista, setVista] = useState<VistaPedidos>('mis_pendientes')
+  const [estadoFiltro, setEstadoFiltro] = useState('')
+  const [pacienteQ, setPacienteQ] = useState('')
+  const [soloDemorados, setSoloDemorados] = useState(false)
+
+  const [items, setItems] = useState<PedidoMedicoItem[]>([])
+  const [total, setTotal] = useState(0)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [actionId, setActionId] = useState<string | null>(null)
+
+  const [waChecked, setWaChecked] = useState<Record<string, boolean>>({})
+  const [motivoDialog, setMotivoDialog] = useState<{
+    id: string
+    accion: 'observado' | 'cancelado' | 'reenviar'
+    detalleActual: string
+  } | null>(null)
+  const [motivoText, setMotivoText] = useState('')
+  const [detalleCorregido, setDetalleCorregido] = useState('')
+
+  const [reasignarDialog, setReasignarDialog] = useState<{ id: string; medicoActualId: string } | null>(null)
+  const [nuevoMedicoId, setNuevoMedicoId] = useState('')
+  const [prestadores, setPrestadores] = useState<{ id: string; nombre_apellido: string }[]>([])
+
+  const [auditoriaOpenId, setAuditoriaOpenId] = useState<string | null>(null)
+  const [auditoriaItems, setAuditoriaItems] = useState<AuditoriaEventoItem[]>([])
+  const [loadingAuditoria, setLoadingAuditoria] = useState(false)
+
+  useEffect(() => {
+    if (!isOpen) return
+    if (initialTab === 'firmas' && canVerFirmas) {
+      setActiveTab('firmas')
+    } else if (canVerPedidos) {
+      setActiveTab('pedidos')
+    } else if (canVerFirmas) {
+      setActiveTab('firmas')
+    }
+  }, [isOpen, initialTab, canVerPedidos, canVerFirmas])
+
+  const cargarPedidos = useCallback(async () => {
+    if (!canVerPedidos) return
+    setLoading(true)
+    setError(null)
+    try {
+      const res = await pendientesMedicosApi.listarPedidos({
+        vista,
+        estado: estadoFiltro || undefined,
+        paciente_q: pacienteQ.trim() || undefined,
+        solo_demorados: soloDemorados,
+        limit: 50,
+        offset: 0,
+      })
+      setItems(res.items || [])
+      setTotal(res.total || 0)
+    } catch (err: any) {
+      setError(err?.message || 'Error al cargar pedidos médicos.')
+    } finally {
+      setLoading(false)
+    }
+  }, [canVerPedidos, vista, estadoFiltro, pacienteQ, soloDemorados])
+
+  useEffect(() => {
+    if (isOpen && activeTab === 'pedidos' && canVerPedidos) {
+      void cargarPedidos()
+    }
+  }, [isOpen, activeTab, canVerPedidos, cargarPedidos])
+
+  useEffect(() => {
+    if (!reasignarDialog) return
+    ;(supabase as any)
+      .from('prestadores')
+      .select('id, nombre_apellido')
+      .eq('activo', true)
+      .order('nombre_apellido', { ascending: true })
+      .then(({ data }: { data: any }) => {
+        setPrestadores((data || []) as { id: string; nombre_apellido: string }[])
+      })
+  }, [reasignarDialog])
+
+  const handleMarcarHecho = async (item: PedidoMedicoItem) => {
+    setActionId(item.id)
+    setError(null)
+    const enviarWa = Boolean(
+      item.tipo_permite_whatsapp && item.paciente_telefono && waChecked[item.id]
+    )
+    try {
+      await pendientesMedicosApi.actualizarEstado(item.id, {
+        estado: 'hecho',
+        enviar_whatsapp: enviarWa,
+      })
+      await cargarPedidos()
+      onDataChanged()
+    } catch (err: any) {
+      setError(err?.message || 'No se pudo completar el pedido.')
+    } finally {
+      setActionId(null)
+    }
+  }
+
+  const handleConfirmMotivoDialog = async () => {
+    if (!motivoDialog) return
+    setError(null)
+    if ((motivoDialog.accion === 'observado' || motivoDialog.accion === 'cancelado') && motivoText.trim().length < 3) {
+      setError('Ingresá un motivo de al menos 3 caracteres.')
+      return
+    }
+
+    setActionId(motivoDialog.id)
+    try {
+      await pendientesMedicosApi.actualizarEstado(motivoDialog.id, {
+        estado: motivoDialog.accion === 'reenviar' ? 'pendiente' : motivoDialog.accion,
+        motivo: motivoText.trim() || undefined,
+        detalle_corregido:
+          motivoDialog.accion === 'reenviar' ? detalleCorregido.trim() || undefined : undefined,
+      })
+      setMotivoDialog(null)
+      setMotivoText('')
+      setDetalleCorregido('')
+      await cargarPedidos()
+      onDataChanged()
+    } catch (err: any) {
+      setError(err?.message || 'Error actualizando estado del pedido.')
+    } finally {
+      setActionId(null)
+    }
+  }
+
+  const handleConfirmReasignar = async () => {
+    if (!reasignarDialog || !nuevoMedicoId) return
+    setActionId(reasignarDialog.id)
+    setError(null)
+    try {
+      await pendientesMedicosApi.reasignarPedido(reasignarDialog.id, {
+        medico_asignado_id: nuevoMedicoId,
+        motivo: motivoText.trim() || undefined,
+      })
+      setReasignarDialog(null)
+      setNuevoMedicoId('')
+      setMotivoText('')
+      await cargarPedidos()
+      onDataChanged()
+    } catch (err: any) {
+      setError(err?.message || 'Error al reasignar el pedido.')
+    } finally {
+      setActionId(null)
+    }
+  }
+
+  const handleReintentarWa = async (item: PedidoMedicoItem) => {
+    setActionId(item.id)
+    setError(null)
+    try {
+      await pendientesMedicosApi.reintentarWhatsapp(item.id)
+      await cargarPedidos()
+      onDataChanged()
+    } catch (err: any) {
+      setError(err?.message || 'No se pudo reintentar el envío de WhatsApp.')
+    } finally {
+      setActionId(null)
+    }
+  }
+
+  const toggleAuditoria = async (pedidoId: string) => {
+    if (auditoriaOpenId === pedidoId) {
+      setAuditoriaOpenId(null)
+      return
+    }
+    setAuditoriaOpenId(pedidoId)
+    setLoadingAuditoria(true)
+    try {
+      const res = await pendientesMedicosApi.getAuditoria(pedidoId)
+      setAuditoriaItems(res.items || [])
+    } catch {
+      setAuditoriaItems([])
+    } finally {
+      setLoadingAuditoria(false)
+    }
+  }
+
+  if (!isOpen) return null
+
+  return (
+    <>
+      <div className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-xs">
+        <div className="w-full max-w-2xl bg-[var(--card)] h-full border-l border-[var(--border)] shadow-2xl flex flex-col">
+          {/* Header + Tabs */}
+          <div className="px-5 pt-4 pb-0 border-b border-[var(--border)]">
+            <div className="flex items-center justify-between gap-3 pb-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-blue-600/10 text-blue-600 flex items-center justify-center shrink-0">
+                  <ClipboardCheck size={18} />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm font-bold text-[var(--foreground)] truncate">
+                    Pendientes Administrativos y Firmas
+                  </h2>
+                  <p className="text-[11px] text-[var(--secondary)] truncate">
+                    Gestión de pedidos médicos y firma electrónica Geclisa en un solo lugar
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-2 rounded-lg text-slate-400 hover:text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Cerrar bandeja"
+              >
+                <X size={17} />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1">
+              {canVerPedidos && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('pedidos')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold border-b-2 transition-colors ${
+                    activeTab === 'pedidos'
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-[var(--secondary)] hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  <ClipboardCheck size={14} />
+                  <span>Pedidos ({total})</span>
+                </button>
+              )}
+              {canVerFirmas && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('firmas')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold border-b-2 transition-colors ${
+                    activeTab === 'firmas'
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-[var(--secondary)] hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  <FileSignature size={14} />
+                  <span>Firmas Electrónicas</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Contenido */}
+          {activeTab === 'firmas' && canVerFirmas ? (
+            <div className="flex-1 flex flex-col min-h-0">
+              <BandejaFirmaMedicaContent
+                isOpen={isOpen && activeTab === 'firmas'}
+                onClose={onClose}
+                onPendingCountChange={() => onDataChanged()}
+              />
+            </div>
+          ) : (
+            <div className="flex-1 flex flex-col min-h-0">
+              {/* Filtros pedidos */}
+              <div className="px-5 py-3 border-b border-[var(--border)] bg-slate-50/70 dark:bg-slate-900/40 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => setVista('mis_pendientes')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                        vista === 'mis_pendientes'
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
+                      }`}
+                    >
+                      Mis Pendientes
+                    </button>
+                    {(canCrear || canVerTodos) && (
+                      <button
+                        type="button"
+                        onClick={() => setVista('observados')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                          vista === 'observados'
+                            ? 'bg-amber-500 text-white border-amber-500'
+                            : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
+                        }`}
+                      >
+                        Observados
+                      </button>
+                    )}
+                    {canVerTodos && (
+                      <button
+                        type="button"
+                        onClick={() => setVista('seguimiento_todos')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                          vista === 'seguimiento_todos'
+                            ? 'bg-slate-800 text-white border-slate-800 dark:bg-slate-200 dark:text-slate-900'
+                            : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
+                        }`}
+                      >
+                        Seguimiento
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void cargarPedidos()}
+                    disabled={loading}
+                    className="p-1.5 rounded-lg border border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]"
+                    title="Actualizar"
+                  >
+                    <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex-1 min-w-[160px]">
+                    <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={pacienteQ}
+                      onChange={(e) => setPacienteQ(e.target.value)}
+                      placeholder="Buscar paciente o DNI..."
+                      className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs"
+                    />
+                  </div>
+                  {vista === 'seguimiento_todos' && (
+                    <select
+                      value={estadoFiltro}
+                      onChange={(e) => setEstadoFiltro(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs"
+                    >
+                      <option value="">Todos los estados</option>
+                      <option value="pendiente">Pendiente</option>
+                      <option value="observado">Observado</option>
+                      <option value="hecho">Hecho</option>
+                      <option value="cancelado">Cancelado</option>
+                    </select>
+                  )}
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--secondary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={soloDemorados}
+                      onChange={(e) => setSoloDemorados(e.target.checked)}
+                      className="rounded"
+                    />
+                    Solo demorados
+                  </label>
+                </div>
+              </div>
+
+              {error && (
+                <div className="mx-5 mt-3 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                  {error}
+                </div>
+              )}
+
+              {/* Lista de pedidos */}
+              <div className="flex-1 overflow-y-auto p-5 space-y-3 panel-scroll">
+                {loading && items.length === 0 ? (
+                  <div className="flex items-center justify-center py-12 text-[var(--secondary)] text-xs gap-2">
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>Cargando pedidos...</span>
+                  </div>
+                ) : items.length === 0 ? (
+                  <div className="text-center py-12 text-xs text-[var(--secondary)]">
+                    No hay pedidos para mostrar con los filtros actuales.
+                  </div>
+                ) : (
+                  items.map((item) => {
+                    const busy = actionId === item.id
+                    const canWaReintentar =
+                      item.estado === 'hecho' &&
+                      (item.wa_estado === 'fallido' || item.wa_estado === 'pendiente') &&
+                      Boolean(item.wa_telefono_destino)
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => void openPatientHce(item.paciente_id, () => onDataChanged())}
+                                className="text-xs font-extrabold text-blue-600 hover:underline inline-flex items-center gap-1"
+                              >
+                                <Stethoscope size={13} />
+                                {item.paciente_nombre}
+                              </button>
+                              {item.paciente_dni && (
+                                <span className="text-[10px] text-[var(--secondary)]">
+                                  DNI {item.paciente_dni}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs font-semibold text-[var(--foreground)] mt-0.5">
+                              {item.tipo_nombre}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                            {item.es_demorado && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[10px] font-bold">
+                                <Clock size={10} />
+                                +{item.dias_demora}d
+                              </span>
+                            )}
+                            <span
+                              className={`px-2 py-0.5 rounded-full border text-[10px] font-bold uppercase ${
+                                ESTADO_BADGE[item.estado] || ''
+                              }`}
+                            >
+                              {item.estado}
+                            </span>
+                          </div>
+                        </div>
+
+                        <p className="text-xs text-[var(--foreground)] whitespace-pre-wrap">
+                          {item.detalle}
+                        </p>
+
+                        {item.motivo_observacion && item.estado === 'observado' && (
+                          <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
+                            <strong>Observación:</strong> {item.motivo_observacion}
+                          </div>
+                        )}
+
+                        {item.motivo_cancelacion && item.estado === 'cancelado' && (
+                          <div className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] text-[var(--secondary)]">
+                            <strong>Motivo cancelación:</strong> {item.motivo_cancelacion}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--secondary)] flex-wrap">
+                          <span>
+                            Médico: <strong className="text-[var(--foreground)]">{item.medico_nombre}</strong>
+                            {item.creado_por_nombre ? ` · Pedido por: ${item.creado_por_nombre}` : ''}
+                          </span>
+                          {item.wa_estado !== 'no_aplica' && (
+                            <span className={`px-2 py-0.5 rounded-full border font-semibold ${WA_BADGE[item.wa_estado] || ''}`}>
+                              WA: {item.wa_estado}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Acciones */}
+                        <div className="pt-2 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {item.estado === 'pendiente' && canResolver && (
+                              <>
+                                {item.tipo_permite_whatsapp && (
+                                  <label
+                                    className={`inline-flex items-center gap-1 text-[11px] mr-1 ${
+                                      item.paciente_telefono ? 'text-[var(--foreground)] cursor-pointer' : 'text-slate-400 cursor-not-allowed'
+                                    }`}
+                                    title={item.paciente_telefono ? 'Enviar aviso por WhatsApp al completar' : 'Paciente sin teléfono registrado'}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      disabled={!item.paciente_telefono}
+                                      checked={Boolean(waChecked[item.id] && item.paciente_telefono)}
+                                      onChange={(e) =>
+                                        setWaChecked((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                                      }
+                                      className="rounded"
+                                    />
+                                    <Send size={11} />
+                                    WA
+                                  </label>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleMarcarHecho(item)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold disabled:opacity-50"
+                                >
+                                  {busy ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                                  Hecho
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setMotivoDialog({ id: item.id, accion: 'observado', detalleActual: item.detalle })
+                                    setMotivoText('')
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold disabled:opacity-50"
+                                >
+                                  <AlertTriangle size={12} />
+                                  Observar
+                                </button>
+                              </>
+                            )}
+
+                            {item.estado === 'observado' && (canCrear || canVerTodos) && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setMotivoDialog({ id: item.id, accion: 'reenviar', detalleActual: item.detalle })
+                                  setDetalleCorregido(item.detalle)
+                                  setMotivoText('')
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold"
+                              >
+                                <RotateCcw size={12} />
+                                Corregir y reenviar
+                              </button>
+                            )}
+
+                            {(item.estado === 'pendiente' || item.estado === 'observado') && canReasignar && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setReasignarDialog({ id: item.id, medicoActualId: item.medico_asignado_id })
+                                  setNuevoMedicoId('')
+                                  setMotivoText('')
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border)] text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold"
+                              >
+                                <UserCheck size={12} />
+                                Reasignar
+                              </button>
+                            )}
+
+                            {(item.estado === 'pendiente' || item.estado === 'observado') && (canCrear || canResolver || canVerTodos) && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => {
+                                  setMotivoDialog({ id: item.id, accion: 'cancelado', detalleActual: item.detalle })
+                                  setMotivoText('')
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-semibold"
+                              >
+                                <XCircle size={12} />
+                                Cancelar
+                              </button>
+                            )}
+
+                            {canWaReintentar && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleReintentarWa(item)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-300 text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-semibold"
+                              >
+                                <Send size={11} />
+                                Reintentar WA
+                              </button>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => void toggleAuditoria(item.id)}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--secondary)] hover:text-[var(--foreground)]"
+                          >
+                            <History size={12} />
+                            Historial
+                          </button>
+                        </div>
+
+                        {auditoriaOpenId === item.id && (
+                          <div className="pt-2 border-t border-dashed border-[var(--border)] space-y-1">
+                            {loadingAuditoria ? (
+                              <div className="text-[11px] text-[var(--secondary)]">Cargando historial...</div>
+                            ) : auditoriaItems.length === 0 ? (
+                              <div className="text-[11px] text-[var(--secondary)]">Sin eventos registrados.</div>
+                            ) : (
+                              auditoriaItems.map((ev) => (
+                                <div key={ev.id} className="text-[10.5px] text-[var(--secondary)] flex items-start justify-between gap-2">
+                                  <span>
+                                    <strong className="text-[var(--foreground)]">{ev.evento}</strong>
+                                    {ev.estado_anterior && ev.estado_nuevo ? ` (${ev.estado_anterior} → ${ev.estado_nuevo})` : ''}
+                                    {ev.medico_nuevo_nombre && ev.evento === 'reasignado' ? ` → ${ev.medico_nuevo_nombre}` : ''}
+                                    {ev.actor_nombre ? ` · ${ev.actor_nombre}` : ''}
+                                    {ev.motivo ? ` — "${ev.motivo}"` : ''}
+                                  </span>
+                                  <span className="shrink-0">
+                                    {new Date(ev.created_at).toLocaleString('es-AR', {
+                                      day: '2-digit',
+                                      month: '2-digit',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Sub-modal motivo observar / cancelar / reenviar */}
+      {motivoDialog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 shadow-2xl">
+            <h3 className="text-sm font-bold text-[var(--foreground)]">
+              {motivoDialog.accion === 'observado'
+                ? 'Observar pedido (devolver a recepción)'
+                : motivoDialog.accion === 'cancelado'
+                ? 'Cancelar pedido'
+                : 'Corregir y reenviar pedido'}
+            </h3>
+            {motivoDialog.accion === 'reenviar' && (
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-[var(--foreground)]">Detalle corregido</label>
+                <textarea
+                  value={detalleCorregido}
+                  onChange={(e) => setDetalleCorregido(e.target.value)}
+                  rows={3}
+                  maxLength={1000}
+                  className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+                />
+              </div>
+            )}
+            <div className="space-y-1">
+              <label className="text-xs font-semibold text-[var(--foreground)]">
+                {motivoDialog.accion === 'reenviar' ? 'Nota breve (opcional)' : 'Motivo obligatorio (3–280 caracteres)'}
+              </label>
+              <textarea
+                value={motivoText}
+                onChange={(e) => setMotivoText(e.target.value)}
+                rows={2}
+                maxLength={280}
+                className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setMotivoDialog(null)}
+                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmMotivoDialog()}
+                className="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold"
+              >
+                Confirmar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-modal reasignar */}
+      {reasignarDialog && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 shadow-2xl">
+            <h3 className="text-sm font-bold text-[var(--foreground)]">Reasignar pedido a otro médico</h3>
+            <select
+              value={nuevoMedicoId}
+              onChange={(e) => setNuevoMedicoId(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+            >
+              <option value="">Seleccionar nuevo médico...</option>
+              {prestadores
+                .filter((p) => p.id !== reasignarDialog.medicoActualId)
+                .map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.nombre_apellido}
+                  </option>
+                ))}
+            </select>
+            <input
+              type="text"
+              value={motivoText}
+              onChange={(e) => setMotivoText(e.target.value)}
+              maxLength={280}
+              placeholder="Motivo opcional..."
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+            />
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setReasignarDialog(null)}
+                className="px-3 py-1.5 rounded-lg border border-[var(--border)] text-xs font-semibold"
+              >
+                Cerrar
+              </button>
+              <button
+                type="button"
+                disabled={!nuevoMedicoId}
+                onClick={() => void handleConfirmReasignar()}
+                className="px-3.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold disabled:opacity-50"
+              >
+                Reasignar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}

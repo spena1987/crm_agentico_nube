@@ -30,6 +30,9 @@ import {
   Compass,
   HelpCircle,
   ClipboardPlus,
+  ClipboardCheck,
+  FileSignature,
+  Stethoscope,
 } from 'lucide-react'
 
 // Mapa de iconos dinámicos
@@ -45,6 +48,9 @@ const ICON_MAP: Record<string, any> = {
   FileText,
   Users,
   ClipboardPlus,
+  ClipboardCheck,
+  FileSignature,
+  Stethoscope,
   ScrollText,
   Settings,
   HelpCircle,
