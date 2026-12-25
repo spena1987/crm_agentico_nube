@@ -49,8 +49,8 @@ export default function MisPacientesHeader({
   showGeclisaControls = true,
 }: MisPacientesHeaderProps) {
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+    <div className="w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
+      <div className="flex min-h-[40px] flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-teal-50 text-teal-700">
             <Stethoscope className="h-5 w-5" />

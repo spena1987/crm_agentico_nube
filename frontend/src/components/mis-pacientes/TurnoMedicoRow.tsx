@@ -133,6 +133,48 @@ export default function TurnoMedicoRow({
   const slotKey = String(turno.guid || turno.id || turno.turnoId || '')
   const requiresReceptionMsg = 'El paciente debe estar recepcionado (en espera con meId) para esta acción'
 
+  if (visual.isNonPatientSlot) {
+    const rawDetail = String(
+      turno.pacienteNombre ||
+        turno.nombreCompleto ||
+        turno.apellidoNombre ||
+        turno.paciente ||
+        turno.observaciones ||
+        ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+    const showDetail =
+      rawDetail.length > 0 && rawDetail.toLowerCase() !== visual.statusLabel.toLowerCase()
+
+    return (
+      <div
+        onClick={() => {
+          if (visual.statusClass === 'appointment-libre' && onSelectLibre && slotKey) {
+            onSelectLibre(slotKey)
+          }
+        }}
+        className={`${visual.className} mb-1 flex h-11 w-full items-center gap-3 rounded-lg px-3.5`}
+      >
+        <span className="inline-flex w-[60px] shrink-0 items-center justify-center rounded-lg bg-white/90 px-2 py-1 text-xs font-bold text-slate-900 shadow-xs">
+          {hora}
+        </span>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {visual.statusLabel && (
+            <span className="shrink-0 rounded-md bg-white/80 px-2 py-0.5 text-[11px] font-semibold text-slate-800">
+              {visual.statusLabel}
+            </span>
+          )}
+          {showDetail && (
+            <span className="truncate text-xs font-medium text-slate-800" title={rawDetail}>
+              {rawDetail}
+            </span>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
       onClick={() => {
@@ -142,16 +184,16 @@ export default function TurnoMedicoRow({
       }}
       onDoubleClick={() => {
         if (readOnly) return
-        if (!visual.isNonPatientSlot && !visual.hasInconsistencia && fichaId && !busy) {
+        if (!visual.hasInconsistencia && fichaId && !busy) {
           onDoubleClickAbrir(turno)
         }
       }}
       title={
-        !readOnly && !visual.isNonPatientSlot && fichaId
+        !readOnly && fichaId
           ? 'Doble clic para abrir Historia Clínica y marcar atendido'
           : undefined
       }
-      className={`${visual.className} mb-1 flex flex-col gap-2 rounded-lg px-3.5 py-2.5 lg:grid lg:h-[68px] lg:grid-cols-[68px_minmax(0,1fr)_auto] lg:items-center lg:gap-3`}
+      className={`${visual.className} mb-1 flex w-full flex-col gap-2 rounded-lg px-3.5 py-2.5 lg:grid lg:h-[68px] lg:grid-cols-[68px_minmax(0,1fr)_auto] lg:items-center lg:gap-3`}
     >
       <div className="flex items-center">
         <span className="inline-flex w-[60px] shrink-0 items-center justify-center rounded-lg bg-white/90 px-2 py-1 text-xs font-bold text-slate-900 shadow-xs">

@@ -931,7 +931,7 @@ export default function MisPacientesPage() {
 
   if (profileUnlinkedMsg && !canDilatacion && !canVerAgendaOtros) {
     return (
-      <div className="mx-auto max-w-2xl p-6">
+      <div className="mx-auto w-full max-w-2xl p-6">
         <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 space-y-3">
           <div className="flex items-center gap-2 text-amber-900 font-bold text-base">
             <AlertCircle className="h-5 w-5" />
@@ -957,7 +957,7 @@ export default function MisPacientesPage() {
   }
 
   return (
-    <div className="mx-auto max-w-7xl space-y-4 p-4 sm:p-6">
+    <div className="mx-auto w-full max-w-7xl space-y-4 p-4 sm:p-6">
       <MisPacientesHeader
         fecha={fecha}
         onFechaChange={setFecha}
@@ -974,7 +974,7 @@ export default function MisPacientesPage() {
         showGeclisaControls={hasPreId && activeTab === 'mi_agenda'}
       />
 
-      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs">
+      <div className="flex min-h-[46px] w-full flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs">
         {hasPreId && !profileUnlinkedMsg && (
           <button
             type="button"
