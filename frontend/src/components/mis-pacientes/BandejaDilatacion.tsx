@@ -16,7 +16,7 @@ interface BandejaDilatacionProps {
   records: TurnoDilatacionRecord[]
   loading: boolean
   nowMs: number
-  canMutate: boolean
+  canMutateRecord: (record: TurnoDilatacionRecord) => boolean
   onChangeEstado: (record: TurnoDilatacionRecord, estado: EstadoDilatacion | null) => Promise<void>
 }
 
@@ -24,7 +24,7 @@ export default function BandejaDilatacion({
   records,
   loading,
   nowMs,
-  canMutate,
+  canMutateRecord,
   onChangeEstado,
 }: BandejaDilatacionProps) {
   const [search, setSearch] = useState('')
@@ -182,7 +182,7 @@ export default function BandejaDilatacion({
                   </div>
                 </div>
 
-                {canMutate && (
+                {canMutateRecord(rec) && (
                   <div className="flex shrink-0 items-center gap-2">
                     <EstadoDilatacionPopover
                       dilatacion={rec}

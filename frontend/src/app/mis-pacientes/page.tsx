@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, Droplets, KeyRound, Loader2, RefreshCw, Stethoscope, Users } from 'lucide-react'
+import { AlertCircle, Droplets, KeyRound, Loader2, RefreshCw, Stethoscope, Users, X } from 'lucide-react'
 import ModalHistoriaClinica from '@/components/ModalHistoriaClinica'
 import ModalSesionGeclisa from '@/components/prescripciones/ModalSesionGeclisa'
 import BandejaDilatacion from '@/components/mis-pacientes/BandejaDilatacion'
@@ -28,11 +28,12 @@ import {
 import { prescripcionesApi, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
 
 function getTodayIso(): string {
-  const now = new Date()
-  const y = now.getFullYear()
-  const m = String(now.getMonth() + 1).padStart(2, '0')
-  const d = String(now.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date())
 }
 
 function addDaysIso(iso: string, delta: number): string {
@@ -112,6 +113,7 @@ interface SavedAgendaOtrosFilters {
   consultorio?: string
   servicio?: string
   preId?: number | ''
+  ocultarLibres?: boolean
 }
 
 function readAgendaOtrosFilters(): SavedAgendaOtrosFilters {
@@ -188,8 +190,14 @@ export default function MisPacientesPage() {
   const [selectedPreId, setSelectedPreId] = useState<number | ''>(
     () => initialAgendaOtros.preId ?? ''
   )
+  const [ocultarLibresOtros, setOcultarLibresOtros] = useState<boolean>(
+    () => initialAgendaOtros.ocultarLibres ?? true
+  )
   const [turnosOtros, setTurnosOtros] = useState<TurnoMisPacientes[]>([])
   const [loadingOtros, setLoadingOtros] = useState(false)
+  const otrosAbortRef = useRef<AbortController | null>(null)
+  const dilatacionAbortRef = useRef<AbortController | null>(null)
+  const markingAtendidoRef = useRef(false)
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -200,12 +208,13 @@ export default function MisPacientesPage() {
           consultorio: filtroOtrosConsultorio,
           servicio: filtroOtrosServicio,
           preId: selectedPreId,
+          ocultarLibres: ocultarLibresOtros,
         })
       )
     } catch {
       // Ignorar errores de cuota
     }
-  }, [filtroOtrosConsultorio, filtroOtrosServicio, selectedPreId])
+  }, [filtroOtrosConsultorio, filtroOtrosServicio, selectedPreId, ocultarLibresOtros])
 
   const [catalogosLoaded, setCatalogosLoaded] = useState(false)
   const [ubicaciones, setUbicaciones] = useState<{ id: number; label: string }[]>([])
@@ -260,9 +269,13 @@ export default function MisPacientesPage() {
   }, [])
 
   const loadDilataciones = useCallback(async (silent = false) => {
+    dilatacionAbortRef.current?.abort()
+    const controller = new AbortController()
+    dilatacionAbortRef.current = controller
     if (!silent) setLoadingDilatacion(true)
     try {
-      const items = await misPacientesApi.getDilataciones(fecha)
+      const items = await misPacientesApi.getDilataciones(fecha, controller.signal)
+      if (controller.signal.aborted) return
       setDilatacionMap((prev) => {
         const next = new Map<string, TurnoDilatacionRecord>()
         for (const it of items) {
@@ -282,11 +295,12 @@ export default function MisPacientesPage() {
         return next
       })
     } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return
       if (!silent) {
         setErrorMsg(err?.message || 'No se pudieron cargar los estados de dilatación.')
       }
     } finally {
-      if (!silent) setLoadingDilatacion(false)
+      if (!silent && !controller.signal.aborted) setLoadingDilatacion(false)
     }
   }, [fecha])
 
@@ -360,18 +374,27 @@ export default function MisPacientesPage() {
   }, [canVerAgendaOtros, activeTab, fecha, loadAgendaOtrosCatalogo])
 
   const loadTurnosOtros = useCallback(async () => {
+    otrosAbortRef.current?.abort()
     if (!canVerAgendaOtros || !selectedPreId) {
       setTurnosOtros([])
+      setLoadingOtros(false)
       return
     }
+    const controller = new AbortController()
+    otrosAbortRef.current = controller
+    setTurnosOtros([])
     setLoadingOtros(true)
     setErrorMsg(null)
     try {
-      const res = await misPacientesApi.getTurnosPorDiaResult({
-        fecha,
-        pre_id: Number(selectedPreId),
-        ocultar_turnos_libres: ocultarLibres,
-      })
+      const res = await misPacientesApi.getTurnosPorDiaResult(
+        {
+          fecha,
+          pre_id: Number(selectedPreId),
+          ocultar_turnos_libres: ocultarLibresOtros,
+        },
+        controller.signal
+      )
+      if (controller.signal.aborted) return
       const sorted = [...res.items].sort((a, b) =>
         String(a.hsIni || a.hora || a.horaTurno || '99:99').localeCompare(
           String(b.hsIni || b.hora || b.horaTurno || '99:99')
@@ -379,17 +402,36 @@ export default function MisPacientesPage() {
       )
       setTurnosOtros(sorted)
     } catch (err: any) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return
       setErrorMsg(err?.message || 'No se pudo cargar la agenda del prestador.')
     } finally {
-      setLoadingOtros(false)
+      if (!controller.signal.aborted) {
+        setLoadingOtros(false)
+      }
     }
-  }, [canVerAgendaOtros, selectedPreId, fecha, ocultarLibres])
+  }, [canVerAgendaOtros, selectedPreId, fecha, ocultarLibresOtros])
+
+  const selectedPreIdVisible = useMemo(() => {
+    if (!selectedPreId || !agendaOtrosCatalogo || agendaOtrosCatalogo.fecha !== fecha) return false
+    return agendaOtrosCatalogo.items.some((p) => {
+      if (p.geclisa_pre_id !== Number(selectedPreId)) return false
+      if (filtroOtrosConsultorio && !p.consultorios.includes(filtroOtrosConsultorio)) return false
+      if (filtroOtrosServicio && !p.servicios.includes(filtroOtrosServicio)) return false
+      return true
+    })
+  }, [selectedPreId, agendaOtrosCatalogo, fecha, filtroOtrosConsultorio, filtroOtrosServicio])
 
   useEffect(() => {
-    if (activeTab === 'agenda_otros' && selectedPreId) {
+    if (activeTab === 'agenda_otros' && selectedPreIdVisible) {
       loadTurnosOtros()
+    } else if (activeTab === 'agenda_otros') {
+      otrosAbortRef.current?.abort()
+      setTurnosOtros([])
     }
-  }, [activeTab, selectedPreId, loadTurnosOtros])
+    return () => {
+      otrosAbortRef.current?.abort()
+    }
+  }, [activeTab, selectedPreIdVisible, loadTurnosOtros])
 
   const handleChangeDilatacionFromTurno = async (
     turno: TurnoMisPacientes,
@@ -861,6 +903,9 @@ export default function MisPacientesPage() {
       return
     }
 
+    if (markingAtendidoRef.current) return
+    markingAtendidoRef.current = true
+    setActionBusy(true)
     try {
       await misPacientesApi.marcarAtendido(buildActionPayload(turno, fecha))
       setInfoMsg('Historia Clínica abierta y turno marcado como atendido en Geclisa.')
@@ -875,6 +920,9 @@ export default function MisPacientesPage() {
           err?.message || 'Se abrió la Historia Clínica, pero Geclisa rechazó marcar atendido.'
         )
       }
+    } finally {
+      markingAtendidoRef.current = false
+      setActionBusy(false)
     }
   }
 
@@ -923,17 +971,6 @@ export default function MisPacientesPage() {
     [agendaOtrosCatalogo, selectedPreId]
   )
 
-  useEffect(() => {
-    if (activeTab !== 'agenda_otros' || !agendaOtrosCatalogo || !selectedPreId) return
-    const stillVisible = prestadoresOtrosFiltrados.some(
-      (p) => p.geclisa_pre_id === Number(selectedPreId)
-    )
-    if (!stillVisible) {
-      setSelectedPreId('')
-      setTurnosOtros([])
-    }
-  }, [activeTab, agendaOtrosCatalogo, prestadoresOtrosFiltrados, selectedPreId])
-
   if (profileUnlinkedMsg && !canDilatacion && !canVerAgendaOtros) {
     return (
       <div className="mx-auto w-full max-w-2xl p-6">
@@ -977,13 +1014,26 @@ export default function MisPacientesPage() {
         onCambiarPrivacidad={handleCambiarPrivacidad}
         savingPrivacidad={savingPrivacidad}
         showGeclisaControls={hasPreId && activeTab === 'mi_agenda'}
+        subtitle={
+          activeTab === 'dilatacion'
+            ? canDilatacion || hasPreId
+              ? 'Bandeja compartida en tiempo real (Supabase)'
+              : 'Vista solo lectura de pacientes en dilatación'
+            : activeTab === 'agenda_otros'
+              ? 'Consulta multi-médico en modo solo lectura (acciones clínicas deshabilitadas)'
+              : 'Agenda ambulatoria Geclisa y acceso directo a Historia Clínica'
+        }
       />
 
       <div className="flex min-h-[46px] w-full flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs">
         {hasPreId && !profileUnlinkedMsg && (
           <button
             type="button"
-            onClick={() => setActiveTab('mi_agenda')}
+            onClick={() => {
+              setErrorMsg(null)
+              setInfoMsg(null)
+              setActiveTab('mi_agenda')
+            }}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
               activeTab === 'mi_agenda'
                 ? 'bg-teal-700 text-white'
@@ -996,7 +1046,11 @@ export default function MisPacientesPage() {
         )}
         <button
           type="button"
-          onClick={() => setActiveTab('dilatacion')}
+          onClick={() => {
+            setErrorMsg(null)
+            setInfoMsg(null)
+            setActiveTab('dilatacion')
+          }}
           className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
             activeTab === 'dilatacion'
               ? 'bg-teal-700 text-white'
@@ -1020,7 +1074,11 @@ export default function MisPacientesPage() {
         {canVerAgendaOtros && (
           <button
             type="button"
-            onClick={() => setActiveTab('agenda_otros')}
+            onClick={() => {
+              setErrorMsg(null)
+              setInfoMsg(null)
+              setActiveTab('agenda_otros')
+            }}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
               activeTab === 'agenda_otros'
                 ? 'bg-teal-700 text-white'
@@ -1075,15 +1133,33 @@ export default function MisPacientesPage() {
       )}
 
       {errorMsg && (
-        <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>{errorMsg}</span>
+        <div className="flex items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            aria-label="Cerrar mensaje de error"
+            className="rounded p-0.5 text-red-600 hover:bg-red-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
       {infoMsg && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs font-medium text-emerald-800">
-          {infoMsg}
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs font-medium text-emerald-800">
+          <span>{infoMsg}</span>
+          <button
+            type="button"
+            onClick={() => setInfoMsg(null)}
+            aria-label="Cerrar aviso"
+            className="rounded p-0.5 text-emerald-700 hover:bg-emerald-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -1092,7 +1168,9 @@ export default function MisPacientesPage() {
           records={dilatacionRecords}
           loading={loadingDilatacion}
           nowMs={nowMs}
-          canMutate={canDilatacion || hasPreId}
+          canMutateRecord={(rec) =>
+            canDilatacion || (hasPreId && rec.geclisa_pre_id === Number(profile?.geclisa_pre_id))
+          }
           onChangeEstado={handleChangeDilatacionFromBandeja}
         />
       )}
@@ -1148,6 +1226,16 @@ export default function MisPacientesPage() {
               ))}
             </select>
 
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={ocultarLibresOtros}
+                onChange={(e) => setOcultarLibresOtros(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              Ocultar libres
+            </label>
+
             {(filtroOtrosConsultorio || filtroOtrosServicio) && (
               <button
                 type="button"
@@ -1174,7 +1262,17 @@ export default function MisPacientesPage() {
               className="space-y-2 rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500"
             >
               <p>No hay prestadores con agenda vigente para la fecha y filtros seleccionados.</p>
-              {(filtroOtrosConsultorio || filtroOtrosServicio) && (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={ocultarLibresOtros}
+                onChange={(e) => setOcultarLibresOtros(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-teal-600 focus:ring-teal-500"
+              />
+              Ocultar libres
+            </label>
+
+            {(filtroOtrosConsultorio || filtroOtrosServicio) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1187,7 +1285,7 @@ export default function MisPacientesPage() {
                 </button>
               )}
             </div>
-          ) : !selectedPreId ? (
+          ) : !selectedPreId || !selectedPreIdVisible ? (
             <div
               key="otros-select-prompt"
               className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500"
@@ -1304,7 +1402,7 @@ export default function MisPacientesPage() {
                     onSelectLibre={setSelectedLibreKey}
                     busy={actionBusy}
                     dilatacion={dKey ? dilatacionMap.get(dKey) ?? null : null}
-                    canMutateDilatacion={true}
+                    canMutateDilatacion={canDilatacion || hasPreId}
                     onChangeDilatacion={(t, estado) => handleChangeDilatacionFromTurno(t, estado)}
                     onMarcarEnCurso={handleMarcarEnCurso}
                     onMarcarAtendido={handleMarcarAtendido}
@@ -1336,6 +1434,7 @@ export default function MisPacientesPage() {
         onClose={() => setDetalleTurno(null)}
         onAbrirHistoriaClinica={handleAbrirHistoriaClinica}
         onMarcarNoAtendido={handleMarcarNoAtendido}
+        readOnly={activeTab !== 'mi_agenda' || !hasPreId}
         canRevertNoAtendido={
           activeTab === 'mi_agenda' &&
           hasPreId &&

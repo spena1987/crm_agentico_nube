@@ -2,13 +2,16 @@
 
 import React, { useEffect, useState } from 'react'
 import { Calendar, Clock, FileText, Loader2, Phone, User, UserX, X } from 'lucide-react'
+import { useAuth } from '@/context/AuthContext'
 import {
   misPacientesApi,
   TurnoDetalleResponse,
   TurnoMisPacientes,
 } from '@/lib/misPacientesApi'
 
-const detalleCache = new Map<number, TurnoDetalleResponse>()
+const DETALLE_CACHE_TTL_MS = 5 * 60 * 1000
+const detalleCache = new Map<number, { userId: string; expiresAt: number; data: TurnoDetalleResponse }>()
+let lastDetalleCacheUserId: string | null = null
 
 function formatFechaOtorgado(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '—'
@@ -34,6 +37,7 @@ interface ModalDetalleTurnoProps {
   onAbrirHistoriaClinica: (turno: TurnoMisPacientes) => void
   onMarcarNoAtendido?: (turno: TurnoMisPacientes) => void
   canRevertNoAtendido?: boolean
+  readOnly?: boolean
   busy?: boolean
 }
 
@@ -43,11 +47,30 @@ export default function ModalDetalleTurno({
   onAbrirHistoriaClinica,
   onMarcarNoAtendido,
   canRevertNoAtendido = false,
+  readOnly = false,
   busy = false,
 }: ModalDetalleTurnoProps) {
+  const { user } = useAuth()
+  const currentUserId = user?.id || 'anon'
   const turnoIdRaw = turno ? Number(turno.turnoId ?? turno.turId ?? turno.id ?? 0) : 0
   const [detalle, setDetalle] = useState<TurnoDetalleResponse | null>(null)
   const [loadingDetalle, setLoadingDetalle] = useState(false)
+
+  useEffect(() => {
+    if (lastDetalleCacheUserId !== currentUserId) {
+      detalleCache.clear()
+      lastDetalleCacheUserId = currentUserId
+    }
+  }, [currentUserId])
+
+  useEffect(() => {
+    if (!turno) return
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [turno, onClose])
 
   useEffect(() => {
     if (!turno || turnoIdRaw <= 0) {
@@ -56,8 +79,8 @@ export default function ModalDetalleTurno({
       return
     }
     const cached = detalleCache.get(turnoIdRaw)
-    if (cached) {
-      setDetalle(cached)
+    if (cached && cached.userId === currentUserId && cached.expiresAt > Date.now()) {
+      setDetalle(cached.data)
       setLoadingDetalle(false)
       return
     }
@@ -69,7 +92,11 @@ export default function ModalDetalleTurno({
       .getTurnoDetalle(turnoIdRaw)
       .then((res) => {
         if (cancelled) return
-        detalleCache.set(turnoIdRaw, res)
+        detalleCache.set(turnoIdRaw, {
+          userId: currentUserId,
+          expiresAt: Date.now() + DETALLE_CACHE_TTL_MS,
+          data: res,
+        })
         setDetalle(res)
       })
       .catch(() => {
@@ -82,7 +109,7 @@ export default function ModalDetalleTurno({
     return () => {
       cancelled = true
     }
-  }, [turno, turnoIdRaw])
+  }, [turno, turnoIdRaw, currentUserId])
 
   if (!turno) return null
 
@@ -112,8 +139,14 @@ export default function ModalDetalleTurno({
   const fichaId = turno.fichaId ?? turno.ficId
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-xl">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs"
+    >
+      <div
+        onClick={(ev) => ev.stopPropagation()}
+        className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white shadow-xl"
+      >
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-teal-50 text-teal-700">
@@ -235,7 +268,7 @@ export default function ModalDetalleTurno({
           >
             Cerrar
           </button>
-          {fichaId && (
+          {!readOnly && fichaId && (
             <button
               type="button"
               onClick={() => {

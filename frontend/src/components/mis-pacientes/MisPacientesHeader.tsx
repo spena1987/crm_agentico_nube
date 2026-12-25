@@ -31,6 +31,7 @@ interface MisPacientesHeaderProps {
   onCambiarPrivacidad: (nivelId: number) => void
   savingPrivacidad: boolean
   showGeclisaControls?: boolean
+  subtitle?: string
 }
 
 export default function MisPacientesHeader({
@@ -47,6 +48,7 @@ export default function MisPacientesHeader({
   onCambiarPrivacidad,
   savingPrivacidad,
   showGeclisaControls = true,
+  subtitle = 'Agenda ambulatoria Geclisa y acceso directo a Historia Clínica',
 }: MisPacientesHeaderProps) {
   return (
     <div className="w-full rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
@@ -57,9 +59,7 @@ export default function MisPacientesHeader({
           </div>
           <div>
             <h1 className="text-lg font-bold text-slate-900">Mis Pacientes</h1>
-            <p className="text-xs text-slate-500">
-              Agenda ambulatoria Geclisa y acceso directo a Historia Clínica
-            </p>
+            <p className="text-xs text-slate-500">{subtitle}</p>
           </div>
         </div>
 
@@ -85,7 +85,9 @@ export default function MisPacientesHeader({
             <input
               type="date"
               value={fecha}
-              onChange={(e) => onFechaChange(e.target.value)}
+              onChange={(e) => {
+                if (e.target.value) onFechaChange(e.target.value)
+              }}
               className="bg-transparent px-2 py-1 text-xs font-semibold text-slate-800 focus:outline-none"
             />
             <button
