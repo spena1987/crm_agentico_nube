@@ -38,16 +38,50 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/mis-pacientes", tags=["Mis Pacientes"])
 
 _CATALOG_CACHE_TTL = 300.0
+_CRONO_CACHE_TTL = 900.0
 _TURNOS_CACHE_TTL = 60
 _SIGLAS_CACHE_TTL = 3600.0
 _SIGLAS_REDIS_KEY = "mp:obras_sociales_siglas"
 _PRESTADORES_REDIS_KEY = "mp:prestadores_activos"
+_PRESTADORES_CRONO_REDIS_KEY = "mp:prestadores_crono_map"
 _CLINIC_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 _catalog_cache_lock = threading.Lock()
+_crono_fetch_lock = threading.Lock()
 _servicios_cache: Dict[int, Tuple[float, Any]] = {}
 _static_catalogs_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
 _siglas_cache: Dict[str, Any] = {"expires_at": 0.0, "data": {}}
 _prestadores_cache: Dict[str, Any] = {"expires_at": 0.0, "data": []}
+_prestadores_crono_cache: Dict[str, Any] = {"expires_at": 0.0, "data": []}
+_cronogramas_fecha_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+
+_WEEKDAYS_ES = ("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
+
+
+def _normalize_person_name(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]+", " ", str(value or "").strip().upper()).strip()
+
+
+def _parse_dmy_date(raw: Any) -> Optional[datetime]:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(txt.split("T")[0], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _normalize_day_es(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    return (
+        s.replace("á", "a")
+        .replace("é", "e")
+        .replace("í", "i")
+        .replace("ó", "o")
+        .replace("ú", "u")
+    )
 
 
 def _clinic_today_iso() -> str:
@@ -1211,3 +1245,173 @@ def listar_prestadores_activos(
         _prestadores_cache["data"] = items
         _prestadores_cache["expires_at"] = time.time() + _CATALOG_CACHE_TTL
     return {"items": items}
+
+
+def _get_prestadores_crono_cached(token: str) -> List[Dict[str, Any]]:
+    now = time.time()
+    with _catalog_cache_lock:
+        if _prestadores_crono_cache["expires_at"] > now and _prestadores_crono_cache["data"]:
+            return _prestadores_crono_cache["data"]
+
+    redis_items = _redis_get_json(_PRESTADORES_CRONO_REDIS_KEY)
+    if isinstance(redis_items, list) and redis_items:
+        with _catalog_cache_lock:
+            _prestadores_crono_cache["data"] = redis_items
+            _prestadores_crono_cache["expires_at"] = time.time() + _CRONO_CACHE_TTL
+        return redis_items
+
+    with _crono_fetch_lock:
+        now = time.time()
+        with _catalog_cache_lock:
+            if _prestadores_crono_cache["expires_at"] > now and _prestadores_crono_cache["data"]:
+                return _prestadores_crono_cache["data"]
+        raw = geclisa_client.get_prestadores_cronogramas_vigentes(token_override=token)
+        items = raw if isinstance(raw, list) else []
+        if items:
+            _redis_set_json(_PRESTADORES_CRONO_REDIS_KEY, items, int(_CRONO_CACHE_TTL))
+            with _catalog_cache_lock:
+                _prestadores_crono_cache["data"] = items
+                _prestadores_crono_cache["expires_at"] = time.time() + _CRONO_CACHE_TTL
+        return items
+
+
+def _get_cronogramas_turnos_cached(fecha_key: str, token: str) -> List[Dict[str, Any]]:
+    now = time.time()
+    with _catalog_cache_lock:
+        entry = _cronogramas_fecha_cache.get(fecha_key)
+        if entry and entry[0] > now:
+            return entry[1]
+
+    redis_key = f"mp:cronogramas_vig:{fecha_key}"
+    redis_items = _redis_get_json(redis_key)
+    if isinstance(redis_items, list):
+        with _catalog_cache_lock:
+            _cronogramas_fecha_cache[fecha_key] = (time.time() + _CRONO_CACHE_TTL, redis_items)
+        return redis_items
+
+    with _crono_fetch_lock:
+        now = time.time()
+        with _catalog_cache_lock:
+            entry = _cronogramas_fecha_cache.get(fecha_key)
+            if entry and entry[0] > now:
+                return entry[1]
+        raw = geclisa_client.get_cronogramas_turnos(fecha_key, token_override=token)
+        items = raw if isinstance(raw, list) else []
+        if items:
+            _redis_set_json(redis_key, items, int(_CRONO_CACHE_TTL))
+            with _catalog_cache_lock:
+                _cronogramas_fecha_cache[fecha_key] = (time.time() + _CRONO_CACHE_TTL, items)
+        return items
+
+
+@router.get("/agenda-otros/prestadores")
+def listar_prestadores_con_agenda(
+    fecha: Optional[str] = Query(default=None),
+    actor: MisPacientesActorContext = Depends(_require_ver_agenda_otros),
+):
+    """
+    Devuelve unicamente los prestadores con horario/agenda vigente en la fecha seleccionada,
+    junto con sus servicios y consultorios/sedes. Usa 2 llamadas globales cacheadas 15 min
+    en RAM + Redis L2 (sin N+1 contra Geclisa).
+    """
+    fecha_key = (fecha or _clinic_today_iso()).split("T")[0]
+    try:
+        target_dt = datetime.strptime(fecha_key, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Formato de fecha inválido (esperado YYYY-MM-DD).")
+
+    target_day_norm = _normalize_day_es(_WEEKDAYS_ES[target_dt.weekday()])
+
+    try:
+        tech_token = geclisa_client._obtener_token()
+        crono_rows = _get_cronogramas_turnos_cached(fecha_key, tech_token)
+        prest_crono = _get_prestadores_crono_cached(tech_token)
+    except GeclisaBulkheadFull as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception as exc:
+        logger.error("mis_pacientes_agenda_otros_crono_error fecha=%s err=%s", fecha_key, exc)
+        raise HTTPException(status_code=502, detail="No se pudo obtener los cronogramas vigentes de Geclisa.")
+
+    by_mat: Dict[str, Tuple[int, str]] = {}
+    by_name: Dict[str, Tuple[int, str]] = {}
+    for p in prest_crono:
+        if not isinstance(p, dict) or not p.get("preId"):
+            continue
+        pid = int(p["preId"])
+        pnom = re.sub(r"\s+", " ", str(p.get("preNom") or f"Prestador #{pid}")).strip()
+        mat = str(p.get("preMatp") or "").strip()
+        if mat:
+            by_mat[mat] = (pid, pnom)
+        n_norm = _normalize_person_name(pnom)
+        if n_norm:
+            by_name[n_norm] = (pid, pnom)
+
+    grouped: Dict[int, Dict[str, Any]] = {}
+    all_servicios = set()
+    all_consultorios = set()
+
+    for row in crono_rows:
+        if not isinstance(row, dict):
+            continue
+        if _normalize_day_es(row.get("dia")) != target_day_norm:
+            continue
+        fec_ini = _parse_dmy_date(row.get("fecIni"))
+        fec_fin = _parse_dmy_date(row.get("fecFin"))
+        if fec_ini and target_dt < fec_ini:
+            continue
+        if fec_fin and target_dt > fec_fin:
+            continue
+
+        mat_str = str(row.get("matricula") or "").strip()
+        p_raw_name = re.sub(r"\s+", " ", str(row.get("prestador") or "")).strip()
+        match = by_mat.get(mat_str) if mat_str else None
+        if not match and p_raw_name:
+            match = by_name.get(_normalize_person_name(p_raw_name))
+        if not match:
+            continue
+
+        pre_id, pre_nombre = match
+        serv = re.sub(r"\s+", " ", str(row.get("servicio") or "")).strip()
+        cons = re.sub(r"\s+", " ", str(row.get("consultorio") or "")).strip()
+        hs_ini = str(row.get("hsIni") or "").strip()
+        hs_fin = str(row.get("hsFin") or "").strip()
+        horario = f"{hs_ini}-{hs_fin}" if hs_ini and hs_fin else hs_ini
+
+        entry = grouped.setdefault(
+            pre_id,
+            {
+                "geclisa_pre_id": pre_id,
+                "nombre": pre_nombre,
+                "servicios": set(),
+                "consultorios": set(),
+                "horarios": set(),
+            },
+        )
+        if serv:
+            entry["servicios"].add(serv)
+            all_servicios.add(serv)
+        if cons:
+            entry["consultorios"].add(cons)
+            all_consultorios.add(cons)
+        if horario:
+            entry["horarios"].add(horario)
+
+    items = [
+        {
+            "geclisa_pre_id": v["geclisa_pre_id"],
+            "nombre": v["nombre"],
+            "servicios": sorted(v["servicios"]),
+            "consultorios": sorted(v["consultorios"]),
+            "horarios": sorted(v["horarios"]),
+        }
+        for v in grouped.values()
+    ]
+    items.sort(key=lambda x: x["nombre"])
+
+    return {
+        "fecha": fecha_key,
+        "dia": _WEEKDAYS_ES[target_dt.weekday()],
+        "items": items,
+        "servicios": sorted(all_servicios),
+        "consultorios": sorted(all_consultorios),
+    }

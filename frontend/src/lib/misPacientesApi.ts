@@ -138,6 +138,22 @@ export interface PrestadorSelectorItem {
   nombre: string
 }
 
+export interface AgendaOtrosPrestadorItem {
+  geclisa_pre_id: number
+  nombre: string
+  servicios: string[]
+  consultorios: string[]
+  horarios: string[]
+}
+
+export interface AgendaOtrosCatalogoResponse {
+  fecha: string
+  dia: string
+  items: AgendaOtrosPrestadorItem[]
+  servicios: string[]
+  consultorios: string[]
+}
+
 export interface TurnoEstadoActionPayload {
   turno_id?: number
   me_id?: number | null
@@ -254,6 +270,14 @@ export const misPacientesApi = {
     const res = await apiFetch('/api/mis-pacientes/prestadores', { timeoutMs: 15000 })
     const data = await handleMisPacientesResponse<{ items?: PrestadorSelectorItem[] }>(res)
     return Array.isArray(data?.items) ? data.items : []
+  },
+
+  async getAgendaOtrosPrestadores(fecha: string): Promise<AgendaOtrosCatalogoResponse> {
+    const qs = new URLSearchParams({ fecha })
+    const res = await apiFetch(`/api/mis-pacientes/agenda-otros/prestadores?${qs.toString()}`, {
+      timeoutMs: 20000,
+    })
+    return handleMisPacientesResponse<AgendaOtrosCatalogoResponse>(res)
   },
 
   async getPacienteEnCurso(): Promise<any> {

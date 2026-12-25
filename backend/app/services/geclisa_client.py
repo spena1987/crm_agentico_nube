@@ -3153,6 +3153,15 @@ class GeclisaClient:
             "GET", "/api/mis-pacientes/prestadores-cronogramas-vigentes", token_override
         )
 
+    def get_cronogramas_turnos(self, vigencia_al: str, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/Cronogramas/cronogramas-turnos",
+            token_override,
+            json_body={"vigenciaAl": vigencia_al, "servicios": []},
+            allow_retry=False,
+        )
+
     def get_niveles_privacidad(self, token_override: str) -> Any:
         return self._request_with_physician_token("GET", "/api/Taxonomy/niveles-privacidad", token_override)
 

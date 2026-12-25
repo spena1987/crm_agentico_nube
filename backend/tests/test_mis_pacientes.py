@@ -551,5 +551,80 @@ def test_atendido_autoclear_matches_turno_and_me_id_and_is_best_effort():
     assert resp_fail.status_code == 200
 
 
+def test_agenda_otros_prestadores_filtra_por_dia_y_vigencia():
+    import app.routers.mis_pacientes_router as mpr
+
+    app = _build_test_app()
+    client = TestClient(app)
+    actor = _make_actor([("mis-pacientes", "ver_agenda_otros")])
+    mpr._cronogramas_fecha_cache.clear()
+    mpr._prestadores_crono_cache["data"] = []
+    mpr._prestadores_crono_cache["expires_at"] = 0.0
+
+    crono_rows = [
+        {
+            "croId": 1,
+            "matricula": 7330,
+            "prestador": "MAURO SILVANA",
+            "servicio": "CONSULTAS",
+            "consultorio": "MENDOZA",
+            "dia": "Martes",
+            "hsIni": "09:00",
+            "hsFin": "13:00",
+            "fecIni": "01/01/2025",
+            "fecFin": "31/12/2999",
+        },
+        {
+            "croId": 2,
+            "matricula": 16,
+            "prestador": "SOTO BALDEON LUIS",
+            "servicio": "ESTUDIOS VARIOS",
+            "consultorio": "LUJAN DE CUYO",
+            "dia": "Sábado",
+            "hsIni": "09:00",
+            "hsFin": "12:00",
+            "fecIni": "01/01/2025",
+            "fecFin": "31/12/2999",
+        },
+        {
+            "croId": 3,
+            "matricula": 9999,
+            "prestador": "VENCIDO TEST",
+            "servicio": "CONSULTAS",
+            "consultorio": "MENDOZA",
+            "dia": "Martes",
+            "hsIni": "10:00",
+            "hsFin": "12:00",
+            "fecIni": "01/01/2020",
+            "fecFin": "01/01/2021",
+        },
+    ]
+    prest_crono = [
+        {"preId": 928, "preNom": "MAURO, SILVANA", "preMatp": "7330"},
+        {"preId": 1001, "preNom": "SOTO BALDEON, LUIS", "preMatp": "16"},
+    ]
+
+    with patch("app.routers.mis_pacientes_router.resolve_authenticated_rbac_actor", return_value=actor), \
+         patch("app.routers.mis_pacientes_router.geclisa_client._obtener_token", return_value="tech-tok"), \
+         patch("app.routers.mis_pacientes_router._redis_get_json", return_value=None), \
+         patch("app.routers.mis_pacientes_router._redis_set_json"), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_cronogramas_turnos", return_value=crono_rows), \
+         patch("app.routers.mis_pacientes_router.geclisa_client.get_prestadores_cronogramas_vigentes", return_value=prest_crono):
+        resp = client.get("/api/mis-pacientes/agenda-otros/prestadores?fecha=2026-12-29")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["dia"] == "Martes"
+    assert len(body["items"]) == 1
+    assert body["items"][0]["geclisa_pre_id"] == 928
+    assert body["items"][0]["servicios"] == ["CONSULTAS"]
+    assert body["items"][0]["consultorios"] == ["MENDOZA"]
+    assert body["servicios"] == ["CONSULTAS"]
+    assert body["consultorios"] == ["MENDOZA"]
+    mpr._cronogramas_fecha_cache.clear()
+    mpr._prestadores_crono_cache["data"] = []
+    mpr._prestadores_crono_cache["expires_at"] = 0.0
+
+
 
 

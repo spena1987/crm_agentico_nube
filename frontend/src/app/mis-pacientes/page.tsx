@@ -16,11 +16,11 @@ import { usePermissions } from '@/hooks/usePermissions'
 import { apiFetch } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
 import {
+  AgendaOtrosCatalogoResponse,
   EstadoDilatacion,
   GeclisaDegradedError,
   GeclisaSessionError,
   misPacientesApi,
-  PrestadorSelectorItem,
   ProfileUnlinkedError,
   TurnoDilatacionRecord,
   TurnoMisPacientes,
@@ -106,6 +106,23 @@ function getTurnoKey(turno: TurnoMisPacientes, idx: number): string {
 }
 
 const SESSION_FILTERS_KEY = 'filtrosGuardadosMisPacientes'
+const AGENDA_OTROS_LOCAL_KEY = 'agendaOtrosFiltrosMisPacientes'
+
+interface SavedAgendaOtrosFilters {
+  consultorio?: string
+  servicio?: string
+  preId?: number | ''
+}
+
+function readAgendaOtrosFilters(): SavedAgendaOtrosFilters {
+  if (typeof window === 'undefined') return {}
+  try {
+    const raw = window.localStorage.getItem(AGENDA_OTROS_LOCAL_KEY)
+    return raw ? (JSON.parse(raw) as SavedAgendaOtrosFilters) : {}
+  } catch {
+    return {}
+  }
+}
 
 interface SavedSessionFilters {
   fecha?: string
@@ -158,10 +175,37 @@ export default function MisPacientesPage() {
   const [dilatacionMap, setDilatacionMap] = useState<Map<string, TurnoDilatacionRecord>>(() => new Map())
   const [loadingDilatacion, setLoadingDilatacion] = useState(false)
 
-  const [prestadoresList, setPrestadoresList] = useState<PrestadorSelectorItem[]>([])
-  const [selectedPreId, setSelectedPreId] = useState<number | ''>('')
+  const initialAgendaOtros = useMemo(() => readAgendaOtrosFilters(), [])
+  const agendaOtrosCacheRef = useRef<Record<string, AgendaOtrosCatalogoResponse>>({})
+  const [agendaOtrosCatalogo, setAgendaOtrosCatalogo] = useState<AgendaOtrosCatalogoResponse | null>(null)
+  const [loadingAgendaOtrosCat, setLoadingAgendaOtrosCat] = useState(false)
+  const [filtroOtrosConsultorio, setFiltroOtrosConsultorio] = useState<string>(
+    () => initialAgendaOtros.consultorio ?? ''
+  )
+  const [filtroOtrosServicio, setFiltroOtrosServicio] = useState<string>(
+    () => initialAgendaOtros.servicio ?? ''
+  )
+  const [selectedPreId, setSelectedPreId] = useState<number | ''>(
+    () => initialAgendaOtros.preId ?? ''
+  )
   const [turnosOtros, setTurnosOtros] = useState<TurnoMisPacientes[]>([])
   const [loadingOtros, setLoadingOtros] = useState(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    try {
+      window.localStorage.setItem(
+        AGENDA_OTROS_LOCAL_KEY,
+        JSON.stringify({
+          consultorio: filtroOtrosConsultorio,
+          servicio: filtroOtrosServicio,
+          preId: selectedPreId,
+        })
+      )
+    } catch {
+      // Ignorar errores de cuota
+    }
+  }, [filtroOtrosConsultorio, filtroOtrosServicio, selectedPreId])
 
   const [catalogosLoaded, setCatalogosLoaded] = useState(false)
   const [ubicaciones, setUbicaciones] = useState<{ id: number; label: string }[]>([])
@@ -287,16 +331,33 @@ export default function MisPacientesPage() {
     }
   }, [fecha, loadDilataciones])
 
-  // Cargar selector de prestadores cuando se habilita Agenda por medico
+  // Cargar catalogo de prestadores con agenda vigente para la fecha seleccionada (cacheado en RAM + Redis L2)
+  const loadAgendaOtrosCatalogo = useCallback(
+    async (forceRefresh = false) => {
+      if (!canVerAgendaOtros) return
+      const cached = !forceRefresh ? agendaOtrosCacheRef.current[fecha] : undefined
+      if (cached) {
+        setAgendaOtrosCatalogo(cached)
+        return
+      }
+      setLoadingAgendaOtrosCat(true)
+      try {
+        const res = await misPacientesApi.getAgendaOtrosPrestadores(fecha)
+        agendaOtrosCacheRef.current[fecha] = res
+        setAgendaOtrosCatalogo(res)
+      } catch (err: any) {
+        setErrorMsg(err?.message || 'No se pudieron cargar los prestadores con agenda.')
+      } finally {
+        setLoadingAgendaOtrosCat(false)
+      }
+    },
+    [canVerAgendaOtros, fecha]
+  )
+
   useEffect(() => {
-    if (!canVerAgendaOtros || activeTab !== 'agenda_otros' || prestadoresList.length > 0) return
-    misPacientesApi
-      .getPrestadores()
-      .then((items) => setPrestadoresList(items))
-      .catch((err: any) => {
-        setErrorMsg(err?.message || 'No se pudieron cargar los prestadores.')
-      })
-  }, [canVerAgendaOtros, activeTab, prestadoresList.length])
+    if (!canVerAgendaOtros || activeTab !== 'agenda_otros') return
+    loadAgendaOtrosCatalogo(false)
+  }, [canVerAgendaOtros, activeTab, fecha, loadAgendaOtrosCatalogo])
 
   const loadTurnosOtros = useCallback(async () => {
     if (!canVerAgendaOtros || !selectedPreId) {
@@ -547,10 +608,10 @@ export default function MisPacientesPage() {
   }, [loadCatalogos, loadTurnos])
 
   useEffect(() => {
-    if (permsLoading || !hasPreId) return
+    if (permsLoading || !hasPreId || activeTab !== 'mi_agenda') return
     checkSesionEstado()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [permsLoading, hasPreId])
+  }, [permsLoading, hasPreId, activeTab])
 
   useEffect(() => {
     if (sesionEstado?.activa && !profileUnlinkedMsg) {
@@ -841,10 +902,32 @@ export default function MisPacientesPage() {
   }, [turnos, searchText, ocultarAtendidosNoRecep, soloSinDiagnostico])
 
   const dilatacionRecords = useMemo(() => Array.from(dilatacionMap.values()), [dilatacionMap])
+  const prestadoresOtrosFiltrados = useMemo(() => {
+    const items = agendaOtrosCatalogo?.items || []
+    return items.filter((p) => {
+      if (filtroOtrosConsultorio && !p.consultorios.includes(filtroOtrosConsultorio)) return false
+      if (filtroOtrosServicio && !p.servicios.includes(filtroOtrosServicio)) return false
+      return true
+    })
+  }, [agendaOtrosCatalogo, filtroOtrosConsultorio, filtroOtrosServicio])
   const selectedPrestadorNombre = useMemo(
-    () => prestadoresList.find((p) => p.geclisa_pre_id === Number(selectedPreId))?.nombre,
-    [prestadoresList, selectedPreId]
+    () =>
+      (agendaOtrosCatalogo?.items || []).find(
+        (p) => p.geclisa_pre_id === Number(selectedPreId)
+      )?.nombre,
+    [agendaOtrosCatalogo, selectedPreId]
   )
+
+  useEffect(() => {
+    if (activeTab !== 'agenda_otros' || !agendaOtrosCatalogo || !selectedPreId) return
+    const stillVisible = prestadoresOtrosFiltrados.some(
+      (p) => p.geclisa_pre_id === Number(selectedPreId)
+    )
+    if (!stillVisible) {
+      setSelectedPreId('')
+      setTurnosOtros([])
+    }
+  }, [activeTab, agendaOtrosCatalogo, prestadoresOtrosFiltrados, selectedPreId])
 
   if (profileUnlinkedMsg && !canDilatacion && !canVerAgendaOtros) {
     return (
@@ -867,8 +950,9 @@ export default function MisPacientesPage() {
     loadDilataciones(false)
     if (activeTab === 'mi_agenda' && hasPreId && !profileUnlinkedMsg) {
       loadDatosYTurnos()
-    } else if (activeTab === 'agenda_otros' && selectedPreId) {
-      loadTurnosOtros()
+    } else if (activeTab === 'agenda_otros') {
+      loadAgendaOtrosCatalogo(true)
+      if (selectedPreId) loadTurnosOtros()
     }
   }
 
@@ -1010,26 +1094,92 @@ export default function MisPacientesPage() {
 
       {activeTab === 'agenda_otros' && canVerAgendaOtros && (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3">
-            <label className="text-xs font-semibold text-slate-600">Prestador:</label>
+          <div className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-slate-200 bg-white p-3">
             <select
-              value={selectedPreId}
-              onChange={(e) => setSelectedPreId(e.target.value ? Number(e.target.value) : '')}
-              className="min-w-[240px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 focus:border-teal-500 focus:outline-none"
+              value={filtroOtrosConsultorio}
+              onChange={(e) => setFiltroOtrosConsultorio(e.target.value)}
+              aria-label="Filtrar por sede o consultorio"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-teal-500 focus:outline-none"
             >
-              <option value="">Seleccionar médico...</option>
-              {prestadoresList.map((p) => (
-                <option key={p.geclisa_pre_id} value={p.geclisa_pre_id}>
-                  {p.nombre}
+              <option value="">Todas las sedes / consultorios</option>
+              {(agendaOtrosCatalogo?.consultorios || []).map((c) => (
+                <option key={c} value={c}>
+                  {c}
                 </option>
               ))}
             </select>
+
+            <select
+              value={filtroOtrosServicio}
+              onChange={(e) => setFiltroOtrosServicio(e.target.value)}
+              aria-label="Filtrar por servicio"
+              className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 focus:border-teal-500 focus:outline-none"
+            >
+              <option value="">Todos los servicios</option>
+              {(agendaOtrosCatalogo?.servicios || []).map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={selectedPreId}
+              disabled={loadingAgendaOtrosCat}
+              onChange={(e) => setSelectedPreId(e.target.value ? Number(e.target.value) : '')}
+              aria-label="Seleccionar médico con agenda"
+              className="min-w-[240px] flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 focus:border-teal-500 focus:outline-none disabled:opacity-60"
+            >
+              <option value="">
+                {loadingAgendaOtrosCat
+                  ? 'Cargando médicos con agenda...'
+                  : `Seleccionar médico (${prestadoresOtrosFiltrados.length})...`}
+              </option>
+              {prestadoresOtrosFiltrados.map((p) => (
+                <option key={p.geclisa_pre_id} value={p.geclisa_pre_id}>
+                  {p.nombre}
+                  {p.horarios.length > 0 ? ` (${p.horarios.join(', ')})` : ''}
+                </option>
+              ))}
+            </select>
+
+            {(filtroOtrosConsultorio || filtroOtrosServicio) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFiltroOtrosConsultorio('')
+                  setFiltroOtrosServicio('')
+                }}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
+              >
+                Limpiar filtros
+              </button>
+            )}
+
             <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
-              Modo solo lectura (acciones clínicas deshabilitadas)
+              Solo lectura {agendaOtrosCatalogo?.dia ? `• ${agendaOtrosCatalogo.dia}` : ''}
             </span>
           </div>
 
-          {!selectedPreId ? (
+          {!loadingAgendaOtrosCat &&
+          agendaOtrosCatalogo &&
+          prestadoresOtrosFiltrados.length === 0 ? (
+            <div className="space-y-2 rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+              <p>No hay prestadores con agenda vigente para la fecha y filtros seleccionados.</p>
+              {(filtroOtrosConsultorio || filtroOtrosServicio) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFiltroOtrosConsultorio('')
+                    setFiltroOtrosServicio('')
+                  }}
+                  className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Limpiar filtros
+                </button>
+              )}
+            </div>
+          ) : !selectedPreId ? (
             <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
               Seleccioná un médico para consultar su agenda del día.
             </div>
