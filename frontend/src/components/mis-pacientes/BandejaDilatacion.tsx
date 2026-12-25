@@ -134,17 +134,23 @@ export default function BandejaDilatacion({
       </div>
 
       {loading ? (
-        <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+        <div
+          key="dilatacion-loading"
+          className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500"
+        >
           <Loader2 className="mr-2 h-4 w-4 animate-spin text-teal-600" />
           Cargando pacientes en dilatación...
         </div>
       ) : filtrados.length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+        <div
+          key="dilatacion-empty"
+          className="flex flex-col items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500"
+        >
           <Droplets className="h-6 w-6 text-slate-300" />
           <span>No hay pacientes en dilatación para la fecha seleccionada.</span>
         </div>
       ) : (
-        <div className="space-y-1.5">
+        <div key="dilatacion-list" className="flex w-full flex-col gap-1.5">
           {filtrados.map((rec) => {
             const badge = formatDilatacionBadge(rec, nowMs)
             return (

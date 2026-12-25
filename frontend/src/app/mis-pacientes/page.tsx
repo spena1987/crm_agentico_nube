@@ -372,7 +372,12 @@ export default function MisPacientesPage() {
         pre_id: Number(selectedPreId),
         ocultar_turnos_libres: ocultarLibres,
       })
-      setTurnosOtros(res.items)
+      const sorted = [...res.items].sort((a, b) =>
+        String(a.hsIni || a.hora || a.horaTurno || '99:99').localeCompare(
+          String(b.hsIni || b.hora || b.horaTurno || '99:99')
+        )
+      )
+      setTurnosOtros(sorted)
     } catch (err: any) {
       setErrorMsg(err?.message || 'No se pudo cargar la agenda del prestador.')
     } finally {
@@ -1164,7 +1169,10 @@ export default function MisPacientesPage() {
           {!loadingAgendaOtrosCat &&
           agendaOtrosCatalogo &&
           prestadoresOtrosFiltrados.length === 0 ? (
-            <div className="space-y-2 rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+            <div
+              key="otros-no-prestadores"
+              className="space-y-2 rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500"
+            >
               <p>No hay prestadores con agenda vigente para la fecha y filtros seleccionados.</p>
               {(filtroOtrosConsultorio || filtroOtrosServicio) && (
                 <button
@@ -1180,20 +1188,29 @@ export default function MisPacientesPage() {
               )}
             </div>
           ) : !selectedPreId ? (
-            <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+            <div
+              key="otros-select-prompt"
+              className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500"
+            >
               Seleccioná un médico para consultar su agenda del día.
             </div>
           ) : loadingOtros ? (
-            <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+            <div
+              key="otros-loading"
+              className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500"
+            >
               <Loader2 className="mr-2 h-4 w-4 animate-spin text-teal-600" />
               Cargando agenda...
             </div>
           ) : turnosOtros.length === 0 ? (
-            <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+            <div
+              key="otros-empty"
+              className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500"
+            >
               No hay turnos para este médico en la fecha seleccionada.
             </div>
           ) : (
-            <div className="space-y-2">
+            <div key="otros-list" className="flex w-full flex-col gap-1.5">
               {turnosOtros.map((turno, idx) => {
                 const key = getTurnoKey(turno, idx)
                 const dKey = buildDilatacionSlotKey(turno)
@@ -1258,14 +1275,20 @@ export default function MisPacientesPage() {
             busy={actionBusy}
           />
 
-          <div className="space-y-2">
+          <div className="flex w-full flex-col gap-1.5">
             {loading ? (
-              <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+              <div
+                key="mi-agenda-loading"
+                className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500"
+              >
                 <Loader2 className="mr-2 h-4 w-4 animate-spin text-teal-600" />
                 Cargando turnos desde Geclisa...
               </div>
             ) : turnosFiltrados.length === 0 ? (
-              <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+              <div
+                key="mi-agenda-empty"
+                className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500"
+              >
                 No hay turnos para la fecha y filtros seleccionados.
               </div>
             ) : (
