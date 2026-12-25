@@ -140,7 +140,7 @@ def is_phone_allowed_in_env(norm_phone: str) -> bool:
     - En cualquier otro entorno (staging/development/unset): solo permite números
       presentes en WHATSAPP_TEST_ALLOWLIST (si está vacía o ausente, bloquea todo).
     """
-    app_env = (os.getenv("APP_ENV") or "").strip().lower()
+    app_env = (os.getenv("APP_ENV") or os.getenv("RAILWAY_ENVIRONMENT_NAME") or "").strip().lower()
     if app_env == "production":
         return True
 

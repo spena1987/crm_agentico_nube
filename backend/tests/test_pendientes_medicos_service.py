@@ -127,6 +127,7 @@ def test_calcular_aging_ar_mismo_dia_y_dia_anterior():
 
 def test_is_phone_allowed_fail_closed(monkeypatch):
     monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.delenv("RAILWAY_ENVIRONMENT_NAME", raising=False)
     monkeypatch.delenv("WHATSAPP_TEST_ALLOWLIST", raising=False)
     assert svc.is_phone_allowed_in_env("5492615551234") is False
 
@@ -137,6 +138,13 @@ def test_is_phone_allowed_fail_closed(monkeypatch):
 
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.delenv("WHATSAPP_TEST_ALLOWLIST", raising=False)
+    assert svc.is_phone_allowed_in_env("5492619999999") is True
+
+    monkeypatch.delenv("APP_ENV", raising=False)
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "rama_pruebas")
+    assert svc.is_phone_allowed_in_env("5492619999999") is False
+
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_NAME", "production")
     assert svc.is_phone_allowed_in_env("5492619999999") is True
 
 
