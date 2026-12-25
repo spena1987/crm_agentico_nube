@@ -36,6 +36,7 @@ interface BandejaPendientesMedicosDrawerProps {
   canResolver: boolean
   canReasignar: boolean
   canVerTodos: boolean
+  pendientesMedicosCount?: number
   onClose: () => void
   onDataChanged: () => void
 }
@@ -64,6 +65,7 @@ export default function BandejaPendientesMedicosDrawer({
   canResolver,
   canReasignar,
   canVerTodos,
+  pendientesMedicosCount = 0,
   onClose,
   onDataChanged,
 }: BandejaPendientesMedicosDrawerProps) {
@@ -107,7 +109,15 @@ export default function BandejaPendientesMedicosDrawer({
     } else if (canVerFirmas) {
       setActiveTab('firmas')
     }
-  }, [isOpen, initialTab, canVerPedidos, canVerFirmas])
+
+    if (canVerTodos && (!canResolver || pendientesMedicosCount === 0)) {
+      setVista('seguimiento_todos')
+    } else if (!canResolver && canCrear) {
+      setVista('observados')
+    } else {
+      setVista('mis_pendientes')
+    }
+  }, [isOpen, initialTab, canVerPedidos, canVerFirmas, canVerTodos, canResolver, canCrear, pendientesMedicosCount])
 
   const cargarPedidos = useCallback(async () => {
     if (!canVerPedidos) return

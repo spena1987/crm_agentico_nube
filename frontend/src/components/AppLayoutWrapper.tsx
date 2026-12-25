@@ -84,6 +84,7 @@ function AuthenticatedShell({
           canResolver={canResolver}
           canReasignar={canReasignar}
           canVerTodos={canVerTodos}
+          pendientesMedicosCount={resumen.pendientes_medicos}
           onClose={() => setDrawerOpen(false)}
           onDataChanged={() => void refreshResumen()}
         />
