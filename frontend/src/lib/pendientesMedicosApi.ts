@@ -1,8 +1,13 @@
 import { apiFetch } from '@/lib/api'
 
-export type EstadoPedidoMedico = 'pendiente' | 'observado' | 'hecho' | 'cancelado'
+export type EstadoPedidoMedico =
+  | 'pendiente'
+  | 'observado'
+  | 'pendiente_devolucion'
+  | 'hecho'
+  | 'cancelado'
 export type WaEstadoPedido = 'no_aplica' | 'pendiente' | 'enviado' | 'fallido' | 'simulado_test'
-export type VistaPedidos = 'mis_pendientes' | 'observados' | 'seguimiento_todos'
+export type VistaPedidos = 'mis_pendientes' | 'observados' | 'devoluciones' | 'seguimiento_todos'
 
 export interface MedicoDestinatarioOption {
   id: string
@@ -27,6 +32,7 @@ export interface ResumenPendientes {
   pendientes_medicos: number
   firmas_pendientes: number
   observados_recepcion: number
+  devoluciones_pendientes: number
   demorados_count: number
   total_badge: number
   puede_ver_pedidos: boolean
@@ -55,6 +61,12 @@ export interface PedidoMedicoItem {
   estado: EstadoPedidoMedico
   motivo_observacion?: string | null
   motivo_cancelacion?: string | null
+  nota_resolucion?: string | null
+  comunicado_por_usuario_id?: string | null
+  comunicado_at?: string | null
+  intentos_contacto?: number
+  ultimo_intento_contacto_at?: string | null
+  ultimo_intento_contacto_nota?: string | null
   wa_estado: WaEstadoPedido
   wa_telefono_destino?: string | null
   wa_aviso_texto?: string | null
@@ -154,6 +166,7 @@ export const pendientesMedicosApi = {
     payload: {
       estado: EstadoPedidoMedico
       motivo?: string
+      nota_resolucion?: string
       detalle_corregido?: string
       enviar_whatsapp?: boolean
       telefono_confirmado?: string
@@ -162,6 +175,12 @@ export const pendientesMedicosApi = {
     pmFetch<PedidoMedicoItem>(`/pedidos/${pedidoId}/estado`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    }),
+
+  registrarIntentoContacto: (pedidoId: string, nota?: string) =>
+    pmFetch<PedidoMedicoItem>(`/pedidos/${pedidoId}/intento-contacto`, {
+      method: 'POST',
+      body: JSON.stringify({ nota: nota?.trim() || undefined }),
     }),
 
   reasignarPedido: (

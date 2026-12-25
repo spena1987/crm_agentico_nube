@@ -12,6 +12,7 @@ from app.auth import (
     resolve_authenticated_rbac_actor,
 )
 from app.schemas.pendientes_medicos import (
+    IntentoContactoRequest,
     PedidoEstadoUpdate,
     PedidoMedicoCreate,
     PedidoReasignarRequest,
@@ -33,6 +34,7 @@ from app.services.pendientes_medicos_service import (
     obtener_resumen_pendientes,
     preparar_reintento_whatsapp,
     reasignar_pedido,
+    registrar_intento_contacto,
     transicionar_pedido,
 )
 
@@ -162,6 +164,24 @@ def reintentar_whatsapp_api(
     updated = preparar_reintento_whatsapp(actor, pedido_id)
     background_tasks.add_task(despachar_whatsapp_pedido, pedido_id, actor.usuario_perfil_id)
     return updated
+
+
+@router.post("/pedidos/{pedido_id}/intento-contacto")
+def registrar_intento_contacto_api(
+    request: Request,
+    pedido_id: str,
+    payload: IntentoContactoRequest,
+    _: str = Depends(_perm_reintentar_wa),
+):
+    actor = _actor(
+        request,
+        [
+            (MODULO_PENDIENTES, "crear"),
+            (MODULO_PENDIENTES, "resolver"),
+            (MODULO_PENDIENTES, "ver_todos"),
+        ],
+    )
+    return registrar_intento_contacto(actor, pedido_id, payload)
 
 
 @router.get("/pedidos/{pedido_id}/auditoria")

@@ -15,6 +15,7 @@ from fastapi import HTTPException
 
 from app.auth import MisPacientesActorContext
 from app.schemas.pendientes_medicos import (
+    IntentoContactoRequest,
     PedidoEstadoUpdate,
     PedidoMedicoCreate,
     PedidoReasignarRequest,
@@ -68,16 +69,21 @@ def _parse_iso(value: Optional[str]) -> Optional[datetime]:
         return None
 
 
-def calcular_aging_ar(created_at_str: Optional[str], estado: str) -> Tuple[int, bool]:
+def calcular_aging_ar(
+    created_at_str: Optional[str],
+    estado: str,
+    resuelto_at_str: Optional[str] = None,
+) -> Tuple[int, bool]:
     """Calcula días calendario de demora en zona horaria clínica (UTC-3)."""
-    if estado not in ("pendiente", "observado"):
+    if estado not in ("pendiente", "observado", "pendiente_devolucion"):
         return 0, False
-    dt = _parse_iso(created_at_str)
+    ref_str = (resuelto_at_str or created_at_str) if estado == "pendiente_devolucion" else created_at_str
+    dt = _parse_iso(ref_str)
     if not dt:
         return 0, False
-    created_ar = dt.astimezone(_AR_TZ).date()
+    ref_ar = dt.astimezone(_AR_TZ).date()
     hoy_ar = _now_ar().date()
-    dias = max(0, (hoy_ar - created_ar).days)
+    dias = max(0, (hoy_ar - ref_ar).days)
     return dias, dias >= 1
 
 
@@ -205,6 +211,7 @@ def obtener_resumen_pendientes(actor: MisPacientesActorContext) -> Dict[str, Any
     demorados_count = 0
     firmas_pendientes = 0
     observados_recepcion = 0
+    devoluciones_pendientes = 0
 
     hoy_inicio_ar = _now_ar().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
 
@@ -247,11 +254,20 @@ def obtener_resumen_pendientes(actor: MisPacientesActorContext) -> Dict[str, Any
         )
         observados_recepcion = int(o_res.count or 0)
 
-    total_badge = pendientes_medicos + firmas_pendientes + observados_recepcion
+        dev_res = (
+            sb.table("pedidos_medicos")
+            .select("id", count="exact")
+            .eq("estado", "pendiente_devolucion")
+            .execute()
+        )
+        devoluciones_pendientes = int(dev_res.count or 0)
+
+    total_badge = pendientes_medicos + firmas_pendientes + observados_recepcion + devoluciones_pendientes
     return {
         "pendientes_medicos": pendientes_medicos,
         "firmas_pendientes": firmas_pendientes,
         "observados_recepcion": observados_recepcion,
+        "devoluciones_pendientes": devoluciones_pendientes,
         "demorados_count": demorados_count,
         "total_badge": total_badge,
         "puede_ver_pedidos": puede_ver_pedidos,
@@ -313,7 +329,11 @@ def _enrich_pedidos(sb, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for r in rows:
         pac = pacientes_map.get(str(r.get("paciente_id"))) or {}
         tipo = tipos_map.get(str(r.get("tipo_pedido_id"))) or {}
-        dias, demorado = calcular_aging_ar(r.get("created_at"), str(r.get("estado") or ""))
+        dias, demorado = calcular_aging_ar(
+            r.get("created_at"),
+            str(r.get("estado") or ""),
+            r.get("resuelto_at"),
+        )
         enriched.append(
             {
                 **r,
@@ -354,6 +374,8 @@ def listar_pedidos(
         raise HTTPException(status_code=403, detail="Se requiere permiso 'pendientes-medicos:ver_todos' para seguimiento global.")
     if vista == "observados" and not (puede_crear or puede_ver_todos):
         raise HTTPException(status_code=403, detail="No tenés permiso para ver los pedidos observados.")
+    if vista == "devoluciones" and not (puede_crear or puede_ver_todos):
+        raise HTTPException(status_code=403, detail="No tenés permiso para ver las devoluciones pendientes.")
     if medico_id and not puede_ver_todos and medico_id != actor.prestador_id:
         raise HTTPException(status_code=403, detail="No tenés permiso para consultar pedidos de otro médico.")
 
@@ -362,6 +384,7 @@ def listar_pedidos(
 
     q = sb.table("pedidos_medicos").select("*", count="exact")
 
+    order_col = "created_at"
     if vista == "mis_pendientes":
         if not actor.prestador_id:
             return {"items": [], "total": 0, "limit": limit, "offset": offset}
@@ -372,6 +395,11 @@ def listar_pedidos(
             q = q.eq("estado", "pendiente")
     elif vista == "observados":
         q = q.eq("estado", "observado")
+        if medico_id:
+            q = q.eq("medico_asignado_id", medico_id)
+    elif vista == "devoluciones":
+        q = q.eq("estado", "pendiente_devolucion")
+        order_col = "resuelto_at"
         if medico_id:
             q = q.eq("medico_asignado_id", medico_id)
     else:  # seguimiento_todos
@@ -389,7 +417,10 @@ def listar_pedidos(
 
     if solo_demorados:
         hoy_inicio_ar = _now_ar().replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat()
-        q = q.in_("estado", ["pendiente", "observado"]).lt("created_at", hoy_inicio_ar)
+        if vista == "devoluciones":
+            q = q.lt("resuelto_at", hoy_inicio_ar)
+        else:
+            q = q.in_("estado", ["pendiente", "observado", "pendiente_devolucion"]).lt("created_at", hoy_inicio_ar)
 
     if paciente_q and paciente_q.strip():
         term = paciente_q.strip()
@@ -405,7 +436,7 @@ def listar_pedidos(
             return {"items": [], "total": 0, "limit": limit, "offset": offset}
         q = q.in_("paciente_id", matched_ids)
 
-    res = q.order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+    res = q.order(order_col, desc=True).range(offset, offset + limit - 1).execute()
     rows = res.data or []
     total = int(res.count if res.count is not None else len(rows))
     return {
@@ -522,26 +553,57 @@ def transicionar_pedido(
     es_medico_asignado = bool(actor.prestador_id and str(actual.get("medico_asignado_id")) == str(actor.prestador_id))
     es_creador = str(actual.get("creado_por_usuario_id")) == str(actor.usuario_perfil_id)
 
-    # Validar ownership y permiso por transición
-    if nuevo_estado in ("hecho", "observado"):
+    # Validar ownership y permiso por par (estado_actual, nuevo_estado)
+    if estado_actual == "pendiente" and nuevo_estado in ("hecho", "observado", "pendiente_devolucion"):
         if not puede_resolver or (not es_medico_asignado and not puede_ver_todos):
-            raise HTTPException(status_code=403, detail="Solo el médico asignado (con permiso resolver) puede completar u observar este pedido.")
+            raise HTTPException(
+                status_code=403,
+                detail="Solo el médico asignado (con permiso resolver) puede completar, observar o derivar este pedido.",
+            )
+    elif estado_actual == "pendiente_devolucion" and nuevo_estado == "hecho":
+        if not (puede_crear or puede_ver_todos or (puede_resolver and es_medico_asignado)):
+            raise HTTPException(
+                status_code=403,
+                detail="No tenés permiso para marcar esta devolución como comunicada.",
+            )
+    elif estado_actual == "pendiente_devolucion" and nuevo_estado == "pendiente":
+        if not (puede_crear or puede_ver_todos):
+            raise HTTPException(
+                status_code=403,
+                detail="No tenés permiso para devolver este pedido al médico.",
+            )
     elif estado_actual == "observado" and nuevo_estado == "pendiente":
         if not (puede_crear or puede_ver_todos):
             raise HTTPException(status_code=403, detail="No tenés permiso para reenviar pedidos observados.")
     elif nuevo_estado == "cancelado":
-        autorizado_cancelar = (puede_ver_todos) or (puede_crear and es_creador) or (puede_resolver and es_medico_asignado)
+        autorizado_cancelar = (
+            puede_ver_todos
+            or (puede_crear and (es_creador or estado_actual == "pendiente_devolucion"))
+            or (puede_resolver and es_medico_asignado)
+        )
         if not autorizado_cancelar:
             raise HTTPException(status_code=403, detail="No tenés permiso para cancelar este pedido.")
+    elif nuevo_estado in ("hecho", "observado", "pendiente_devolucion"):
+        if not (puede_resolver or puede_crear or puede_ver_todos):
+            raise HTTPException(status_code=403, detail="No tenés permiso para ejecutar esta transición.")
 
-    # Validar motivo obligatorio en observado / cancelado
+    # Validar motivo obligatorio en observado / cancelado / pendiente_devolucion -> pendiente
     motivo_clean = (payload.motivo or "").strip() or None
-    if nuevo_estado in ("observado", "cancelado"):
+    nota_clean = (payload.nota_resolucion or "").strip() or None
+    if nuevo_estado in ("observado", "cancelado") or (
+        estado_actual == "pendiente_devolucion" and nuevo_estado == "pendiente"
+    ):
         if not motivo_clean or len(motivo_clean) < 3 or len(motivo_clean) > 280:
             raise HTTPException(
                 status_code=422,
                 detail="El motivo es obligatorio y debe tener entre 3 y 280 caracteres.",
             )
+
+    if nuevo_estado == "pendiente_devolucion" and payload.enviar_whatsapp:
+        raise HTTPException(
+            status_code=422,
+            detail="No se puede enviar WhatsApp automático al derivar a pendiente de devolución por recepción.",
+        )
 
     # Preparar despacho WhatsApp si corresponde
     wa_estado_param: Optional[str] = None
@@ -592,6 +654,7 @@ def transicionar_pedido(
                 "p_wa_estado": wa_estado_param,
                 "p_wa_telefono_destino": wa_tel_param,
                 "p_wa_aviso_texto": wa_aviso_param,
+                "p_nota_resolucion": nota_clean,
             },
         ).execute()
     except Exception as exc:
@@ -601,6 +664,38 @@ def transicionar_pedido(
     if not updated:
         raise HTTPException(status_code=500, detail="La transición no devolvió el pedido actualizado.")
     return _enrich_pedidos(sb, [updated])[0], should_dispatch_wa
+
+
+def registrar_intento_contacto(
+    actor: MisPacientesActorContext,
+    pedido_id: str,
+    payload: IntentoContactoRequest,
+) -> Dict[str, Any]:
+    sb = _get_sb()
+    pedido = _get_pedido_raw(sb, pedido_id)
+
+    puede_crear = actor.has_perm(MODULO_PENDIENTES, "crear")
+    puede_ver_todos = actor.has_perm(MODULO_PENDIENTES, "ver_todos")
+    es_medico = bool(actor.prestador_id and str(pedido.get("medico_asignado_id")) == str(actor.prestador_id))
+    if not (puede_crear or puede_ver_todos or (actor.has_perm(MODULO_PENDIENTES, "resolver") and es_medico)):
+        raise HTTPException(status_code=403, detail="No tenés permiso para registrar intentos de contacto.")
+
+    try:
+        rpc_res = sb.rpc(
+            "registrar_intento_contacto_pedido",
+            {
+                "p_pedido_id": pedido_id,
+                "p_actor_usuario_id": actor.usuario_perfil_id,
+                "p_nota": (payload.nota or "").strip() or None,
+            },
+        ).execute()
+    except Exception as exc:
+        raise _handle_rpc_error(exc)
+
+    updated = rpc_res.data[0] if isinstance(rpc_res.data, list) else rpc_res.data
+    if not updated:
+        raise HTTPException(status_code=500, detail="No se pudo registrar el intento de contacto.")
+    return _enrich_pedidos(sb, [updated])[0]
 
 
 def reasignar_pedido(

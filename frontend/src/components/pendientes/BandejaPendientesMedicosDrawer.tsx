@@ -9,6 +9,8 @@ import {
   FileSignature,
   History,
   Loader2,
+  MessageSquareText,
+  PhoneCall,
   RefreshCw,
   RotateCcw,
   Search,
@@ -30,6 +32,7 @@ import { BandejaFirmaMedicaContent } from '@/components/prescripciones/BandejaFi
 interface BandejaPendientesMedicosDrawerProps {
   isOpen: boolean
   initialTab?: 'pedidos' | 'firmas'
+  initialVista?: VistaPedidos
   canVerPedidos: boolean
   canVerFirmas: boolean
   canCrear: boolean
@@ -44,8 +47,17 @@ interface BandejaPendientesMedicosDrawerProps {
 const ESTADO_BADGE: Record<string, string> = {
   pendiente: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800',
   observado: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800',
+  pendiente_devolucion: 'bg-violet-50 text-violet-700 border-violet-200 dark:bg-violet-950/40 dark:text-violet-300 dark:border-violet-800',
   hecho: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800',
   cancelado: 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+}
+
+const ESTADO_LABEL: Record<string, string> = {
+  pendiente: 'pendiente',
+  observado: 'observado',
+  pendiente_devolucion: 'pend. devolución',
+  hecho: 'hecho',
+  cancelado: 'cancelado',
 }
 
 const WA_BADGE: Record<string, string> = {
@@ -59,6 +71,7 @@ const WA_BADGE: Record<string, string> = {
 export default function BandejaPendientesMedicosDrawer({
   isOpen,
   initialTab = 'pedidos',
+  initialVista,
   canVerPedidos,
   canVerFirmas,
   canCrear,
@@ -86,10 +99,19 @@ export default function BandejaPendientesMedicosDrawer({
   const [waChecked, setWaChecked] = useState<Record<string, boolean>>({})
   const [motivoDialog, setMotivoDialog] = useState<{
     id: string
-    accion: 'observado' | 'cancelado' | 'reenviar'
+    accion:
+      | 'observado'
+      | 'cancelado'
+      | 'reenviar'
+      | 'hecho_con_nota'
+      | 'pendiente_devolucion'
+      | 'devolver_a_medico'
+      | 'intento_contacto'
     detalleActual: string
+    enviarWa?: boolean
   } | null>(null)
   const [motivoText, setMotivoText] = useState('')
+  const [notaResolucionText, setNotaResolucionText] = useState('')
   const [detalleCorregido, setDetalleCorregido] = useState('')
 
   const [reasignarDialog, setReasignarDialog] = useState<{ id: string; medicoActualId: string } | null>(null)
@@ -112,14 +134,16 @@ export default function BandejaPendientesMedicosDrawer({
       setActiveTab('firmas')
     }
 
-    if (canVerTodos && (!canResolver || pendientesMedicosCount === 0)) {
+    if (initialVista) {
+      setVista(initialVista)
+    } else if (canVerTodos && (!canResolver || pendientesMedicosCount === 0)) {
       setVista('seguimiento_todos')
     } else if (!canResolver && canCrear) {
       setVista('observados')
     } else {
       setVista('mis_pendientes')
     }
-  }, [isOpen, initialTab, canVerPedidos, canVerFirmas, canVerTodos, canResolver, canCrear, pendientesMedicosCount])
+  }, [isOpen, initialTab, initialVista, canVerPedidos, canVerFirmas, canVerTodos, canResolver, canCrear, pendientesMedicosCount])
 
   const cargarPedidos = useCallback(async () => {
     if (!canVerPedidos) return
@@ -198,26 +222,56 @@ export default function BandejaPendientesMedicosDrawer({
   const handleConfirmMotivoDialog = async () => {
     if (!motivoDialog) return
     setError(null)
-    if ((motivoDialog.accion === 'observado' || motivoDialog.accion === 'cancelado') && motivoText.trim().length < 3) {
+
+    const { id, accion, enviarWa } = motivoDialog
+    if (
+      (accion === 'observado' || accion === 'cancelado' || accion === 'devolver_a_medico') &&
+      motivoText.trim().length < 3
+    ) {
       setError('Ingresá un motivo de al menos 3 caracteres.')
       return
     }
 
-    setActionId(motivoDialog.id)
+    setActionId(id)
     try {
-      await pendientesMedicosApi.actualizarEstado(motivoDialog.id, {
-        estado: motivoDialog.accion === 'reenviar' ? 'pendiente' : motivoDialog.accion,
-        motivo: motivoText.trim() || undefined,
-        detalle_corregido:
-          motivoDialog.accion === 'reenviar' ? detalleCorregido.trim() || undefined : undefined,
-      })
+      if (accion === 'intento_contacto') {
+        await pendientesMedicosApi.registrarIntentoContacto(id, motivoText.trim() || undefined)
+      } else if (accion === 'hecho_con_nota') {
+        await pendientesMedicosApi.actualizarEstado(id, {
+          estado: 'hecho',
+          nota_resolucion: notaResolucionText.trim() || undefined,
+          enviar_whatsapp: Boolean(enviarWa),
+        })
+      } else if (accion === 'pendiente_devolucion') {
+        await pendientesMedicosApi.actualizarEstado(id, {
+          estado: 'pendiente_devolucion',
+          nota_resolucion: notaResolucionText.trim() || undefined,
+        })
+      } else if (accion === 'reenviar') {
+        await pendientesMedicosApi.actualizarEstado(id, {
+          estado: 'pendiente',
+          motivo: motivoText.trim() || undefined,
+          detalle_corregido: detalleCorregido.trim() || undefined,
+        })
+      } else if (accion === 'devolver_a_medico') {
+        await pendientesMedicosApi.actualizarEstado(id, {
+          estado: 'pendiente',
+          motivo: motivoText.trim(),
+        })
+      } else {
+        await pendientesMedicosApi.actualizarEstado(id, {
+          estado: accion,
+          motivo: motivoText.trim(),
+        })
+      }
       setMotivoDialog(null)
       setMotivoText('')
+      setNotaResolucionText('')
       setDetalleCorregido('')
       await cargarPedidos()
       onDataChanged()
     } catch (err: any) {
-      setError(err?.message || 'Error actualizando estado del pedido.')
+      setError(err?.message || 'Error actualizando el pedido.')
     } finally {
       setActionId(null)
     }
@@ -293,7 +347,7 @@ export default function BandejaPendientesMedicosDrawer({
                     Pendientes Administrativos y Firmas
                   </h2>
                   <p className="text-[11px] text-[var(--secondary)] truncate">
-                    Gestión de pedidos médicos y firma electrónica Geclisa en un solo lugar
+                    Gestión de pedidos médicos, devoluciones y firma electrónica Geclisa
                   </p>
                 </div>
               </div>
@@ -366,17 +420,31 @@ export default function BandejaPendientesMedicosDrawer({
                       Mis Pendientes
                     </button>
                     {(canCrear || canVerTodos) && (
-                      <button
-                        type="button"
-                        onClick={() => setVista('observados')}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
-                          vista === 'observados'
-                            ? 'bg-amber-500 text-white border-amber-500'
-                            : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
-                        }`}
-                      >
-                        Observados
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setVista('observados')}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            vista === 'observados'
+                              ? 'bg-amber-500 text-white border-amber-500'
+                              : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
+                          }`}
+                        >
+                          Observados
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVista('devoluciones')}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            vista === 'devoluciones'
+                              ? 'bg-violet-600 text-white border-violet-600'
+                              : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
+                          }`}
+                        >
+                          <PhoneCall size={11} />
+                          Devoluciones
+                        </button>
+                      </>
                     )}
                     {canVerTodos && (
                       <button
@@ -424,6 +492,7 @@ export default function BandejaPendientesMedicosDrawer({
                       <option value="">Todos los estados</option>
                       <option value="pendiente">Pendiente</option>
                       <option value="observado">Observado</option>
+                      <option value="pendiente_devolucion">Pendiente devolución</option>
                       <option value="hecho">Hecho</option>
                       <option value="cancelado">Cancelado</option>
                     </select>
@@ -464,6 +533,7 @@ export default function BandejaPendientesMedicosDrawer({
                       item.estado === 'hecho' &&
                       (item.wa_estado === 'fallido' || item.wa_estado === 'pendiente') &&
                       Boolean(item.wa_telefono_destino)
+                    const intentos = item.intentos_contacto || 0
 
                     return (
                       <div
@@ -486,6 +556,16 @@ export default function BandejaPendientesMedicosDrawer({
                                   DNI {item.paciente_dni}
                                 </span>
                               )}
+                              {item.paciente_telefono && (
+                                <a
+                                  href={`tel:${item.paciente_telefono}`}
+                                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-violet-600 dark:text-violet-300 hover:underline"
+                                  title="Llamar al paciente"
+                                >
+                                  <PhoneCall size={10} />
+                                  {item.paciente_telefono}
+                                </a>
+                              )}
                             </div>
                             <div className="text-xs font-semibold text-[var(--foreground)] mt-0.5">
                               {item.tipo_nombre}
@@ -504,7 +584,7 @@ export default function BandejaPendientesMedicosDrawer({
                                 ESTADO_BADGE[item.estado] || ''
                               }`}
                             >
-                              {item.estado}
+                              {ESTADO_LABEL[item.estado] || item.estado}
                             </span>
                           </div>
                         </div>
@@ -512,6 +592,31 @@ export default function BandejaPendientesMedicosDrawer({
                         <p className="text-xs text-[var(--foreground)] whitespace-pre-wrap">
                           {item.detalle}
                         </p>
+
+                        {item.nota_resolucion && (
+                          <div className="p-2.5 rounded-lg bg-violet-50 dark:bg-violet-950/30 border border-violet-200 dark:border-violet-800 text-[11px] text-violet-900 dark:text-violet-200">
+                            <strong>Nota del médico:</strong> {item.nota_resolucion}
+                          </div>
+                        )}
+
+                        {intentos > 0 && item.estado === 'pendiente_devolucion' && (
+                          <div className="p-2 rounded-lg bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-[11px] text-sky-900 dark:text-sky-200 flex items-center justify-between gap-2 flex-wrap">
+                            <span>
+                              <strong>{intentos} {intentos === 1 ? 'intento' : 'intentos'} de contacto</strong>
+                              {item.ultimo_intento_contacto_nota ? ` — "${item.ultimo_intento_contacto_nota}"` : ''}
+                            </span>
+                            {item.ultimo_intento_contacto_at && (
+                              <span className="text-[10px] opacity-80">
+                                {new Date(item.ultimo_intento_contacto_at).toLocaleString('es-AR', {
+                                  day: '2-digit',
+                                  month: '2-digit',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            )}
+                          </div>
+                        )}
 
                         {item.motivo_observacion && item.estado === 'observado' && (
                           <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
@@ -540,6 +645,7 @@ export default function BandejaPendientesMedicosDrawer({
                         {/* Acciones */}
                         <div className="pt-2 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {/* Médico en estado pendiente */}
                             {item.estado === 'pendiente' && canResolver && (
                               <>
                                 {item.tipo_permite_whatsapp && (
@@ -575,6 +681,41 @@ export default function BandejaPendientesMedicosDrawer({
                                   type="button"
                                   disabled={busy}
                                   onClick={() => {
+                                    setNotaResolucionText(item.nota_resolucion || '')
+                                    setMotivoDialog({
+                                      id: item.id,
+                                      accion: 'hecho_con_nota',
+                                      detalleActual: item.detalle,
+                                      enviarWa: Boolean(item.tipo_permite_whatsapp && item.paciente_telefono && waChecked[item.id]),
+                                    })
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-[11px] font-semibold disabled:opacity-50"
+                                  title="Marcar Hecho dejando una nota visible para recepción"
+                                >
+                                  <MessageSquareText size={11} />
+                                  Hecho + nota
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setNotaResolucionText(item.nota_resolucion || '')
+                                    setMotivoDialog({
+                                      id: item.id,
+                                      accion: 'pendiente_devolucion',
+                                      detalleActual: item.detalle,
+                                    })
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-bold disabled:opacity-50"
+                                  title="Resolvió la parte médica y deriva a recepción para llamar al paciente"
+                                >
+                                  <PhoneCall size={11} />
+                                  Para devolución
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
                                     setMotivoDialog({ id: item.id, accion: 'observado', detalleActual: item.detalle })
                                     setMotivoText('')
                                   }}
@@ -586,6 +727,76 @@ export default function BandejaPendientesMedicosDrawer({
                               </>
                             )}
 
+                            {/* Recepción en estado pendiente_devolucion */}
+                            {item.estado === 'pendiente_devolucion' && (canCrear || canVerTodos || canResolver) && (
+                              <>
+                                {item.tipo_permite_whatsapp && (
+                                  <label
+                                    className={`inline-flex items-center gap-1 text-[11px] mr-1 ${
+                                      item.paciente_telefono ? 'text-[var(--foreground)] cursor-pointer' : 'text-slate-400 cursor-not-allowed'
+                                    }`}
+                                    title={item.paciente_telefono ? 'Enviar aviso por WhatsApp al cerrar' : 'Paciente sin teléfono registrado'}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      disabled={!item.paciente_telefono}
+                                      checked={Boolean(waChecked[item.id] && item.paciente_telefono)}
+                                      onChange={(e) =>
+                                        setWaChecked((prev) => ({ ...prev, [item.id]: e.target.checked }))
+                                      }
+                                      className="rounded"
+                                    />
+                                    <Send size={11} />
+                                    WA
+                                  </label>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleMarcarHecho(item)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold disabled:opacity-50"
+                                >
+                                  {busy ? <Loader2 size={12} className="animate-spin" /> : <CheckCircle2 size={12} />}
+                                  Marcar comunicado
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setMotivoText('')
+                                    setMotivoDialog({
+                                      id: item.id,
+                                      accion: 'intento_contacto',
+                                      detalleActual: item.detalle,
+                                    })
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-300 dark:border-sky-700 text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/30 text-[11px] font-semibold disabled:opacity-50"
+                                >
+                                  <PhoneCall size={11} />
+                                  Registrar intento
+                                </button>
+                                {(canCrear || canVerTodos) && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setMotivoText('')
+                                      setMotivoDialog({
+                                        id: item.id,
+                                        accion: 'devolver_a_medico',
+                                        detalleActual: item.detalle,
+                                      })
+                                    }}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-[11px] font-semibold disabled:opacity-50"
+                                  >
+                                    <RotateCcw size={11} />
+                                    Volver al médico
+                                  </button>
+                                )}
+                              </>
+                            )}
+
+                            {/* Recepción en estado observado */}
                             {item.estado === 'observado' && (canCrear || canVerTodos) && (
                               <button
                                 type="button"
@@ -618,20 +829,21 @@ export default function BandejaPendientesMedicosDrawer({
                               </button>
                             )}
 
-                            {(item.estado === 'pendiente' || item.estado === 'observado') && (canCrear || canResolver || canVerTodos) && (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => {
-                                  setMotivoDialog({ id: item.id, accion: 'cancelado', detalleActual: item.detalle })
-                                  setMotivoText('')
-                                }}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-semibold"
-                              >
-                                <XCircle size={12} />
-                                Cancelar
-                              </button>
-                            )}
+                            {(item.estado === 'pendiente' || item.estado === 'observado' || item.estado === 'pendiente_devolucion') &&
+                              (canCrear || canResolver || canVerTodos) && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    setMotivoDialog({ id: item.id, accion: 'cancelado', detalleActual: item.detalle })
+                                    setMotivoText('')
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[11px] font-semibold"
+                                >
+                                  <XCircle size={12} />
+                                  Cancelar
+                                </button>
+                              )}
 
                             {canWaReintentar && (
                               <button
@@ -695,7 +907,7 @@ export default function BandejaPendientesMedicosDrawer({
         </div>
       </div>
 
-      {/* Sub-modal motivo observar / cancelar / reenviar */}
+      {/* Sub-modal motivo / nota de resolución / intento de contacto */}
       {motivoDialog && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
           <div className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 space-y-3 shadow-2xl">
@@ -704,8 +916,17 @@ export default function BandejaPendientesMedicosDrawer({
                 ? 'Observar pedido (devolver a recepción)'
                 : motivoDialog.accion === 'cancelado'
                 ? 'Cancelar pedido'
+                : motivoDialog.accion === 'hecho_con_nota'
+                ? 'Marcar Hecho con nota para recepción'
+                : motivoDialog.accion === 'pendiente_devolucion'
+                ? 'Derivar a recepción para devolución'
+                : motivoDialog.accion === 'devolver_a_medico'
+                ? 'Volver al médico'
+                : motivoDialog.accion === 'intento_contacto'
+                ? 'Registrar intento de contacto'
                 : 'Corregir y reenviar pedido'}
             </h3>
+
             {motivoDialog.accion === 'reenviar' && (
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-[var(--foreground)]">Detalle corregido</label>
@@ -718,18 +939,50 @@ export default function BandejaPendientesMedicosDrawer({
                 />
               </div>
             )}
-            <div className="space-y-1">
-              <label className="text-xs font-semibold text-[var(--foreground)]">
-                {motivoDialog.accion === 'reenviar' ? 'Nota breve (opcional)' : 'Motivo obligatorio (3–280 caracteres)'}
-              </label>
-              <textarea
-                value={motivoText}
-                onChange={(e) => setMotivoText(e.target.value)}
-                rows={2}
-                maxLength={280}
-                className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
-              />
-            </div>
+
+            {(motivoDialog.accion === 'hecho_con_nota' || motivoDialog.accion === 'pendiente_devolucion') ? (
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-[var(--foreground)]">
+                  Indicaciones / nota para recepción (opcional)
+                </label>
+                <textarea
+                  value={notaResolucionText}
+                  onChange={(e) => setNotaResolucionText(e.target.value)}
+                  rows={3}
+                  maxLength={1000}
+                  placeholder="Ej: Llamar al paciente para coordinar control en 15 días..."
+                  className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+                />
+                {motivoDialog.accion === 'pendiente_devolucion' && (
+                  <p className="text-[11px] text-[var(--secondary)]">
+                    Esta tarea aparecerá en el contador <strong>Dev</strong> de recepción hasta que confirmen la comunicación.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-[var(--foreground)]">
+                  {motivoDialog.accion === 'reenviar' || motivoDialog.accion === 'intento_contacto'
+                    ? 'Nota breve (opcional)'
+                    : 'Motivo obligatorio (3–280 caracteres)'}
+                </label>
+                <textarea
+                  value={motivoText}
+                  onChange={(e) => setMotivoText(e.target.value)}
+                  rows={2}
+                  maxLength={280}
+                  placeholder={
+                    motivoDialog.accion === 'intento_contacto'
+                      ? 'Ej: No atendió el teléfono, se deja pendiente...'
+                      : motivoDialog.accion === 'devolver_a_medico'
+                      ? 'Ej: Paciente consulta si debe suspender gotas antes del control...'
+                      : undefined
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--background)] text-xs"
+                />
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

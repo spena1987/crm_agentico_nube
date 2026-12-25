@@ -1,8 +1,8 @@
 'use client'
 
 import React from 'react'
-import { AlertTriangle, ClipboardCheck, FileSignature, Plus } from 'lucide-react'
-import { ResumenPendientes } from '@/lib/pendientesMedicosApi'
+import { AlertTriangle, ClipboardCheck, FileSignature, PhoneCall, Plus } from 'lucide-react'
+import { ResumenPendientes, VistaPedidos } from '@/lib/pendientesMedicosApi'
 
 interface GlobalTopBarProps {
   resumen: ResumenPendientes
@@ -11,7 +11,7 @@ interface GlobalTopBarProps {
   canVerPedidos: boolean
   canVerFirmas: boolean
   onOpenNewPedido: () => void
-  onOpenDrawer: (initialTab: 'pedidos' | 'firmas') => void
+  onOpenDrawer: (initialTab: 'pedidos' | 'firmas', initialVista?: VistaPedidos) => void
 }
 
 export default function GlobalTopBar({
@@ -29,12 +29,12 @@ export default function GlobalTopBar({
 
   return (
     <header className="w-full h-12 shrink-0 border-b border-[var(--border)] bg-[var(--card)]/95 backdrop-blur-xs pl-14 lg:pl-4 pr-4 flex items-center justify-between gap-3 z-30">
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
         {canVerPedidos && (
           <button
             type="button"
             onClick={() => onOpenDrawer('pedidos')}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--border)] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-xs font-semibold text-[var(--foreground)] cursor-pointer"
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[var(--border)] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors text-xs font-semibold text-[var(--foreground)] cursor-pointer shrink-0"
             title="Abrir bandeja de Pendientes Médicos"
           >
             <ClipboardCheck size={15} className="text-blue-600 shrink-0" />
@@ -46,10 +46,43 @@ export default function GlobalTopBar({
             )}
             {resumen.observados_recepcion > 0 && (
               <span
-                className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold min-w-[20px] text-center"
+                role="button"
+                tabIndex={0}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onOpenDrawer('pedidos', 'observados')
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.stopPropagation()
+                    onOpenDrawer('pedidos', 'observados')
+                  }
+                }}
+                className="px-1.5 py-0.5 rounded-full bg-amber-500 hover:bg-amber-600 text-white text-[10px] font-bold min-w-[20px] text-center"
                 title="Pedidos observados devueltos a recepción"
               >
                 Obs {resumen.observados_recepcion > 99 ? '99+' : resumen.observados_recepcion}
+              </span>
+            )}
+            {resumen.devoluciones_pendientes > 0 && (
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onOpenDrawer('pedidos', 'devoluciones')
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.stopPropagation()
+                    onOpenDrawer('pedidos', 'devoluciones')
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-violet-600 hover:bg-violet-700 text-white text-[10px] font-bold min-w-[20px] text-center"
+                title="Devoluciones pendientes de llamar/comunicar al paciente"
+              >
+                <PhoneCall size={10} />
+                Dev {resumen.devoluciones_pendientes > 99 ? '99+' : resumen.devoluciones_pendientes}
               </span>
             )}
             {resumen.demorados_count > 0 && (
@@ -68,7 +101,7 @@ export default function GlobalTopBar({
           <button
             type="button"
             onClick={() => onOpenDrawer('firmas')}
-            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-blue-200/80 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-900/40 transition-colors text-xs font-semibold text-blue-700 dark:text-blue-300 cursor-pointer"
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-blue-200/80 dark:border-blue-800/70 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100/80 dark:hover:bg-blue-900/40 transition-colors text-xs font-semibold text-blue-700 dark:text-blue-300 cursor-pointer shrink-0"
             title="Abrir Firmas Electrónicas pendientes"
           >
             <FileSignature size={15} className="shrink-0" />

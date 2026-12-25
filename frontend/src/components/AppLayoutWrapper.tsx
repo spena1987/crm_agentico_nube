@@ -16,6 +16,7 @@ import BandejaPendientesMedicosDrawer from '@/components/pendientes/BandejaPendi
 import ClientErrorBoundary from '@/components/common/ClientErrorBoundary'
 import { usePermissions } from '@/hooks/usePermissions'
 import { usePendientesResumen } from '@/hooks/usePendientesResumen'
+import { VistaPedidos } from '@/lib/pendientesMedicosApi'
 import { isChunkLoadError, reportClientError, tryAutoRecoverChunkError } from '@/lib/clientErrorHandler'
 import { Loader2 } from 'lucide-react'
 
@@ -31,6 +32,7 @@ function AuthenticatedShell({
   const { can, isAdmin, loading: permsLoading } = usePermissions()
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerInitialTab, setDrawerInitialTab] = useState<'pedidos' | 'firmas'>('pedidos')
+  const [drawerInitialVista, setDrawerInitialVista] = useState<VistaPedidos | undefined>(undefined)
   const [createModalOpen, setCreateModalOpen] = useState(false)
 
   const canVerPedidos = isAdmin || can('pendientes-medicos', 'ver')
@@ -54,8 +56,9 @@ function AuthenticatedShell({
           canVerPedidos={canVerPedidos}
           canVerFirmas={canVerFirmas}
           onOpenNewPedido={() => setCreateModalOpen(true)}
-          onOpenDrawer={(tab) => {
+          onOpenDrawer={(tab, vista) => {
             setDrawerInitialTab(tab)
+            setDrawerInitialVista(vista)
             setDrawerOpen(true)
           }}
         />
@@ -78,6 +81,7 @@ function AuthenticatedShell({
         <BandejaPendientesMedicosDrawer
           isOpen={drawerOpen}
           initialTab={drawerInitialTab}
+          initialVista={drawerInitialVista}
           canVerPedidos={canVerPedidos}
           canVerFirmas={canVerFirmas}
           canCrear={canCrear}

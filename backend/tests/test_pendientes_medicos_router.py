@@ -105,3 +105,17 @@ def test_post_tipo_create():
         )
     assert resp.status_code == 201
     assert resp.json()["codigo"] == "certificado_extra"
+
+
+def test_post_intento_contacto_endpoint():
+    client = TestClient(_build_app())
+    updated = {"id": "ped-1", "estado": "pendiente_devolucion", "intentos_contacto": 1}
+    with patch.object(rtr, "_actor", return_value=_actor(perms=[("pendientes-medicos", "crear")])), \
+         patch.object(rtr, "registrar_intento_contacto", return_value=updated) as mock_fn:
+        resp = client.post(
+            "/api/pendientes-medicos/pedidos/ped-1/intento-contacto",
+            json={"nota": "No atiende al 1er llamado"},
+        )
+    assert resp.status_code == 200
+    assert resp.json()["intentos_contacto"] == 1
+    mock_fn.assert_called_once()

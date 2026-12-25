@@ -7,6 +7,7 @@ const EMPTY_RESUMEN: ResumenPendientes = {
   pendientes_medicos: 0,
   firmas_pendientes: 0,
   observados_recepcion: 0,
+  devoluciones_pendientes: 0,
   demorados_count: 0,
   total_badge: 0,
   puede_ver_pedidos: false,

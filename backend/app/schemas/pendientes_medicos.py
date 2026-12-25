@@ -5,18 +5,19 @@ Esquemas Pydantic v2 para el módulo de Pendientes Administrativos Médicos.
 from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
-EstadoPedido = Literal["pendiente", "observado", "hecho", "cancelado"]
+EstadoPedido = Literal["pendiente", "observado", "pendiente_devolucion", "hecho", "cancelado"]
 WaEstadoPedido = Literal["no_aplica", "pendiente", "enviado", "fallido", "simulado_test"]
 EventoAuditoria = Literal[
     "creado",
     "cambio_estado",
     "reasignado",
     "reenviado",
+    "intento_contacto",
     "whatsapp_enviado",
     "whatsapp_fallido",
     "whatsapp_simulado",
 ]
-VistaPedidos = Literal["mis_pendientes", "observados", "seguimiento_todos"]
+VistaPedidos = Literal["mis_pendientes", "observados", "devoluciones", "seguimiento_todos"]
 
 
 class TipoPedidoCreate(BaseModel):
@@ -59,9 +60,14 @@ class PedidoMedicoCreate(BaseModel):
 class PedidoEstadoUpdate(BaseModel):
     estado: EstadoPedido
     motivo: Optional[str] = Field(default=None, max_length=280)
+    nota_resolucion: Optional[str] = Field(default=None, max_length=1000)
     detalle_corregido: Optional[str] = Field(default=None, max_length=1000)
     enviar_whatsapp: bool = False
     telefono_confirmado: Optional[str] = Field(default=None, max_length=40)
+
+
+class IntentoContactoRequest(BaseModel):
+    nota: Optional[str] = Field(default=None, max_length=280)
 
 
 class PedidoReasignarRequest(BaseModel):
@@ -73,6 +79,7 @@ class ResumenPendientesResponse(BaseModel):
     pendientes_medicos: int = 0
     firmas_pendientes: int = 0
     observados_recepcion: int = 0
+    devoluciones_pendientes: int = 0
     demorados_count: int = 0
     total_badge: int = 0
     puede_ver_pedidos: bool = False
@@ -101,6 +108,12 @@ class PedidoListadoItem(BaseModel):
     estado: EstadoPedido
     motivo_observacion: Optional[str] = None
     motivo_cancelacion: Optional[str] = None
+    nota_resolucion: Optional[str] = None
+    comunicado_por_usuario_id: Optional[str] = None
+    comunicado_at: Optional[str] = None
+    intentos_contacto: int = 0
+    ultimo_intento_contacto_at: Optional[str] = None
+    ultimo_intento_contacto_nota: Optional[str] = None
     wa_estado: WaEstadoPedido = "no_aplica"
     wa_telefono_destino: Optional[str] = None
     wa_aviso_texto: Optional[str] = None

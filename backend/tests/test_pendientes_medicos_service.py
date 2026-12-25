@@ -371,4 +371,116 @@ def test_obtener_resumen_hibrido():
     assert res["pendientes_medicos"] == 2
     assert res["firmas_pendientes"] == 3
     assert res["observados_recepcion"] == 2
-    assert res["total_badge"] == 7
+    assert res["devoluciones_pendientes"] == 2
+    assert res["total_badge"] == 9
+
+
+def test_calcular_aging_pendiente_devolucion_usa_resuelto_at():
+    hace_3_dias = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+    hoy = datetime.now(timezone.utc).isoformat()
+    dias, demorado = svc.calcular_aging_ar(hace_3_dias, "pendiente_devolucion", resuelto_at_str=hoy)
+    assert dias == 0
+    assert demorado is False
+
+    hace_2_dias = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    dias2, demorado2 = svc.calcular_aging_ar(hace_3_dias, "pendiente_devolucion", resuelto_at_str=hace_2_dias)
+    assert dias2 >= 1
+    assert demorado2 is True
+
+
+def test_transicionar_pendiente_devolucion_bloquea_whatsapp_422():
+    pedido = {
+        "id": "ped-1",
+        "estado": "pendiente",
+        "medico_asignado_id": "med-1",
+        "creado_por_usuario_id": "rec-1",
+        "tipo_pedido_id": "tipo-1",
+        "paciente_id": "pac-1",
+    }
+    sb = FakeSupabase(tables={"pedidos_medicos": [pedido]})
+    actor = _make_actor(prestador_id="med-1", perms=[("pendientes-medicos", "resolver")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        with pytest.raises(HTTPException) as exc:
+            svc.transicionar_pedido(
+                actor,
+                "ped-1",
+                PedidoEstadoUpdate(estado="pendiente_devolucion", enviar_whatsapp=True),
+            )
+    assert exc.value.status_code == 422
+
+
+def test_transicionar_pendiente_devolucion_a_hecho_por_recepcion():
+    pedido = {
+        "id": "ped-1",
+        "estado": "pendiente_devolucion",
+        "medico_asignado_id": "med-otro",
+        "creado_por_usuario_id": "rec-otra",
+        "tipo_pedido_id": "tipo-1",
+        "paciente_id": "pac-1",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    updated_row = {**pedido, "estado": "hecho", "comunicado_por_usuario_id": "rec-1"}
+    sb = FakeSupabase(
+        tables={
+            "pedidos_medicos": [pedido],
+            "pacientes": [{"id": "pac-1", "nombre": "Ana"}],
+            "tipos_pedido_medico": [{"id": "tipo-1", "nombre": "Ver Estudios"}],
+            "prestadores": [{"id": "med-otro", "nombre_apellido": "Dra. Test"}],
+            "usuarios_perfil": [{"id": "rec-otra", "nombre_completo": "Recep"}],
+        },
+        rpc_results={"transicionar_pedido_medico": [updated_row]},
+    )
+    actor = _make_actor(uid="rec-1", rol="recepcion", prestador_id=None, perms=[("pendientes-medicos", "crear")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        out, should_wa = svc.transicionar_pedido(actor, "ped-1", PedidoEstadoUpdate(estado="hecho"))
+    assert out["estado"] == "hecho"
+    assert should_wa is False
+    assert sb.rpc_calls[0][0] == "transicionar_pedido_medico"
+
+
+def test_transicionar_pendiente_devolucion_a_pendiente_requiere_motivo():
+    pedido = {
+        "id": "ped-1",
+        "estado": "pendiente_devolucion",
+        "medico_asignado_id": "med-1",
+        "creado_por_usuario_id": "rec-1",
+        "tipo_pedido_id": "tipo-1",
+        "paciente_id": "pac-1",
+    }
+    sb = FakeSupabase(tables={"pedidos_medicos": [pedido]})
+    actor = _make_actor(uid="rec-1", rol="recepcion", prestador_id=None, perms=[("pendientes-medicos", "crear")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        with pytest.raises(HTTPException) as exc:
+            svc.transicionar_pedido(actor, "ped-1", PedidoEstadoUpdate(estado="pendiente", motivo="no"))
+    assert exc.value.status_code == 422
+
+
+def test_registrar_intento_contacto_rpc():
+    from app.schemas.pendientes_medicos import IntentoContactoRequest
+
+    pedido = {
+        "id": "ped-1",
+        "estado": "pendiente_devolucion",
+        "medico_asignado_id": "med-1",
+        "creado_por_usuario_id": "rec-1",
+        "tipo_pedido_id": "tipo-1",
+        "paciente_id": "pac-1",
+        "intentos_contacto": 0,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    updated_row = {**pedido, "intentos_contacto": 1, "ultimo_intento_contacto_nota": "No atiende"}
+    sb = FakeSupabase(
+        tables={
+            "pedidos_medicos": [pedido],
+            "pacientes": [{"id": "pac-1", "nombre": "Ana"}],
+            "tipos_pedido_medico": [{"id": "tipo-1", "nombre": "Ver Estudios"}],
+            "prestadores": [{"id": "med-1", "nombre_apellido": "Dra. Test"}],
+            "usuarios_perfil": [{"id": "rec-1", "nombre_completo": "Recep"}],
+        },
+        rpc_results={"registrar_intento_contacto_pedido": [updated_row]},
+    )
+    actor = _make_actor(uid="rec-1", rol="recepcion", prestador_id=None, perms=[("pendientes-medicos", "crear")])
+    with patch.object(svc, "_get_sb", return_value=sb):
+        out = svc.registrar_intento_contacto(actor, "ped-1", IntentoContactoRequest(nota="No atiende"))
+    assert out["intentos_contacto"] == 1
+    assert out["ultimo_intento_contacto_nota"] == "No atiende"
