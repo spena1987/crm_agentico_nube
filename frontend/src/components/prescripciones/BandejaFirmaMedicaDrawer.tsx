@@ -52,7 +52,7 @@ const ORIGEN_LABELS: Record<OrigenPrescripcion, string> = {
   historia_clinica: 'Historia Clínica',
 }
 
-export default function BandejaFirmaMedicaDrawer({
+export function BandejaFirmaMedicaContent({
   isOpen,
   onClose,
   onPendingCountChange,
@@ -623,4 +623,8 @@ export default function BandejaFirmaMedicaDrawer({
       />
     </>
   )
+}
+
+export default function BandejaFirmaMedicaDrawer(props: BandejaFirmaMedicaDrawerProps) {
+  return <BandejaFirmaMedicaContent {...props} />
 }

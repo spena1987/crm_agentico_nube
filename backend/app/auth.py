@@ -421,11 +421,16 @@ class MisPacientesActorContext:
 def resolve_authenticated_rbac_actor(
     request: Request,
     allowed_permissions: Sequence[Tuple[str, str]],
+    allow_admin_bypass: bool = False,
+    admin_extra_permissions: Optional[Sequence[Tuple[str, str]]] = None,
 ) -> MisPacientesActorContext:
     """
-    Valida que el usuario autenticado posea alguno de los permisos indicados en `rol_permisos`
-    (sin bypass para 'admin'). A diferencia de `resolve_authenticated_physician`, no exige
-    fila en `public.prestadores`; devuelve `geclisa_pre_id` opcional si existe vínculo activo.
+    Valida que el usuario autenticado posea alguno de los permisos indicados en `rol_permisos`.
+    Por defecto no aplica bypass para 'admin' (retrocompatible con `mis-pacientes`).
+    Con `allow_admin_bypass=True`, los roles 'admin'/'superadmin' reciben todos los permisos
+    de `allowed_permissions` y `admin_extra_permissions`.
+    A diferencia de `resolve_authenticated_physician`, no exige fila en `public.prestadores`;
+    devuelve `geclisa_pre_id` y `prestador_id` opcionales si existe vínculo activo.
     """
     user_state = getattr(request.state, "user", None) or {}
     uid = (user_state.get("sub") or user_state.get("id") or "").strip()
@@ -461,23 +466,35 @@ def resolve_authenticated_rbac_actor(
         rol_obj = rol_obj[0] if rol_obj else {}
     rol_codigo = (rol_obj.get("codigo") or "").strip().lower()
     rol_id = prof.get("rol_id")
-    if not rol_id:
+    if not rol_id and not (allow_admin_bypass and rol_codigo in ("admin", "superadmin")):
         raise HTTPException(status_code=403, detail="Tu usuario no tiene un rol asignado.")
 
-    perm_res = (
-        supabase.table("rol_permisos")
-        .select("modulo_codigo, accion, permitido")
-        .eq("rol_id", str(rol_id))
-        .eq("modulo_codigo", "mis-pacientes")
-        .eq("permitido", True)
-        .execute()
+    all_modules = sorted(
+        {m for m, _ in allowed_permissions}
+        | {m for m, _ in (admin_extra_permissions or [])}
     )
-    permisos_set = {
-        (str(row.get("modulo_codigo") or "").strip(), str(row.get("accion") or "").strip())
-        for row in (perm_res.data or [])
-    }
 
-    if not any((m, a) in permisos_set for m, a in allowed_permissions):
+    permisos_set = set()
+    if rol_id and all_modules:
+        perm_res = (
+            supabase.table("rol_permisos")
+            .select("modulo_codigo, accion, permitido")
+            .eq("rol_id", str(rol_id))
+            .in_("modulo_codigo", all_modules)
+            .eq("permitido", True)
+            .execute()
+        )
+        permisos_set = {
+            (str(row.get("modulo_codigo") or "").strip(), str(row.get("accion") or "").strip())
+            for row in (perm_res.data or [])
+        }
+
+    is_admin_bypass = allow_admin_bypass and rol_codigo in ("admin", "superadmin")
+    if is_admin_bypass:
+        permisos_set |= set(allowed_permissions)
+        if admin_extra_permissions:
+            permisos_set |= set(admin_extra_permissions)
+    elif not any((m, a) in permisos_set for m, a in allowed_permissions):
         perms_label = ", ".join(f"'{m}:{a}'" for m, a in allowed_permissions)
         raise HTTPException(
             status_code=403,
