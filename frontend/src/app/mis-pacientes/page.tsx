@@ -1,22 +1,28 @@
 'use client'
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, KeyRound, Loader2, RefreshCw } from 'lucide-react'
+import { AlertCircle, Droplets, KeyRound, Loader2, RefreshCw, Stethoscope, Users } from 'lucide-react'
 import ModalHistoriaClinica from '@/components/ModalHistoriaClinica'
 import ModalSesionGeclisa from '@/components/prescripciones/ModalSesionGeclisa'
+import BandejaDilatacion from '@/components/mis-pacientes/BandejaDilatacion'
 import ModalDetalleTurno from '@/components/mis-pacientes/ModalDetalleTurno'
 import MisPacientesFiltros from '@/components/mis-pacientes/MisPacientesFiltros'
 import MisPacientesHeader from '@/components/mis-pacientes/MisPacientesHeader'
 import PacienteEnCursoBanner from '@/components/mis-pacientes/PacienteEnCursoBanner'
 import TurnoMedicoRow from '@/components/mis-pacientes/TurnoMedicoRow'
+import { buildDilatacionSlotKey } from '@/components/mis-pacientes/turnoVisualState'
 import '@/components/mis-pacientes/mis-pacientes.css'
+import { usePermissions } from '@/hooks/usePermissions'
 import { apiFetch } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
 import {
+  EstadoDilatacion,
   GeclisaDegradedError,
   GeclisaSessionError,
   misPacientesApi,
+  PrestadorSelectorItem,
   ProfileUnlinkedError,
+  TurnoDilatacionRecord,
   TurnoMisPacientes,
 } from '@/lib/misPacientesApi'
 import { prescripcionesApi, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
@@ -60,13 +66,39 @@ function normalizeCatalogList(raw: any): { id: number; label: string }[] {
     .filter((x: { id: number }) => x.id > 0)
 }
 
-function buildActionPayload(turno: TurnoMisPacientes) {
+function buildActionPayload(turno: TurnoMisPacientes, fecha?: string) {
   return {
     turno_id: turno.turnoId ?? turno.turId ?? turno.id,
     me_id: turno.meId ?? null,
     ficha_id: turno.fichaId ?? turno.ficId ?? null,
+    fecha,
     payload: turno,
   }
+}
+
+type ActiveTab = 'mi_agenda' | 'dilatacion' | 'agenda_otros'
+
+function mergeDilatacionRecord(
+  prev: Map<string, TurnoDilatacionRecord>,
+  incoming: TurnoDilatacionRecord
+): Map<string, TurnoDilatacionRecord> {
+  const key = incoming.slot_key
+  if (!key) return prev
+  const existing = prev.get(key)
+  if (existing) {
+    const incMs = Date.parse(incoming.updated_at || '')
+    const exMs = Date.parse(existing.updated_at || '')
+    if (!Number.isNaN(incMs) && !Number.isNaN(exMs) && incMs < exMs) {
+      return prev
+    }
+  }
+  const next = new Map(prev)
+  if (incoming.estado) {
+    next.set(key, incoming)
+  } else {
+    next.delete(key)
+  }
+  return next
 }
 
 function getTurnoKey(turno: TurnoMisPacientes, idx: number): string {
@@ -97,11 +129,39 @@ function readSessionFilters(): SavedSessionFilters | null {
 
 export default function MisPacientesPage() {
   const initialSaved = useMemo(() => readSessionFilters(), [])
+  const { profile, can, loading: permsLoading } = usePermissions()
+  const hasPreId = Boolean(profile?.geclisa_pre_id && Number(profile.geclisa_pre_id) > 0)
+  const canDilatacion = can('mis-pacientes', 'gestionar_dilatacion')
+  const canVerAgendaOtros = can('mis-pacientes', 'ver_agenda_otros')
+  const [activeTab, setActiveTab] = useState<ActiveTab>('mi_agenda')
+  const tabInitializedRef = useRef(false)
+
+  useEffect(() => {
+    if (permsLoading || tabInitializedRef.current) return
+    tabInitializedRef.current = true
+    if (hasPreId) {
+      setActiveTab('mi_agenda')
+    } else if (canDilatacion) {
+      setActiveTab('dilatacion')
+    } else if (canVerAgendaOtros) {
+      setActiveTab('agenda_otros')
+    } else {
+      setActiveTab('dilatacion')
+    }
+  }, [permsLoading, hasPreId, canDilatacion, canVerAgendaOtros])
 
   const [fecha, setFecha] = useState<string>(() => initialSaved?.fecha || getTodayIso())
   const [sesionEstado, setSesionEstado] = useState<SesionGeclisaEstado | null>(null)
   const [modalSesionOpen, setModalSesionOpen] = useState(false)
   const [profileUnlinkedMsg, setProfileUnlinkedMsg] = useState<string | null>(null)
+
+  const [dilatacionMap, setDilatacionMap] = useState<Map<string, TurnoDilatacionRecord>>(() => new Map())
+  const [loadingDilatacion, setLoadingDilatacion] = useState(false)
+
+  const [prestadoresList, setPrestadoresList] = useState<PrestadorSelectorItem[]>([])
+  const [selectedPreId, setSelectedPreId] = useState<number | ''>('')
+  const [turnosOtros, setTurnosOtros] = useState<TurnoMisPacientes[]>([])
+  const [loadingOtros, setLoadingOtros] = useState(false)
 
   const [catalogosLoaded, setCatalogosLoaded] = useState(false)
   const [ubicaciones, setUbicaciones] = useState<{ id: number; label: string }[]>([])
@@ -151,9 +211,184 @@ export default function MisPacientesPage() {
   const pacientesCacheRef = useRef<Record<number, any>>({})
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowMs(Date.now()), 60000)
+    const id = window.setInterval(() => setNowMs(Date.now()), 30000)
     return () => window.clearInterval(id)
   }, [])
+
+  const loadDilataciones = useCallback(async (silent = false) => {
+    if (!silent) setLoadingDilatacion(true)
+    try {
+      const items = await misPacientesApi.getDilataciones(fecha)
+      setDilatacionMap((prev) => {
+        const next = new Map<string, TurnoDilatacionRecord>()
+        for (const it of items) {
+          if (it.estado && it.slot_key) {
+            const existing = prev.get(it.slot_key)
+            if (existing) {
+              const incMs = Date.parse(it.updated_at || '')
+              const exMs = Date.parse(existing.updated_at || '')
+              if (!Number.isNaN(incMs) && !Number.isNaN(exMs) && exMs > incMs && existing.fecha === fecha) {
+                if (existing.estado) next.set(it.slot_key, existing)
+                continue
+              }
+            }
+            next.set(it.slot_key, it)
+          }
+        }
+        return next
+      })
+    } catch (err: any) {
+      if (!silent) {
+        setErrorMsg(err?.message || 'No se pudieron cargar los estados de dilatación.')
+      }
+    } finally {
+      if (!silent) setLoadingDilatacion(false)
+    }
+  }, [fecha])
+
+  // Canal unico Supabase Realtime filtrado por fecha (sin REPLICA IDENTITY FULL ni re-fetch a Geclisa)
+  useEffect(() => {
+    loadDilataciones(false)
+    let hasSubscribedOnce = false
+    const channel = supabase
+      .channel(`dilatacion:${fecha}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'turnos_dilatacion',
+          filter: `fecha=eq.${fecha}`,
+        },
+        (payload: any) => {
+          const row = payload?.new as TurnoDilatacionRecord | undefined
+          if (!row || !row.slot_key) return
+          setDilatacionMap((prev) => mergeDilatacionRecord(prev, row))
+        }
+      )
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          if (hasSubscribedOnce) {
+            loadDilataciones(true)
+          }
+          hasSubscribedOnce = true
+        }
+      })
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        loadDilataciones(true)
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      supabase.removeChannel(channel)
+    }
+  }, [fecha, loadDilataciones])
+
+  // Cargar selector de prestadores cuando se habilita Agenda por medico
+  useEffect(() => {
+    if (!canVerAgendaOtros || activeTab !== 'agenda_otros' || prestadoresList.length > 0) return
+    misPacientesApi
+      .getPrestadores()
+      .then((items) => setPrestadoresList(items))
+      .catch((err: any) => {
+        setErrorMsg(err?.message || 'No se pudieron cargar los prestadores.')
+      })
+  }, [canVerAgendaOtros, activeTab, prestadoresList.length])
+
+  const loadTurnosOtros = useCallback(async () => {
+    if (!canVerAgendaOtros || !selectedPreId) {
+      setTurnosOtros([])
+      return
+    }
+    setLoadingOtros(true)
+    setErrorMsg(null)
+    try {
+      const res = await misPacientesApi.getTurnosPorDiaResult({
+        fecha,
+        pre_id: Number(selectedPreId),
+        ocultar_turnos_libres: ocultarLibres,
+      })
+      setTurnosOtros(res.items)
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'No se pudo cargar la agenda del prestador.')
+    } finally {
+      setLoadingOtros(false)
+    }
+  }, [canVerAgendaOtros, selectedPreId, fecha, ocultarLibres])
+
+  useEffect(() => {
+    if (activeTab === 'agenda_otros' && selectedPreId) {
+      loadTurnosOtros()
+    }
+  }, [activeTab, selectedPreId, loadTurnosOtros])
+
+  const handleChangeDilatacionFromTurno = async (
+    turno: TurnoMisPacientes,
+    estado: EstadoDilatacion | null,
+    overridePreId?: number,
+    overridePreNombre?: string
+  ) => {
+    const preId = Number(
+      overridePreId ?? turno.preId ?? profile?.geclisa_pre_id ?? 0
+    )
+    if (!preId) {
+      setErrorMsg('No se pudo determinar el prestador (geclisa_pre_id) para este turno.')
+      return
+    }
+    const nombreRaw =
+      turno.pacienteNombre ||
+      turno.nombreCompleto ||
+      turno.apellidoNombre ||
+      turno.paciente ||
+      'Sin nombre'
+    const nombre = String(nombreRaw).replace(/\s+/g, ' ').replace(/\s*,\s*/g, ', ').trim()
+    const ubicMatch = ubicaciones.find((u) => u.id === Number(turno.ubicId ?? ubicId ?? 0))
+    const consMatch = consultorios.find((c) => c.id === Number(turno.consId ?? consId ?? 0))
+
+    try {
+      const updated = await misPacientesApi.setDilatacion({
+        fecha,
+        geclisa_pre_id: preId,
+        turno_id: turno.turnoId ?? turno.turId ?? turno.id ?? null,
+        me_id: turno.meId ?? null,
+        ficha_id: turno.fichaId ?? turno.ficId ?? null,
+        estado,
+        paciente_nombre: nombre,
+        hora_turno: String(turno.hsIni || turno.hora || turno.horaTurno || '').trim() || null,
+        prestador_nombre:
+          overridePreNombre || profile?.geclisa_prestador_nombre || profile?.nombre_completo || null,
+        ubic_id: Number(turno.ubicId ?? ubicId ?? 0) || null,
+        ubicacion_nombre: String(turno.ubicacion || ubicMatch?.label || '').trim() || null,
+        cons_id: Number(turno.consId ?? consId ?? 0) || null,
+        consultorio_nombre: String(turno.consultorio || consMatch?.label || '').trim() || null,
+      })
+      setDilatacionMap((prev) => mergeDilatacionRecord(prev, updated))
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'No se pudo actualizar el estado de dilatación.')
+    }
+  }
+
+  const handleChangeDilatacionFromBandeja = async (
+    record: TurnoDilatacionRecord,
+    estado: EstadoDilatacion | null
+  ) => {
+    try {
+      const updated = await misPacientesApi.setDilatacion({
+        fecha: record.fecha,
+        geclisa_pre_id: record.geclisa_pre_id,
+        turno_id: record.turno_id,
+        me_id: record.me_id,
+        ficha_id: record.ficha_id,
+        estado,
+      })
+      setDilatacionMap((prev) => mergeDilatacionRecord(prev, updated))
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'No se pudo actualizar el estado de dilatación.')
+    }
+  }
 
   const markSesionInactive = useCallback(() => {
     setSesionEstado((prev) => ({
@@ -312,9 +547,10 @@ export default function MisPacientesPage() {
   }, [loadCatalogos, loadTurnos])
 
   useEffect(() => {
+    if (permsLoading || !hasPreId) return
     checkSesionEstado()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [permsLoading, hasPreId])
 
   useEffect(() => {
     if (sesionEstado?.activa && !profileUnlinkedMsg) {
@@ -392,7 +628,7 @@ export default function MisPacientesPage() {
       if (hasActive) {
         await misPacientesApi.cerrarEnCurso()
       }
-      await misPacientesApi.marcarEnCurso(buildActionPayload(turno))
+      await misPacientesApi.marcarEnCurso(buildActionPayload(turno, fecha))
       setInfoMsg('Paciente marcado en curso.')
     })
   }
@@ -406,14 +642,15 @@ export default function MisPacientesPage() {
 
   const handleMarcarAtendido = (turno: TurnoMisPacientes) => {
     runProtectedMutation('Marcar atendido', async () => {
-      await misPacientesApi.marcarAtendido(buildActionPayload(turno))
+      await misPacientesApi.marcarAtendido(buildActionPayload(turno, fecha))
       setInfoMsg('Turno marcado como atendido.')
+      loadDilataciones(true)
     })
   }
 
   const handleMarcarNoAtendido = (turno: TurnoMisPacientes) => {
     runProtectedMutation('Marcar no atendido', async () => {
-      await misPacientesApi.marcarNoAtendido(buildActionPayload(turno))
+      await misPacientesApi.marcarNoAtendido(buildActionPayload(turno, fecha))
       setInfoMsg('Turno marcado como no atendido.')
     })
   }
@@ -559,9 +796,10 @@ export default function MisPacientesPage() {
     }
 
     try {
-      await misPacientesApi.marcarAtendido(buildActionPayload(turno))
+      await misPacientesApi.marcarAtendido(buildActionPayload(turno, fecha))
       setInfoMsg('Historia Clínica abierta y turno marcado como atendido en Geclisa.')
       loadTurnos(true)
+      loadDilataciones(true)
     } catch (err: any) {
       if (err instanceof GeclisaSessionError) {
         markSesionInactive()
@@ -602,7 +840,7 @@ export default function MisPacientesPage() {
     })
   }, [turnos, searchText, ocultarAtendidosNoRecep, soloSinDiagnostico])
 
-  if (profileUnlinkedMsg) {
+  if (profileUnlinkedMsg && !canDilatacion && !canVerAgendaOtros) {
     return (
       <div className="mx-auto max-w-2xl p-6">
         <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 space-y-3">
@@ -619,6 +857,21 @@ export default function MisPacientesPage() {
     )
   }
 
+  const dilatacionRecords = useMemo(() => Array.from(dilatacionMap.values()), [dilatacionMap])
+  const selectedPrestadorNombre = useMemo(
+    () => prestadoresList.find((p) => p.geclisa_pre_id === Number(selectedPreId))?.nombre,
+    [prestadoresList, selectedPreId]
+  )
+
+  const handleRefreshActiveTab = () => {
+    loadDilataciones(false)
+    if (activeTab === 'mi_agenda' && hasPreId && !profileUnlinkedMsg) {
+      loadDatosYTurnos()
+    } else if (activeTab === 'agenda_otros' && selectedPreId) {
+      loadTurnosOtros()
+    }
+  }
+
   return (
     <div className="mx-auto max-w-7xl space-y-4 p-4 sm:p-6">
       <MisPacientesHeader
@@ -626,17 +879,72 @@ export default function MisPacientesPage() {
         onFechaChange={setFecha}
         onHoy={() => setFecha(getTodayIso())}
         onStepDia={(delta) => setFecha((prev) => addDaysIso(prev, delta))}
-        onRefresh={loadDatosYTurnos}
-        loading={loading}
+        onRefresh={handleRefreshActiveTab}
+        loading={activeTab === 'mi_agenda' ? loading : activeTab === 'dilatacion' ? loadingDilatacion : loadingOtros}
         sesionEstado={sesionEstado}
         onAbrirModalSesion={() => setModalSesionOpen(true)}
         nivelesPrivacidad={nivelesPrivacidad}
         nivelPrivacidadId={nivelPrivacidadId}
         onCambiarPrivacidad={handleCambiarPrivacidad}
         savingPrivacidad={savingPrivacidad}
+        showGeclisaControls={hasPreId && activeTab === 'mi_agenda'}
       />
 
-      {!sesionEstado?.activa && (
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white p-1.5 shadow-xs">
+        {hasPreId && !profileUnlinkedMsg && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('mi_agenda')}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'mi_agenda'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <Stethoscope className="h-3.5 w-3.5" />
+            Mi agenda
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setActiveTab('dilatacion')}
+          className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+            activeTab === 'dilatacion'
+              ? 'bg-teal-700 text-white'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <Droplets className="h-3.5 w-3.5" />
+          En dilatación
+          {dilatacionRecords.length > 0 && (
+            <span
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                activeTab === 'dilatacion'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              {dilatacionRecords.length}
+            </span>
+          )}
+        </button>
+        {canVerAgendaOtros && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('agenda_otros')}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+              activeTab === 'agenda_otros'
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" />
+            Agenda por médico
+          </button>
+        )}
+      </div>
+
+      {activeTab === 'mi_agenda' && hasPreId && !sesionEstado?.activa && (
         <div className="flex flex-col gap-3 rounded-2xl border border-amber-200 bg-amber-50 p-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-2.5 text-sm text-amber-900">
             <KeyRound className="h-4 w-4 shrink-0" />
@@ -690,67 +998,153 @@ export default function MisPacientesPage() {
         </div>
       )}
 
-      <MisPacientesFiltros
-        ubicaciones={ubicaciones}
-        consultorios={consultorios}
-        servicios={servicios}
-        ubicId={ubicId}
-        consId={consId}
-        servId={servId}
-        onUbicChange={setUbicId}
-        onConsChange={setConsId}
-        onServChange={setServId}
-        ocultarLibres={ocultarLibres}
-        ocultarAtendidosNoRecep={ocultarAtendidosNoRecep}
-        soloSinDiagnostico={soloSinDiagnostico}
-        onOcultarLibresChange={setOcultarLibres}
-        onOcultarAtendidosChange={setOcultarAtendidosNoRecep}
-        onSoloSinDiagnosticoChange={setSoloSinDiagnostico}
-        searchText={searchText}
-        onSearchTextChange={setSearchText}
-        onGuardarFiltros={handleGuardarFiltros}
-        savingFiltros={savingFiltros}
-      />
+      {activeTab === 'dilatacion' && (
+        <BandejaDilatacion
+          records={dilatacionRecords}
+          loading={loadingDilatacion}
+          nowMs={nowMs}
+          canMutate={canDilatacion || hasPreId}
+          onChangeEstado={handleChangeDilatacionFromBandeja}
+        />
+      )}
 
-      <PacienteEnCursoBanner
-        pacienteEnCurso={pacienteEnCurso}
-        onCerrarEnCurso={handleCerrarEnCurso}
-        onAbrirHistoriaClinica={handleAbrirHistoriaClinica}
-        busy={actionBusy}
-      />
+      {activeTab === 'agenda_otros' && canVerAgendaOtros && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3">
+            <label className="text-xs font-semibold text-slate-600">Prestador:</label>
+            <select
+              value={selectedPreId}
+              onChange={(e) => setSelectedPreId(e.target.value ? Number(e.target.value) : '')}
+              className="min-w-[240px] rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 focus:border-teal-500 focus:outline-none"
+            >
+              <option value="">Seleccionar médico...</option>
+              {prestadoresList.map((p) => (
+                <option key={p.geclisa_pre_id} value={p.geclisa_pre_id}>
+                  {p.nombre}
+                </option>
+              ))}
+            </select>
+            <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600">
+              Modo solo lectura (acciones clínicas deshabilitadas)
+            </span>
+          </div>
 
-      <div className="space-y-2">
-        {loading ? (
-          <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin text-teal-600" />
-            Cargando turnos desde Geclisa...
+          {!selectedPreId ? (
+            <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+              Seleccioná un médico para consultar su agenda del día.
+            </div>
+          ) : loadingOtros ? (
+            <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin text-teal-600" />
+              Cargando agenda...
+            </div>
+          ) : turnosOtros.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+              No hay turnos para este médico en la fecha seleccionada.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {turnosOtros.map((turno, idx) => {
+                const key = getTurnoKey(turno, idx)
+                const dKey = buildDilatacionSlotKey(turno)
+                return (
+                  <TurnoMedicoRow
+                    key={key}
+                    turno={turno}
+                    nowMs={nowMs}
+                    busy={actionBusy}
+                    readOnly={true}
+                    dilatacion={dKey ? dilatacionMap.get(dKey) ?? null : null}
+                    canMutateDilatacion={canDilatacion}
+                    onChangeDilatacion={(t, estado) =>
+                      handleChangeDilatacionFromTurno(
+                        t,
+                        estado,
+                        Number(selectedPreId),
+                        selectedPrestadorNombre
+                      )
+                    }
+                    onMarcarEnCurso={() => {}}
+                    onMarcarAtendido={() => {}}
+                    onAbrirHistoriaClinica={() => {}}
+                    onDoubleClickAbrir={() => {}}
+                    onVerDetalle={setDetalleTurno}
+                  />
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'mi_agenda' && hasPreId && (
+        <>
+          <MisPacientesFiltros
+            ubicaciones={ubicaciones}
+            consultorios={consultorios}
+            servicios={servicios}
+            ubicId={ubicId}
+            consId={consId}
+            servId={servId}
+            onUbicChange={setUbicId}
+            onConsChange={setConsId}
+            onServChange={setServId}
+            ocultarLibres={ocultarLibres}
+            ocultarAtendidosNoRecep={ocultarAtendidosNoRecep}
+            soloSinDiagnostico={soloSinDiagnostico}
+            onOcultarLibresChange={setOcultarLibres}
+            onOcultarAtendidosChange={setOcultarAtendidosNoRecep}
+            onSoloSinDiagnosticoChange={setSoloSinDiagnostico}
+            searchText={searchText}
+            onSearchTextChange={setSearchText}
+            onGuardarFiltros={handleGuardarFiltros}
+            savingFiltros={savingFiltros}
+          />
+
+          <PacienteEnCursoBanner
+            pacienteEnCurso={pacienteEnCurso}
+            onCerrarEnCurso={handleCerrarEnCurso}
+            onAbrirHistoriaClinica={handleAbrirHistoriaClinica}
+            busy={actionBusy}
+          />
+
+          <div className="space-y-2">
+            {loading ? (
+              <div className="flex items-center justify-center rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-teal-600" />
+                Cargando turnos desde Geclisa...
+              </div>
+            ) : turnosFiltrados.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
+                No hay turnos para la fecha y filtros seleccionados.
+              </div>
+            ) : (
+              turnosFiltrados.map((turno, idx) => {
+                const key = getTurnoKey(turno, idx)
+                const dKey = buildDilatacionSlotKey(turno)
+                return (
+                  <TurnoMedicoRow
+                    key={key}
+                    turno={turno}
+                    nowMs={nowMs}
+                    selectedLibreKey={selectedLibreKey}
+                    onSelectLibre={setSelectedLibreKey}
+                    busy={actionBusy}
+                    dilatacion={dKey ? dilatacionMap.get(dKey) ?? null : null}
+                    canMutateDilatacion={true}
+                    onChangeDilatacion={(t, estado) => handleChangeDilatacionFromTurno(t, estado)}
+                    onMarcarEnCurso={handleMarcarEnCurso}
+                    onMarcarAtendido={handleMarcarAtendido}
+                    onAbrirHistoriaClinica={handleAbrirHistoriaClinica}
+                    onDoubleClickAbrir={handleDobleClicTurno}
+                    onVerDetalle={setDetalleTurno}
+                  />
+                )
+              })
+            )}
           </div>
-        ) : turnosFiltrados.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 bg-white py-12 text-center text-sm text-slate-500">
-            No hay turnos para la fecha y filtros seleccionados.
-          </div>
-        ) : (
-          turnosFiltrados.map((turno, idx) => {
-            const key = getTurnoKey(turno, idx)
-            return (
-              <TurnoMedicoRow
-                key={key}
-                turno={turno}
-                nowMs={nowMs}
-                selectedLibreKey={selectedLibreKey}
-                onSelectLibre={setSelectedLibreKey}
-                busy={actionBusy}
-                onMarcarEnCurso={handleMarcarEnCurso}
-                onMarcarAtendido={handleMarcarAtendido}
-                onMarcarNoAtendido={handleMarcarNoAtendido}
-                onAbrirHistoriaClinica={handleAbrirHistoriaClinica}
-                onDoubleClickAbrir={handleDobleClicTurno}
-                onVerDetalle={setDetalleTurno}
-              />
-            )
-          })
-        )}
-      </div>
+        </>
+      )}
 
       <ModalSesionGeclisa
         isOpen={modalSesionOpen}
@@ -768,6 +1162,15 @@ export default function MisPacientesPage() {
         turno={detalleTurno}
         onClose={() => setDetalleTurno(null)}
         onAbrirHistoriaClinica={handleAbrirHistoriaClinica}
+        onMarcarNoAtendido={handleMarcarNoAtendido}
+        canRevertNoAtendido={
+          activeTab === 'mi_agenda' &&
+          hasPreId &&
+          Boolean(sesionEstado?.activa) &&
+          Boolean(detalleTurno?.meId && Number(detalleTurno.meId) > 0) &&
+          detalleTurno?.atendido === true
+        }
+        busy={actionBusy}
       />
 
       {openingHcLabel && (

@@ -30,6 +30,7 @@ interface MisPacientesHeaderProps {
   nivelPrivacidadId: number | ''
   onCambiarPrivacidad: (nivelId: number) => void
   savingPrivacidad: boolean
+  showGeclisaControls?: boolean
 }
 
 export default function MisPacientesHeader({
@@ -45,6 +46,7 @@ export default function MisPacientesHeader({
   nivelPrivacidadId,
   onCambiarPrivacidad,
   savingPrivacidad,
+  showGeclisaControls = true,
 }: MisPacientesHeaderProps) {
   return (
     <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
@@ -96,7 +98,7 @@ export default function MisPacientesHeader({
             </button>
           </div>
 
-          {nivelesPrivacidad.length > 0 && (
+          {showGeclisaControls && nivelesPrivacidad.length > 0 && (
             <select
               value={nivelPrivacidadId}
               disabled={savingPrivacidad}
@@ -126,27 +128,29 @@ export default function MisPacientesHeader({
             Actualizar
           </button>
 
-          <button
-            type="button"
-            onClick={onAbrirModalSesion}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
-              sesionEstado?.activa
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
-            }`}
-          >
-            {sesionEstado?.activa ? (
-              <>
-                <ShieldCheck className="h-3.5 w-3.5" />
-                Geclisa: {sesionEstado.geclisa_username}
-              </>
-            ) : (
-              <>
-                <KeyRound className="h-3.5 w-3.5" />
-                Iniciar sesión Geclisa
-              </>
-            )}
-          </button>
+          {showGeclisaControls && (
+            <button
+              type="button"
+              onClick={onAbrirModalSesion}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                sesionEstado?.activa
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                  : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+              }`}
+            >
+              {sesionEstado?.activa ? (
+                <>
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Geclisa: {sesionEstado.geclisa_username}
+                </>
+              ) : (
+                <>
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Iniciar sesión Geclisa
+                </>
+              )}
+            </button>
+          )}
         </div>
       </div>
     </div>
