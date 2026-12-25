@@ -840,6 +840,12 @@ export default function MisPacientesPage() {
     })
   }, [turnos, searchText, ocultarAtendidosNoRecep, soloSinDiagnostico])
 
+  const dilatacionRecords = useMemo(() => Array.from(dilatacionMap.values()), [dilatacionMap])
+  const selectedPrestadorNombre = useMemo(
+    () => prestadoresList.find((p) => p.geclisa_pre_id === Number(selectedPreId))?.nombre,
+    [prestadoresList, selectedPreId]
+  )
+
   if (profileUnlinkedMsg && !canDilatacion && !canVerAgendaOtros) {
     return (
       <div className="mx-auto max-w-2xl p-6">
@@ -856,12 +862,6 @@ export default function MisPacientesPage() {
       </div>
     )
   }
-
-  const dilatacionRecords = useMemo(() => Array.from(dilatacionMap.values()), [dilatacionMap])
-  const selectedPrestadorNombre = useMemo(
-    () => prestadoresList.find((p) => p.geclisa_pre_id === Number(selectedPreId))?.nombre,
-    [prestadoresList, selectedPreId]
-  )
 
   const handleRefreshActiveTab = () => {
     loadDilataciones(false)
