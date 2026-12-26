@@ -33,6 +33,7 @@ import {
   newIdempotencyKey
 } from '@/lib/prescripcionesApi'
 import { useAuth } from '@/context/AuthContext'
+import { usePermissions } from '@/context/PermissionsContext'
 import EditorIndicacionesClinicas, {
   ModuloIndicacionEditable,
   normalizarModulo,
@@ -54,6 +55,8 @@ export default function ModalEnviarIndicacionesQuirofano({
   onIndicacionesEnviadas
 }: ModalEnviarIndicacionesQuirofanoProps) {
   const { user } = useAuth()
+  const { can, profile } = usePermissions()
+  const canFirmarEmitir = can('prescripciones', 'firmar_emitir') && Boolean(profile?.geclisa_pre_id)
   const operadorNombre =
     (user as any)?.user_metadata?.nombre_completo ||
     (user as any)?.user_metadata?.full_name ||
@@ -262,7 +265,10 @@ export default function ModalEnviarIndicacionesQuirofano({
       }
       const res = await apiFetch('/api/indicaciones/preview-pdf', {
         method: 'POST',
-        body: JSON.stringify(payload)
+        body: JSON.stringify({
+          ...payload,
+          es_borrador: !canFirmarEmitir,
+        })
       })
       if (res.ok) {
         const blob = await res.blob()
@@ -740,15 +746,17 @@ export default function ModalEnviarIndicacionesQuirofano({
               <span>Enviar a Firma Médica</span>
             </button>
 
-            <button
-              type="button"
-              disabled={loading || enviando || enviandoBorrador || bloqueadaPorElectronica || !hasContenidoValido || !telefono}
-              onClick={handleEnviarWhatsApp}
-              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs flex items-center gap-1.5 shadow-md shadow-emerald-950/40 transition disabled:opacity-50"
-            >
-              {enviando ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
-              <span>🚀 Enviar Indicaciones por WhatsApp</span>
-            </button>
+            {canFirmarEmitir && (
+              <button
+                type="button"
+                disabled={loading || enviando || enviandoBorrador || bloqueadaPorElectronica || !hasContenidoValido || !telefono}
+                onClick={handleEnviarWhatsApp}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs flex items-center gap-1.5 shadow-md shadow-emerald-950/40 transition disabled:opacity-50"
+              >
+                {enviando ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
+                <span>🚀 Enviar Indicaciones por WhatsApp</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

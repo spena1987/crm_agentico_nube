@@ -4552,15 +4552,29 @@ def resolver_sugerencia_indicacion_api(payload: Dict[str, Any] = Body(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/indicaciones/preview-pdf")
-def preview_pdf_indicacion_api(payload: Dict[str, Any] = Body(...)):
+def preview_pdf_indicacion_api(request: Request, payload: Dict[str, Any] = Body(...)):
     """
     Genera en memoria el PDF de indicación médica con ReportLab y retorna los bytes para previsualización inmediata.
     """
     try:
         from app.services.indicaciones_pdf_service import generar_pdf_indicacion_medica
+        from app.auth import resolve_authenticated_physician
         from app.db import supabase
         datos_emision = dict(payload.get("datos_emision") or payload)
         config_diseno = payload.get("config_diseno") or {}
+
+        es_borrador = bool(payload.get("es_borrador"))
+        has_real_patient = bool(
+            datos_emision.get("paciente_id")
+            or payload.get("paciente_id")
+            or datos_emision.get("asesoria_id")
+            or payload.get("asesoria_id")
+        )
+        if not es_borrador and has_real_patient:
+            try:
+                resolve_authenticated_physician(request)
+            except HTTPException:
+                es_borrador = True
 
         # Si faltan datos demográficos clave del paciente, consultar en Supabase
         afiliado = datos_emision.get("paciente_afiliado")
@@ -4610,11 +4624,19 @@ def preview_pdf_indicacion_api(payload: Dict[str, Any] = Body(...)):
             except Exception as e_as:
                 logger.warning(f"Aviso obteniendo cirujano de asesoría en preview: {e_as}")
 
-        resultado = generar_pdf_indicacion_medica(datos_emision, config_diseno=config_diseno, guardar_en_disco=False)
+        resultado = generar_pdf_indicacion_medica(
+            datos_emision,
+            config_diseno=config_diseno,
+            guardar_en_disco=False,
+            es_borrador=es_borrador,
+        )
         return Response(
             content=resultado["pdf_bytes"],
             media_type="application/pdf",
-            headers={"Content-Disposition": "inline; filename=preview_indicacion.pdf"}
+            headers={
+                "Content-Disposition": "inline; filename=preview_indicacion.pdf",
+                "Cache-Control": "no-store",
+            }
         )
     except Exception as e:
         logger.error(f"Error generando preview de PDF de indicación: {e}")
@@ -4647,51 +4669,59 @@ def _resolver_operador_autenticado(request: Request) -> Tuple[str, str]:
 @app.post("/api/expediente-quirurgico/{asesoria_id}/emitir-indicaciones")
 def emitir_indicaciones_expediente_api(asesoria_id: str, request: Request, payload: Dict[str, Any] = Body(default={})):
     """
-    Emite la indicación médica oficial en Geclisa (POST /api/IndicacionesMedicas) bajo el médico seleccionado
-    por la asesora, genera el PDF institucional y opcionalmente envía el mensaje por WhatsApp al paciente.
+    Emite la indicación médica oficial a través de `prescripciones_service.emitir_directo()`
+    cuando la invoca un médico habilitado. Bloquea con HTTP 403 a usuarios no médicos.
     """
     try:
+        from app.auth import resolve_authenticated_physician
+        from app.services import prescripciones_service as rx_svc
+        try:
+            physician = resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir indicaciones directamente. Creá un borrador vía POST /api/prescripciones/borradores para la Bandeja de Firma Médica.",
+                )
+            raise
+
         _verificar_conflicto_prescripcion_legacy("asesoria_id", asesoria_id)
-        from app.services.indicaciones_service import emitir_indicaciones_expediente
-        operador_id, operador_nombre = _resolver_operador_autenticado(request)
-        enviar_wa = payload.get("enviar_whatsapp", True)
-        texto_override = payload.get("texto_indicaciones")
-        meds_override = payload.get("medicamentos")
-        cuidados_override = payload.get("cuidados_generales")
-        alarmas_override = payload.get("pautas_alarma")
-        usu_alta = payload.get("usu_alta") or operador_nombre
+        paciente_id = payload.get("paciente_id")
+        if not paciente_id and supabase and is_valid_uuid(asesoria_id):
+            as_res = supabase.table("asesorias_quirurgicas").select("paciente_id").eq("id", asesoria_id).limit(1).execute()
+            if as_res.data:
+                paciente_id = as_res.data[0].get("paciente_id")
+        if not paciente_id:
+            raise HTTPException(status_code=404, detail="No se pudo resolver el paciente del expediente quirúrgico.")
 
-        modulos = payload.get("modulos")
-        tipo_documento = payload.get("tipo_documento")
-        titulo_documento = payload.get("titulo_documento")
-        fecha_emision = payload.get("fecha_emision")
-        medico_id = payload.get("medico_id")
-        medico_nombre = payload.get("medico_nombre")
-        practica_nombre = payload.get("practica_nombre")
-        practica_codigo = payload.get("practica_codigo")
-        resultado = emitir_indicaciones_expediente(
-            asesoria_id=asesoria_id,
-            enviar_whatsapp=enviar_wa,
-            texto_override=texto_override,
-            medicamentos_override=meds_override,
-            cuidados_override=cuidados_override,
-            pautas_alarma_override=alarmas_override,
-            usu_alta=usu_alta,
-            modulos=modulos,
-            tipo_documento=tipo_documento,
-            titulo_documento=titulo_documento,
-            fecha_emision=fecha_emision,
-            medico_id_override=medico_id,
-            medico_nombre_override=medico_nombre,
-            practica_nombre_override=practica_nombre,
-            practica_codigo_override=practica_codigo,
-            operador_id=operador_id,
-            operador_nombre=operador_nombre
+        modulos = payload.get("modulos") or []
+        texto_ind = payload.get("texto_indicaciones") or rx_svc.consolidar_texto_indicacion(modulos=modulos)
+        if not (texto_ind and str(texto_ind).strip()):
+            raise HTTPException(status_code=422, detail="Debe incluir texto o módulos de indicaciones médicas.")
+
+        emit_res = rx_svc.emitir_directo(
+            {
+                "tipo": "certificado" if payload.get("tipo_documento") == "certificado" else "indicacion",
+                "origen": "asesoramiento",
+                "paciente_id": paciente_id,
+                "asesoria_id": asesoria_id,
+                "idempotency_key": payload.get("idempotency_key") or str(uuid.uuid4()),
+                "titulo_documento": payload.get("titulo_documento") or "INDICACIONES MÉDICAS",
+                "diagnostico": payload.get("practica_nombre") or "Cirugía oftalmológica",
+                "texto_indicacion": texto_ind,
+                "enviar_whatsapp": bool(payload.get("enviar_whatsapp", True)),
+                "telefono_confirmado": payload.get("telefono_override"),
+            },
+            physician=physician,
         )
-        if not resultado.get("success"):
-            raise HTTPException(status_code=400, detail=resultado.get("error", "Error al emitir indicación."))
-
-        return resultado
+        p = emit_res.get("prescripcion") or {}
+        return {
+            "success": True,
+            "prescripcion": p,
+            "geclisa_im_id": p.get("geclisa_im_id"),
+            "whatsapp_status": p.get("whatsapp_status"),
+            "pdf_url": f"/api/prescripciones/{p['id']}/pdf" if p.get("id") else None,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -4767,9 +4797,19 @@ def get_versiones_emision_indicacion_api(emision_id: str):
 @app.put("/api/indicaciones/emisiones/{emision_id}/reeditar")
 def reeditar_indicacion_api(emision_id: str, request: Request, payload: Dict[str, Any] = Body(...)):
     """
-    Permite reeditar una indicación médica emitida: modifica fármacos/texto/módulos, crea una nueva versión auditada, genera PDF versionado y opcionalmente reenvía por WhatsApp.
+    Permite reeditar una indicación médica emitida únicamente a médicos habilitados (HTTP 403 a no médicos).
     """
     try:
+        from app.auth import resolve_authenticated_physician
+        try:
+            resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir o reeditar indicaciones directamente. Creá un borrador vía POST /api/prescripciones/borradores para la Bandeja de Firma Médica.",
+                )
+            raise
         from app.services.indicaciones_service import reeditar_emision_indicaciones
         operador_id, operador_nombre = _resolver_operador_autenticado(request)
         texto = payload.get("texto_indicaciones") or payload.get("cuerpo_indicaciones")
@@ -8446,29 +8486,62 @@ def preparar_indicaciones_postqx_api(turno_id: str):
 @app.post("/api/turnos-quirofano/{turno_id}/enviar-indicaciones-postqx")
 def enviar_indicaciones_postqx_api(turno_id: str, request: Request, payload: Dict[str, Any] = Body(default={})):
     """
-    Emite formalmente las indicaciones postquirúrgicas oficiales con firma digital del cirujano,
-    las envía por WhatsApp al paciente y actualiza la tarjeta de la Pizarra de Quirófano en tiempo real.
+    Emite formalmente las indicaciones postquirúrgicas oficiales mediante `prescripciones_service.emitir_directo()`
+    cuando la invoca un médico habilitado. Bloquea con HTTP 403 a usuarios no médicos.
     """
     try:
+        from app.auth import resolve_authenticated_physician
+        from app.services import prescripciones_service as rx_svc
+        try:
+            physician = resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir indicaciones directamente. Creá un borrador vía POST /api/prescripciones/borradores para la Bandeja de Firma Médica.",
+                )
+            raise
+
         _verificar_conflicto_prescripcion_legacy("turno_quirofano_id", turno_id)
-        from app.services.indicaciones_service import emitir_indicaciones_turno_quirofano
-        operador_id, operador_nombre = _resolver_operador_autenticado(request)
-        res = emitir_indicaciones_turno_quirofano(
-            turno_id=turno_id,
-            telefono_override=payload.get("telefono_override"),
-            texto_override=payload.get("texto_indicaciones"),
-            medicamentos_override=payload.get("medicamentos"),
-            cuidados_override=payload.get("cuidados_generales"),
-            pautas_alarma_override=payload.get("pautas_alarma"),
-            modulos=payload.get("modulos"),
-            operador_id=operador_id,
-            operador_nombre=operador_nombre,
-            expected_version=payload.get("expected_version")
+        paciente_id = payload.get("paciente_id")
+        asesoria_id = None
+        if not paciente_id and supabase and is_valid_uuid(turno_id):
+            t_res = supabase.table("turnos_quirofano").select("paciente_id, asesoria_id").eq("id", turno_id).limit(1).execute()
+            if t_res.data:
+                paciente_id = t_res.data[0].get("paciente_id")
+                asesoria_id = t_res.data[0].get("asesoria_id")
+        if not paciente_id:
+            raise HTTPException(status_code=404, detail="No se pudo resolver el paciente del turno quirúrgico.")
+
+        modulos = payload.get("modulos") or []
+        texto_ind = payload.get("texto_indicaciones") or rx_svc.consolidar_texto_indicacion(modulos=modulos)
+        if not (texto_ind and str(texto_ind).strip()):
+            raise HTTPException(status_code=422, detail="Debe incluir texto o módulos de indicaciones postquirúrgicas.")
+
+        emit_res = rx_svc.emitir_directo(
+            {
+                "tipo": "indicacion",
+                "origen": "quirofano",
+                "paciente_id": paciente_id,
+                "asesoria_id": asesoria_id,
+                "turno_quirofano_id": turno_id,
+                "idempotency_key": payload.get("idempotency_key") or str(uuid.uuid4()),
+                "titulo_documento": "INDICACIONES MÉDICAS POSTQUIRÚRGICAS",
+                "diagnostico": "Postquirúrgico oftalmológico",
+                "texto_indicacion": texto_ind,
+                "enviar_whatsapp": True,
+                "telefono_confirmado": payload.get("telefono_override"),
+            },
+            physician=physician,
         )
-        if not res.get("success"):
-            status_err = res.get("status_code") or (409 if res.get("conflict") else 400)
-            raise HTTPException(status_code=status_err, detail=res.get("error", "Error enviando indicaciones"))
-        return res
+        p = emit_res.get("prescripcion") or {}
+        return {
+            "success": True,
+            "prescripcion": p,
+            "geclisa_im_id": p.get("geclisa_im_id"),
+            "whatsapp_status": p.get("whatsapp_status"),
+            "pdf_url": f"/api/prescripciones/{p['id']}/pdf" if p.get("id") else None,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -11400,12 +11473,25 @@ def delete_receta_farmacos_endpoint(receta_id: str):
 @app.post("/api/oftalmo/pedidos-estudios/{paciente_id}")
 def save_pedidos_estudios_endpoint(
     paciente_id: str,
+    request: Request,
     payload: Union[List[Dict[str, Any]], Dict[str, Any]] = Body(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """Guarda una o varias solicitudes de estudios complementarios y opcionalmente envía PDF A5 por WhatsApp."""
+    """Guarda una o varias solicitudes de estudios complementarios (solo médicos habilitados; no médicos -> Bandeja de Firma)."""
     try:
+        from app.auth import resolve_authenticated_physician
+        try:
+            resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir pedidos de estudios directamente. Creá un borrador vía POST /api/prescripciones/borradores (tipo='pedido_estudios') para la Bandeja de Firma Médica.",
+                )
+            raise
         return HistoriaOftalmoService.save_pedidos_estudios(paciente_id, payload, user_payload=current_user)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error guardando pedidos de estudios para {paciente_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -11422,6 +11508,119 @@ def delete_pedidos_estudios_endpoint(
     except Exception as e:
         logger.error(f"Error eliminando pedidos de estudios {lote_o_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class PdfResumenHcRequest(BaseModel):
+    secciones_resumen: Optional[List[str]] = None
+
+
+_TRACK_B_READ_PERMS = [
+    ("historias_clinicas", "ver"),
+    ("mis-pacientes", "ver"),
+    ("pacientes", "ver"),
+]
+
+
+@app.post("/api/oftalmo/{paciente_id}/pdf-evolucion/{consulta_id}")
+def exportar_evolucion_hc_pdf_endpoint(
+    paciente_id: str,
+    consulta_id: str,
+    request: Request,
+):
+    """Genera PDF Track B de una evolución oftalmológica con marco visual compartido y foliado (Ley 26.529)."""
+    from app.auth import resolve_authenticated_rbac_actor
+    from app.services.indicaciones_pdf_service import generar_pdf_evolucion_hc
+
+    actor = resolve_authenticated_rbac_actor(request, allowed_permissions=_TRACK_B_READ_PERMS, allow_admin_bypass=True)
+    if not is_valid_uuid(paciente_id) or not is_valid_uuid(consulta_id):
+        raise HTTPException(status_code=422, detail="paciente_id y consulta_id deben ser UUID válidos.")
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    pac_res = supabase.table("pacientes").select("*").eq("id", paciente_id).limit(1).execute()
+    if not pac_res.data:
+        raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+
+    con_res = (
+        supabase.table("consultas_oftalmo")
+        .select("*")
+        .eq("id", consulta_id)
+        .eq("paciente_id", paciente_id)
+        .limit(1)
+        .execute()
+    )
+    if not con_res.data:
+        raise HTTPException(status_code=404, detail="Evolución no encontrada para este paciente.")
+
+    HistoriaOftalmoService.registrar_audit_log(
+        paciente_id=paciente_id,
+        entidad="consulta_oftalmo",
+        entidad_id=consulta_id,
+        accion="EXPORTAR_HC_PDF",
+        usuario_id=actor.usuario_perfil_id,
+        usuario_nombre=actor.nombre_completo,
+        detalles={"tipo": "evolucion"},
+    )
+
+    pdf_bytes = generar_pdf_evolucion_hc(pac_res.data[0], con_res.data[0])
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="evolucion_hc_{consulta_id[:8]}.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/oftalmo/{paciente_id}/pdf-resumen-hc")
+def exportar_resumen_hc_pdf_endpoint(
+    paciente_id: str,
+    request: Request,
+    payload: PdfResumenHcRequest = Body(default=PdfResumenHcRequest()),
+):
+    """Genera PDF Track B de Resumen Cronológico de HC filtrado por `secciones_resumen` (Ley 26.529)."""
+    from app.auth import resolve_authenticated_rbac_actor
+    from app.services.indicaciones_pdf_service import generar_pdf_resumen_hc
+
+    actor = resolve_authenticated_rbac_actor(request, allowed_permissions=_TRACK_B_READ_PERMS, allow_admin_bypass=True)
+    if not is_valid_uuid(paciente_id):
+        raise HTTPException(status_code=422, detail="paciente_id debe ser un UUID válido.")
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    pac_res = supabase.table("pacientes").select("*").eq("id", paciente_id).limit(1).execute()
+    if not pac_res.data:
+        raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+
+    con_res = (
+        supabase.table("consultas_oftalmo")
+        .select("*")
+        .eq("paciente_id", paciente_id)
+        .order("fecha")
+        .execute()
+    )
+    secciones = payload.secciones_resumen if payload else None
+
+    HistoriaOftalmoService.registrar_audit_log(
+        paciente_id=paciente_id,
+        entidad="historia_clinica",
+        entidad_id=paciente_id,
+        accion="EXPORTAR_HC_PDF",
+        usuario_id=actor.usuario_perfil_id,
+        usuario_nombre=actor.nombre_completo,
+        detalles={"tipo": "resumen_hc", "secciones_resumen": secciones},
+    )
+
+    pdf_bytes = generar_pdf_resumen_hc(pac_res.data[0], con_res.data or [], secciones_resumen=secciones)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="resumen_hc_{paciente_id[:8]}.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.get("/api/oftalmo/pedidos-estudios/lote/{lote_id}/pdf")

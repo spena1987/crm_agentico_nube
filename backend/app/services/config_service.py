@@ -188,6 +188,8 @@ def apply_inheritance(settings: Dict[str, Any]) -> Dict[str, Any]:
         lienzo["logo_url"] = logo_c
     if nombre_c and (not lienzo.get("nombre_institucion") or lienzo.get("nombre_institucion") == "CLÍNICA MÉDICA NUBE"):
         lienzo["nombre_institucion"] = nombre_c
+    # Firma médica obligatoria (neutraliza valores `false` históricos en DB)
+    lienzo["mostrar_firma"] = True
 
     settings["clinica"] = clinica
     settings["plantilla_presupuesto"] = plantilla
@@ -368,6 +370,8 @@ def save_settings(new_settings: Dict[str, Any], actualizado_por: str = "sistema_
         current = _deep_merge(current, new_settings)
 
         current = apply_inheritance(current)
+        if "lienzo_indicaciones" in current and isinstance(current["lienzo_indicaciones"], dict):
+            current["lienzo_indicaciones"]["mostrar_firma"] = True
 
         # 1. Persistir en Supabase (PostgreSQL)
         supabase = _get_supabase_client()

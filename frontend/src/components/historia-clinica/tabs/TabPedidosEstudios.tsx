@@ -4,6 +4,9 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { ConsultaOftalmo, EstudiosConfigEfectiva, HceConfigMap, PedidoEstudios, PacienteData } from '../types'
 import { PRESETS, ESTUDIOS, formatOjoLabel } from '../catalogos'
 import { Printer, Trash2, ClipboardList, Send, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react'
+import { apiFetch } from '@/lib/api'
+import { usePermissions } from '@/context/PermissionsContext'
+import { prescripcionesApi, newIdempotencyKey } from '@/lib/prescripcionesApi'
 
 interface TabPedidosEstudiosProps {
   paciente: PacienteData
@@ -61,6 +64,11 @@ export default function TabPedidosEstudios({
   onReenviarLoteWhatsapp,
   onSincronizarLoteGeclisa
 }: TabPedidosEstudiosProps) {
+  const { can, profile } = usePermissions()
+  const canFirmarEmitir = can('prescripciones', 'firmar_emitir') && Boolean(profile?.geclisa_pre_id)
+  const [prestadoresLista, setPrestadoresLista] = useState<Array<{ id: string; nombre_apellido: string }>>([])
+  const [prestadorAsignadoId, setPrestadorAsignadoId] = useState('')
+  const [borradorMsg, setBorradorMsg] = useState<string | null>(null)
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10))
   const [diagnostico, setDiagnostico] = useState('')
   const [ojo, setOjo] = useState<'OD' | 'OI' | 'AO'>('AO')
@@ -189,6 +197,24 @@ export default function TabPedidosEstudios({
           observaciones: obsFinal
         }
       })
+      if (!canFirmarEmitir) {
+        if (!prestadorAsignadoId) {
+          alert('Seleccioná el médico firmante para enviar el borrador a la Bandeja de Firma.')
+          return
+        }
+        setBorradorMsg(null)
+        await prescripcionesApi.crearBorrador({
+          tipo: 'pedido_estudios',
+          origen: 'historia_clinica',
+          paciente_id: paciente.id,
+          prestador_asignado_id: prestadorAsignadoId,
+          idempotency_key: newIdempotencyKey(),
+          diagnostico: diagnostico || undefined,
+          datos_estudios_json: { pedidos: batch },
+        })
+        setBorradorMsg('Borrador de pedido de estudios enviado a la Bandeja de Firma Médica.')
+        return
+      }
       if (onAddPedidos) {
         await onAddPedidos(batch, {
           enviarWhatsapp,
@@ -376,25 +402,57 @@ export default function TabPedidosEstudios({
         </div>
 
         {/* Patrón WhatsApp al emitir + botón Generar */}
+        {borradorMsg && (
+          <div className="rounded-md px-3 py-2 text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-800">
+            {borradorMsg}
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#eef3f6]">
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#16323f] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={enviarWhatsapp}
-                onChange={e => setEnviarWhatsapp(e.target.checked)}
-                className="accent-[#0e7c86]"
-              />
-              Enviar por WhatsApp al emitir
-            </label>
-            {enviarWhatsapp && (
-              <input
-                type="text"
-                value={telefonoConfirmado}
-                onChange={e => setTelefonoConfirmado(e.target.value)}
-                placeholder="Teléfono WhatsApp destino"
-                className="rounded-lg border border-[#dde6ec] px-2.5 py-1 text-xs w-48 focus:border-[#0e7c86] outline-none"
-              />
+            {!canFirmarEmitir && (
+              <select
+                value={prestadorAsignadoId}
+                onChange={e => setPrestadorAsignadoId(e.target.value)}
+                onFocus={() => {
+                  if (prestadoresLista.length === 0) {
+                    apiFetch('/api/prestadores?activo=true')
+                      .then(r => (r.ok ? r.json() : []))
+                      .then(data => {
+                        const list = Array.isArray(data) ? data : data?.prestadores || []
+                        setPrestadoresLista(list)
+                      })
+                      .catch(() => {})
+                  }
+                }}
+                className="border border-amber-300 bg-amber-50 rounded px-2 py-1 text-xs font-semibold text-amber-900"
+              >
+                <option value="">Seleccionar médico firmante...</option>
+                {prestadoresLista.map(pr => (
+                  <option key={pr.id} value={pr.id}>{pr.nombre_apellido}</option>
+                ))}
+              </select>
+            )}
+            {canFirmarEmitir && (
+              <>
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#16323f] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enviarWhatsapp}
+                    onChange={e => setEnviarWhatsapp(e.target.checked)}
+                    className="accent-[#0e7c86]"
+                  />
+                  Enviar por WhatsApp al emitir
+                </label>
+                {enviarWhatsapp && (
+                  <input
+                    type="text"
+                    value={telefonoConfirmado}
+                    onChange={e => setTelefonoConfirmado(e.target.value)}
+                    placeholder="Teléfono WhatsApp destino"
+                    className="rounded-lg border border-[#dde6ec] px-2.5 py-1 text-xs w-48 focus:border-[#0e7c86] outline-none"
+                  />
+                )}
+              </>
             )}
           </div>
 
@@ -406,8 +464,10 @@ export default function TabPedidosEstudios({
           >
             <Send className="w-3.5 h-3.5" />
             {guardando
-              ? 'Emitiendo...'
-              : `Emitir ${estudiosSeleccionados.length || ''} ${estudiosSeleccionados.length === 1 ? 'Orden' : 'Órdenes'}`}
+              ? (canFirmarEmitir ? 'Emitiendo...' : 'Enviando a bandeja...')
+              : canFirmarEmitir
+              ? `Emitir ${estudiosSeleccionados.length || ''} ${estudiosSeleccionados.length === 1 ? 'Orden' : 'Órdenes'}`
+              : 'Enviar a Bandeja de Firma'}
           </button>
         </div>
       </div>

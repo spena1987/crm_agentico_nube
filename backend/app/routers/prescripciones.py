@@ -34,44 +34,6 @@ class SesionGeclisaLoginRequest(BaseModel):
     password: str = Field(..., min_length=1)
 
 
-class BorradorCreateRequest(BaseModel):
-    tipo: str
-    origen: str
-    paciente_id: str
-    prestador_asignado_id: str
-    idempotency_key: str = Field(..., min_length=8)
-    consulta_id: Optional[str] = None
-    asesoria_id: Optional[str] = None
-    turno_quirofano_id: Optional[str] = None
-    reemplaza_a_id: Optional[str] = None
-    grupo_lote_id: Optional[str] = None
-    geclisa_ficha_id: Optional[int] = None
-    geclisa_pim_id: Optional[int] = None
-    titulo_documento: Optional[str] = None
-    diagnostico: Optional[str] = None
-    plan_id: Optional[int] = None
-    os_plan: Optional[str] = None
-    nro_afiliado: Optional[str] = None
-    esp_id: Optional[int] = 37
-    detalle_medicamentos: List[Dict[str, Any]] = Field(default_factory=list)
-    texto_indicacion: Optional[str] = None
-
-
-class BorradorUpdateRequest(BaseModel):
-    expected_version: int
-    prestador_asignado_id: Optional[str] = None
-    geclisa_pim_id: Optional[int] = None
-    titulo_documento: Optional[str] = None
-    diagnostico: Optional[str] = None
-    plan_id: Optional[int] = None
-    os_plan: Optional[str] = None
-    nro_afiliado: Optional[str] = None
-    esp_id: Optional[int] = None
-    detalle_medicamentos: Optional[List[Dict[str, Any]]] = None
-    texto_indicacion: Optional[str] = None
-    idempotency_key: Optional[str] = None
-
-
 class OjoOpticoInput(BaseModel):
     esf: Optional[str] = None
     cil: Optional[str] = None
@@ -95,6 +57,48 @@ class DatosOpticosInput(BaseModel):
     observaciones: Optional[str] = None
 
 
+class BorradorCreateRequest(BaseModel):
+    tipo: str
+    origen: str
+    paciente_id: str
+    prestador_asignado_id: str
+    idempotency_key: str = Field(..., min_length=8)
+    consulta_id: Optional[str] = None
+    asesoria_id: Optional[str] = None
+    turno_quirofano_id: Optional[str] = None
+    reemplaza_a_id: Optional[str] = None
+    grupo_lote_id: Optional[str] = None
+    geclisa_ficha_id: Optional[int] = None
+    geclisa_pim_id: Optional[int] = None
+    titulo_documento: Optional[str] = None
+    diagnostico: Optional[str] = None
+    plan_id: Optional[int] = None
+    os_plan: Optional[str] = None
+    nro_afiliado: Optional[str] = None
+    esp_id: Optional[int] = 37
+    detalle_medicamentos: List[Dict[str, Any]] = Field(default_factory=list)
+    texto_indicacion: Optional[str] = None
+    datos_opticos: Optional[DatosOpticosInput] = None
+    datos_estudios_json: Optional[Dict[str, Any]] = None
+
+
+class BorradorUpdateRequest(BaseModel):
+    expected_version: int
+    prestador_asignado_id: Optional[str] = None
+    geclisa_pim_id: Optional[int] = None
+    titulo_documento: Optional[str] = None
+    diagnostico: Optional[str] = None
+    plan_id: Optional[int] = None
+    os_plan: Optional[str] = None
+    nro_afiliado: Optional[str] = None
+    esp_id: Optional[int] = None
+    detalle_medicamentos: Optional[List[Dict[str, Any]]] = None
+    texto_indicacion: Optional[str] = None
+    datos_opticos: Optional[DatosOpticosInput] = None
+    datos_estudios_json: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+
+
 class EmitirDirectoRequest(BaseModel):
     tipo: str
     origen: str = "historia_clinica"
@@ -116,6 +120,7 @@ class EmitirDirectoRequest(BaseModel):
     detalle_medicamentos: List[Dict[str, Any]] = Field(default_factory=list)
     texto_indicacion: Optional[str] = None
     datos_opticos: Optional[DatosOpticosInput] = None
+    datos_estudios_json: Optional[Dict[str, Any]] = None
     origen_receta_oftalmo_id: Optional[str] = None
     enviar_whatsapp: bool = True
     telefono_confirmado: Optional[str] = None
@@ -419,6 +424,25 @@ def enviar_whatsapp_api(
             operador_id=uid,
             operador_nombre=operador_nombre,
         ),
+    )
+
+
+@router.get("/{prescripcion_id}/preview-borrador")
+def preview_borrador_pdf_api(
+    prescripcion_id: str,
+    _: str = Depends(require_module_permission("prescripciones", "ver")),
+):
+    pdf_bytes, filename = _run_endpoint(
+        "generar vista previa de borrador",
+        lambda: svc.generar_preview_borrador_pdf(prescripcion_id),
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
