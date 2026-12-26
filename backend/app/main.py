@@ -10702,10 +10702,16 @@ def get_historia_oftalmo_endpoint(paciente_id: str):
 
 @app.put("/api/oftalmo/historia/{paciente_id}/antecedentes")
 @app.put("/api/oftalmo/{paciente_id}/antecedentes")
-def save_antecedentes_oftalmo_endpoint(paciente_id: str, payload: Dict[str, Any] = Body(...)):
-    """Guarda los antecedentes oculares, generales, medicación y alergias fijos."""
+def save_antecedentes_oftalmo_endpoint(
+    paciente_id: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+):
+    """Guarda los antecedentes oculares, generales, medicación y alergias fijos (y filiación solo con pacientes:editar)."""
     try:
-        return HistoriaOftalmoService.save_antecedentes(paciente_id, payload)
+        return HistoriaOftalmoService.save_antecedentes(paciente_id, payload, user_payload=current_user)
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
     except Exception as e:
         logger.error(f"Error guardando antecedentes oftalmológicos para {paciente_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))

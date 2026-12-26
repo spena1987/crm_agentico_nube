@@ -9,6 +9,7 @@ import secrets
 from datetime import datetime, date, timezone, timedelta, timedelta
 from typing import Dict, Any, List, Optional, Union
 from app.db import supabase
+from app.auth import verificar_permiso_usuario
 from app.services.logger_service import log_event
 from app.services.geclisa_client import GeclisaClient
 
@@ -468,7 +469,11 @@ class HistoriaOftalmoService:
             raise
 
     @staticmethod
-    def save_antecedentes(paciente_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    def save_antecedentes(
+        paciente_id: str,
+        data: Dict[str, Any],
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         try:
             historia_src = data.get("historia") if isinstance(data.get("historia"), dict) else data
             paciente_src = data.get("paciente") if isinstance(data.get("paciente"), dict) else data
@@ -486,25 +491,59 @@ class HistoriaOftalmoService:
             for hk in hc_keys:
                 if hk in historia_src and historia_src[hk] is not None:
                     hc_update[hk] = historia_src[hk]
-
-            res = supabase.table("historias_clinicas_oftalmo").update(hc_update).eq("paciente_id", paciente_id).execute()
+            tiene_campos_hc = len(hc_update) > 1
 
             paciente_fields: Dict[str, Any] = {}
             for k in ["nombre", "dni", "nro_hc", "fecha_nacimiento", "sexo", "telefono", "email", "obra_social", "plan_cobertura", "nro_afiliado", "direccion"]:
                 if k in paciente_src and paciente_src[k] is not None:
-                    paciente_fields[k] = paciente_src[k]
+                    if k == "fecha_nacimiento" and isinstance(paciente_src[k], str) and not paciente_src[k].strip():
+                        paciente_fields[k] = None
+                    else:
+                        paciente_fields[k] = paciente_src[k]
             if "nombre_completo" in paciente_src and paciente_src["nombre_completo"] and "nombre" not in paciente_fields:
                 paciente_fields["nombre"] = paciente_src["nombre_completo"]
 
+            # Lazy RBAC antes de cualquier escritura para no mutar updated_at en rechazos 403
+            if paciente_fields:
+                if not verificar_permiso_usuario(user_payload, "pacientes", "editar"):
+                    uid = (user_payload or {}).get("sub") or (user_payload or {}).get("id") or "anon"
+                    campos_intentados = list(paciente_fields.keys())
+                    logger.warning(
+                        f"Intento denegado de editar filiación (pacientes:editar) paciente={paciente_id} user={uid} campos={campos_intentados}"
+                    )
+                    log_event(
+                        nivel="WARNING",
+                        modulo="HISTORIA_CLINICA",
+                        accion="FILIACION_DENEGADA_RBAC",
+                        mensaje=f"Edición de filiación denegada por RBAC para paciente {paciente_id}",
+                        detalles={
+                            "paciente_id": paciente_id,
+                            "user_id": uid,
+                            "campos": campos_intentados,
+                        },
+                    )
+                    if not tiene_campos_hc:
+                        raise PermissionError(
+                            "No posee permiso 'pacientes:editar' para modificar datos filiatorios o cobertura."
+                        )
+                    paciente_fields = {}
+
+            res = None
+            if tiene_campos_hc:
+                res = supabase.table("historias_clinicas_oftalmo").update(hc_update).eq("paciente_id", paciente_id).execute()
+
+            paciente_actualizado = False
             if paciente_fields:
                 try:
                     supabase.table("pacientes").update(paciente_fields).eq("id", paciente_id).execute()
+                    paciente_actualizado = True
                 except Exception as pac_err:
                     logger.warning(f"Aviso actualizando paciente {paciente_id} (reintentando sin nro_afiliado): {pac_err}")
                     fallback_fields = {k: v for k, v in paciente_fields.items() if k != "nro_afiliado"}
                     if fallback_fields:
                         try:
                             supabase.table("pacientes").update(fallback_fields).eq("id", paciente_id).execute()
+                            paciente_actualizado = True
                         except Exception as pac_err2:
                             logger.warning(f"No se pudo actualizar paciente {paciente_id}: {pac_err2}")
 
@@ -513,9 +552,15 @@ class HistoriaOftalmoService:
                 modulo="HISTORIA_CLINICA",
                 accion="ACTUALIZAR_ANTECEDENTES",
                 mensaje=f"Antecedentes actualizados para paciente {paciente_id}",
-                detalles={"paciente_id": paciente_id}
+                detalles={"paciente_id": paciente_id, "paciente_actualizado": paciente_actualizado}
             )
-            return {"success": True, "historia": res.data[0] if res.data else hc_update}
+            return {
+                "success": True,
+                "historia": res.data[0] if (res and res.data) else hc_update,
+                "paciente_actualizado": paciente_actualizado,
+            }
+        except PermissionError:
+            raise
         except Exception as e:
             logger.error(f"Error en save_antecedentes para paciente {paciente_id}: {e}")
             raise

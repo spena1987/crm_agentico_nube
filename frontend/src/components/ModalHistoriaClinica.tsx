@@ -20,6 +20,7 @@ import {
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/context/AuthContext'
+import { usePermissions } from '@/context/PermissionsContext'
 
 
 import HeaderPacienteFijo from './historia-clinica/HeaderPacienteFijo'
@@ -87,6 +88,7 @@ interface ModalHistoriaClinicaProps {
     geclisa_ficha_id?: number | null
     nro_hc?: string | null
     telefono?: string
+    email?: string | null
     fecha_nacimiento?: string | null
     sexo?: string | null
     obra_social?: string | null
@@ -102,6 +104,9 @@ export default function ModalHistoriaClinica({
   paciente
 }: ModalHistoriaClinicaProps) {
   const { user } = useAuth()
+  const { can, loading: permissionsLoading } = usePermissions()
+  const canEditFiliacion = !permissionsLoading && can('pacientes', 'editar')
+  const pacienteDirtyRef = useRef<boolean>(false)
   const currentUserName = user?.user_metadata?.nombre_completo || user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'Médico en Sesión'
   const [activeTab, setActiveTab] = useState<TabTipo>('evolucion')
 
@@ -265,6 +270,7 @@ export default function ModalHistoriaClinica({
         geclisa_ficha_id: data.paciente?.geclisa_ficha_id || paciente?.geclisa_ficha_id,
         nro_hc: data.paciente?.nro_hc || paciente?.nro_hc || '',
         telefono: data.paciente?.telefono || paciente?.telefono || '',
+        email: data.paciente ? (data.paciente.email ?? '') : (paciente?.email ?? ''),
         fecha_nacimiento: data.paciente?.fecha_nacimiento || paciente?.fecha_nacimiento || '',
         sexo: data.paciente?.sexo || paciente?.sexo || '',
         obra_social: data.paciente?.obra_social || paciente?.obra_social || '',
@@ -272,6 +278,7 @@ export default function ModalHistoriaClinica({
         nro_afiliado: data.paciente?.nro_afiliado || (paciente as any)?.nro_afiliado || '',
         direccion: data.paciente?.direccion || paciente?.direccion || ''
       }
+      pacienteDirtyRef.current = false
       setPacienteData(p)
 
       const h: HistoriaClinicaOftalmo = data.historia || {
@@ -364,26 +371,16 @@ export default function ModalHistoriaClinica({
         const isConsultaInmutable = isConsultaBloqueadaDefinitiva(currentConsulta)
         try {
           const authHeaders = await getAuthHeaders()
+          const sentPaciente = Boolean(canEditFiliacion && pacienteDirtyRef.current && newPaciente)
+          const bodyAntecedentes: Record<string, any> = {
+            ...newHistoria,
+            historia: newHistoria,
+            ...(sentPaciente ? { paciente: newPaciente } : {}),
+          }
           const resAntecedentes = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/antecedentes`, {
             method: 'PUT',
             headers: authHeaders,
-            body: JSON.stringify({
-              ...newHistoria,
-              ...(newPaciente ? {
-                nombre_completo: (newPaciente as any).nombre_completo || newPaciente.nombre,
-                nombre: newPaciente.nombre,
-                dni: newPaciente.dni,
-                fecha_nacimiento: newPaciente.fecha_nacimiento,
-                telefono: newPaciente.telefono,
-                email: newPaciente.email,
-                obra_social: newPaciente.obra_social,
-                plan_cobertura: newPaciente.plan_cobertura,
-                nro_afiliado: newPaciente.nro_afiliado,
-                direccion: newPaciente.direccion,
-              } : {}),
-              paciente: newPaciente,
-              historia: newHistoria
-            })
+            body: JSON.stringify(bodyAntecedentes)
           })
 
           let consOk = true
@@ -391,6 +388,8 @@ export default function ModalHistoriaClinica({
           if (!resAntecedentes.ok) {
             const errAnt = await resAntecedentes.json().catch(() => ({}))
             saveErrDetail = errAnt?.detail || errAnt?.error || `Error guardando antecedentes (HTTP ${resAntecedentes.status})`
+          } else if (sentPaciente) {
+            pacienteDirtyRef.current = false
           }
           if (currentConsulta && !isConsultaInmutable) {
             const knownUpdatedAt = updatedAtByIdRef.current[currentConsulta.id] || currentConsulta.updated_at
@@ -446,11 +445,12 @@ export default function ModalHistoriaClinica({
         setGuardando(false)
       }
     }, 450)
-  }, [paciente?.id])
+  }, [paciente?.id, canEditFiliacion])
 
 
   const handleUpdatePaciente = (fields: Partial<PacienteData>) => {
-    if (!pacienteData) return
+    if (!canEditFiliacion || !pacienteData) return
+    pacienteDirtyRef.current = true
     const updated = { ...pacienteData, ...fields }
     setPacienteData(updated)
     if (historiaData) {
@@ -1307,6 +1307,7 @@ export default function ModalHistoriaClinica({
             onUpdateHistoria={handleUpdateHistoria}
             guardando={guardando}
             ultimoGuardado={ultimoGuardado}
+            canEditFiliacion={canEditFiliacion}
           />
         )}
 
