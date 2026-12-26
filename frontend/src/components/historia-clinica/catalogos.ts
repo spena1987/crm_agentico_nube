@@ -252,7 +252,7 @@ export const DX_COMUNES = [
   'DMAE', 'Examen normal', 'Examen oftalmológico normal'
 ]
 
-import type { CuadroKey, HceClaveCatalogo, HceConfigMap, HceCatalogoItem, ConsultaOftalmo } from './types'
+import type { CuadroKey, HceClaveCatalogo, HceConfigMap, HceCatalogoItem, ConsultaOftalmo, HceAjustesGlobales } from './types'
 
 export interface CuadroMeta {
   key: CuadroKey
@@ -260,6 +260,166 @@ export interface CuadroMeta {
   siempreVisible?: boolean
   esPostop?: boolean
 }
+
+export const DEFAULT_ORDEN_MAESTRO: CuadroKey[] = [
+  'motivo_observaciones',
+  'datos_cirugia_postop',
+  'agudeza_visual',
+  'refraccion',
+  'lentes_anteriores',
+  'arm_cicloplejia',
+  'queratometria',
+  'presion_intraocular',
+  'superficie_ocular',
+  'biomicroscopia',
+  'fondo_ojo',
+  'lentes_contacto',
+  'examen_sensoriomotor',
+  'complicaciones_postop',
+  'satisfaccion_postop',
+  'conducta'
+]
+
+export const DEFAULT_CUADROS_BASICOS_LIST: CuadroKey[] = [
+  'agudeza_visual',
+  'refraccion',
+  'arm_cicloplejia',
+  'queratometria',
+  'presion_intraocular',
+  'biomicroscopia',
+  'fondo_ojo',
+  'conducta'
+]
+
+export const DEFAULT_HCE_AJUSTES_GLOBALES: HceAjustesGlobales = {
+  hce_cuadros_base: {
+    orden_maestro: [...DEFAULT_ORDEN_MAESTRO],
+    cuadros_basicos: [...DEFAULT_CUADROS_BASICOS_LIST]
+  },
+  hce_motivo_categorias: {
+    categorias: {}
+  },
+  hce_cascada_clinica: {
+    motivo_a_dx: {},
+    dx_a_conducta: {}
+  }
+}
+
+export type CuadroBindingKey = CuadroKey | 'cabecera_paciente'
+
+export interface CuadroCatalogBinding {
+  key: CuadroBindingKey
+  label: string
+  catalogos: HceClaveCatalogo[]
+  camposFijos: string[]
+  esCabecera?: boolean
+}
+
+export const CUADRO_CATALOG_BINDINGS: CuadroCatalogBinding[] = [
+  {
+    key: 'cabecera_paciente',
+    label: 'Cabecera del Paciente (Antecedentes)',
+    catalogos: ['antOc', 'antGr', 'medic'],
+    camposFijos: ['Alergias', 'Ocupación / Hobbies', 'Datos filiatorios'],
+    esCabecera: true
+  },
+  {
+    key: 'motivo_observaciones',
+    label: 'Motivo de consulta y observaciones',
+    catalogos: ['motivos'],
+    camposFijos: ['Derivado por', 'Observaciones de la consulta']
+  },
+  {
+    key: 'datos_cirugia_postop',
+    label: 'Datos de cirugía (Postop)',
+    catalogos: ['cirugias'],
+    camposFijos: ['Fecha', 'Ojo', 'Cirujano']
+  },
+  {
+    key: 'agudeza_visual',
+    label: 'Agudeza visual (Lejos y Cerca)',
+    catalogos: [],
+    camposFijos: ['Tablas AV lejos y cerca (AgudezaVisualCard)']
+  },
+  {
+    key: 'refraccion',
+    label: 'Refracción subjetiva',
+    catalogos: [],
+    camposFijos: ['Esfera', 'Cilindro', 'Eje', 'Equivalente esférico', 'Adición']
+  },
+  {
+    key: 'lentes_anteriores',
+    label: 'Lentes anteriores',
+    catalogos: ['uso_lentes'],
+    camposFijos: ['Tipo de lente', 'Valores OD/OI', 'Estabilidad refractiva']
+  },
+  {
+    key: 'arm_cicloplejia',
+    label: 'ARM y cicloplejía',
+    catalogos: [],
+    camposFijos: ['Esfera', 'Cilindro', 'Eje sin y con cicloplejía']
+  },
+  {
+    key: 'queratometria',
+    label: 'Queratometría',
+    catalogos: [],
+    camposFijos: ['K1', 'K2', 'Eje curvo', 'Cilindro', 'Eje plano']
+  },
+  {
+    key: 'presion_intraocular',
+    label: 'PIO y paquimetría',
+    catalogos: [],
+    camposFijos: ['PIO aire/aplanación', 'Paquimetría', 'Tratamiento hipotensor']
+  },
+  {
+    key: 'superficie_ocular',
+    label: 'Superficie ocular',
+    catalogos: [],
+    camposFijos: ['BUT', 'Tinción', 'Meibomio', 'Blefaritis', 'Demodex']
+  },
+  {
+    key: 'biomicroscopia',
+    label: 'Biomicroscopía',
+    catalogos: ['catarata'],
+    camposFijos: ['Hallazgos OD/OI', 'Dilatación']
+  },
+  {
+    key: 'fondo_ojo',
+    label: 'Fondo de ojo',
+    catalogos: [],
+    camposFijos: ['Hallazgos AO / OD / OI']
+  },
+  {
+    key: 'lentes_contacto',
+    label: 'Lentes de contacto',
+    catalogos: [],
+    camposFijos: ['Tipo', 'Uso', 'Tolerancia', 'Descanso']
+  },
+  {
+    key: 'examen_sensoriomotor',
+    label: 'Alineación y sensoriomotor',
+    catalogos: ['alineacion', 'estereopsis'],
+    camposFijos: ['Ojo dominante', 'Observaciones']
+  },
+  {
+    key: 'complicaciones_postop',
+    label: 'Complicaciones postoperatorias',
+    catalogos: ['complic'],
+    camposFijos: ['Detalle libre']
+  },
+  {
+    key: 'satisfaccion_postop',
+    label: 'Satisfacción y evolución (Postop)',
+    catalogos: [],
+    camposFijos: ['Satisfacción', 'Síntomas', 'Evolución', 'Comentario paciente']
+  },
+  {
+    key: 'conducta',
+    label: 'Conducta Médica y Quirúrgica',
+    catalogos: ['diagnosticos_presuntivos', 'conductas', 'explico', 'valores'],
+    camposFijos: ['Campos plan_cx / plan_cx2', 'Modo AO / separado', 'Próximo control', 'Notas internas']
+  }
+]
 
 export const CUADROS_CLINICOS_META: CuadroMeta[] = [
   { key: 'motivo_observaciones', label: 'Motivo de consulta y observaciones', siempreVisible: true },

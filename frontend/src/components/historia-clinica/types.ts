@@ -170,6 +170,41 @@ export type HceClaveCatalogo =
   | 'estereopsis'
   | 'packs_estudios'
 
+export type HceHerenciaModo = 'inherit' | 'extend' | 'custom'
+
+export type HceAjusteClave =
+  | 'hce_cuadros_base'
+  | 'hce_motivo_categorias'
+  | 'hce_cascada_clinica'
+
+export interface HceCuadrosBaseConfig {
+  orden_maestro: CuadroKey[]
+  cuadros_basicos: CuadroKey[]
+}
+
+export interface HceMotivoCategoriaDelta {
+  cuadros_extra: CuadroKey[]
+  cuadros_excluir: CuadroKey[]
+  es_postop: boolean
+}
+
+export interface HceMotivoCategoriasConfig {
+  categorias: Record<string, HceMotivoCategoriaDelta>
+}
+
+export interface HceCascadaClinicaConfig {
+  motivo_a_dx: Record<string, string[]>
+  dx_a_conducta: Record<string, string[]>
+}
+
+export interface HceAjustesGlobales {
+  hce_cuadros_base: HceCuadrosBaseConfig
+  hce_motivo_categorias: HceMotivoCategoriasConfig
+  hce_cascada_clinica: HceCascadaClinicaConfig
+}
+
+export type HceAjustesUpdatedAtMap = Record<HceAjusteClave, string | null>
+
 export interface HceCatalogoItem {
   id: string
   label: string
@@ -178,6 +213,9 @@ export interface HceCatalogoItem {
   activo: boolean
   orden: number
   cuadros_default?: CuadroKey[]
+  herencia_modo?: HceHerenciaModo
+  cuadros_extra?: CuadroKey[]
+  cuadros_excluir?: CuadroKey[]
   metadata?: Record<string, any>
 }
 

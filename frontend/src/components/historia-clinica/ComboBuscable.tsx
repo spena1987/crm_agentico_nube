@@ -1,27 +1,27 @@
 'use client'
 
 import React, { useState, useRef, useEffect, useMemo } from 'react'
-import { ChevronDown, AlertTriangle } from 'lucide-react'
+import { ChevronDown, AlertTriangle, Star } from 'lucide-react'
 import { HceCatalogoItem } from './types'
+import { normalizeLabel } from './hceResolver'
 
 interface ComboBuscableProps {
   value: string
   onChange: (newValue: string) => void
   items?: HceCatalogoItem[]
   fallbackOptions?: string[]
+  suggestedGroups?: string[]
   placeholder?: string
   disabled?: boolean
   className?: string
 }
-
-const deacc = (s: string) =>
-  s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
 
 export default function ComboBuscable({
   value = '',
   onChange,
   items,
   fallbackOptions = [],
+  suggestedGroups = [],
   placeholder = 'elegir o escribir...',
   disabled = false,
   className = ''
@@ -46,12 +46,29 @@ export default function ComboBuscable({
   const filtered = useMemo(() => {
     const activeOnly = normalizedItems.filter(i => i.activo !== false)
     if (fullList || !value.trim()) return activeOnly
-    const words = deacc(value.trim()).split(/\s+/).filter(Boolean)
+    const words = normalizeLabel(value).split(/\s+/).filter(Boolean)
     return activeOnly.filter(it => {
-      const target = deacc(`${it.label} ${it.grupo || ''}`)
+      const target = normalizeLabel(`${it.label} ${it.grupo || ''}`)
       return words.every(w => target.includes(w))
     })
   }, [normalizedItems, fullList, value])
+
+  const { suggestedItems, restItems, flatItems } = useMemo(() => {
+    const normGroups = new Set((suggestedGroups || []).map(normalizeLabel).filter(Boolean))
+    if (normGroups.size === 0) {
+      return { suggestedItems: [] as HceCatalogoItem[], restItems: filtered, flatItems: filtered }
+    }
+    const sug: HceCatalogoItem[] = []
+    const rest: HceCatalogoItem[] = []
+    for (const it of filtered) {
+      if (it.grupo && normGroups.has(normalizeLabel(it.grupo))) {
+        sug.push(it)
+      } else {
+        rest.push(it)
+      }
+    }
+    return { suggestedItems: sug, restItems: rest, flatItems: [...sug, ...rest] }
+  }, [filtered, suggestedGroups])
 
   useEffect(() => {
     const onDocDown = (e: MouseEvent) => {
@@ -77,17 +94,36 @@ export default function ComboBuscable({
     if (!open) return
     if (e.key === 'ArrowDown') {
       e.preventDefault()
-      setActiveIdx(i => (filtered.length ? (i + 1) % filtered.length : -1))
+      setActiveIdx(i => (flatItems.length ? (i + 1) % flatItems.length : -1))
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
-      setActiveIdx(i => (filtered.length ? (i - 1 + filtered.length) % filtered.length : -1))
-    } else if (e.key === 'Enter' && activeIdx >= 0 && filtered[activeIdx]) {
+      setActiveIdx(i => (flatItems.length ? (i - 1 + flatItems.length) % flatItems.length : -1))
+    } else if (e.key === 'Enter' && activeIdx >= 0 && flatItems[activeIdx]) {
       e.preventDefault()
-      pick(filtered[activeIdx].label)
+      pick(flatItems[activeIdx].label)
     } else if (e.key === 'Escape') {
       setOpen(false)
     }
   }
+
+  const renderOption = (it: HceCatalogoItem, flatIndex: number) => (
+    <button
+      key={it.id}
+      type="button"
+      onMouseDown={e => {
+        e.preventDefault()
+        pick(it.label)
+      }}
+      className={`w-full text-left px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 ${
+        flatIndex === activeIdx || it.label === value
+          ? 'bg-[#e7f4f5] text-[#0a636b] font-semibold'
+          : 'hover:bg-slate-50 text-[#16323f]'
+      }`}
+    >
+      <span className="truncate">{it.label}</span>
+      {it.alerta && <AlertTriangle className="w-3 h-3 text-amber-600 flex-shrink-0" />}
+    </button>
+  )
 
   return (
     <div ref={containerRef} className={`relative ${className}`}>
@@ -125,25 +161,26 @@ export default function ComboBuscable({
 
       {open && !disabled && (
         <div className="absolute z-50 left-0 right-0 mt-1 bg-white border border-[#dde6ec] rounded-lg shadow-xl max-h-64 overflow-y-auto py-1">
-          {filtered.length > 0 ? (
-            filtered.map((it, idx) => (
-              <button
-                key={it.id}
-                type="button"
-                onMouseDown={e => {
-                  e.preventDefault()
-                  pick(it.label)
-                }}
-                className={`w-full text-left px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 ${
-                  idx === activeIdx || it.label === value
-                    ? 'bg-[#e7f4f5] text-[#0a636b] font-semibold'
-                    : 'hover:bg-slate-50 text-[#16323f]'
-                }`}
-              >
-                <span className="truncate">{it.label}</span>
-                {it.alerta && <AlertTriangle className="w-3 h-3 text-amber-600 flex-shrink-0" />}
-              </button>
-            ))
+          {flatItems.length > 0 ? (
+            suggestedItems.length > 0 ? (
+              <>
+                <div className="px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-amber-700 bg-amber-50 border-b border-amber-100 flex items-center gap-1">
+                  <Star className="w-3 h-3 fill-amber-500 text-amber-500" />
+                  Sugeridos
+                </div>
+                {suggestedItems.map((it, i) => renderOption(it, i))}
+                {restItems.length > 0 && (
+                  <>
+                    <div className="px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-500 bg-slate-50 border-y border-slate-100 mt-1">
+                      Todas las opciones
+                    </div>
+                    {restItems.map((it, i) => renderOption(it, suggestedItems.length + i))}
+                  </>
+                )}
+              </>
+            ) : (
+              flatItems.map((it, i) => renderOption(it, i))
+            )
           ) : (
             <div className="px-2.5 py-2 text-[11px] text-slate-400">
               Sin coincidencias — queda escrito como lo pusiste

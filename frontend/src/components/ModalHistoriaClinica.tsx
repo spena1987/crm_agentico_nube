@@ -33,7 +33,8 @@ import TabPedidosEstudios from './historia-clinica/tabs/TabPedidosEstudios'
 import TabConversacionHCE from './historia-clinica/tabs/TabConversacionHCE'
 import TabQuirofanoHCE from './historia-clinica/tabs/TabQuirofanoHCE'
 import TabGeclisaLegado from './historia-clinica/tabs/TabGeclisaLegado'
-import { buildFallbackHceConfig, cuadrosConDatosNoVacios } from './historia-clinica/catalogos'
+import { buildFallbackHceConfig, cuadrosConDatosNoVacios, DEFAULT_HCE_AJUSTES_GLOBALES } from './historia-clinica/catalogos'
+import { resolveCuadrosForMotivos } from './historia-clinica/hceResolver'
 import ModalTicketOCR from './historia-clinica/ocr/ModalTicketOCR'
 import ModalResumenWhatsApp from './historia-clinica/whatsapp/ModalResumenWhatsApp'
 import ModalVideosWhatsApp from './historia-clinica/whatsapp/ModalVideosWhatsApp'
@@ -51,6 +52,7 @@ import {
   RecetaFarmacos, 
   PedidoEstudios,
   HceConfigMap,
+  HceAjustesGlobales,
   CuadroKey,
   EstudiosConfigEfectiva,
   CirugiaCompletadaHce
@@ -123,6 +125,7 @@ export default function ModalHistoriaClinica({
   const [sesionGeclisa, setSesionGeclisa] = useState<SesionGeclisaEstado | null>(null)
   const [modalSesionGeclisaOpen, setModalSesionGeclisaOpen] = useState(false)
   const [hceConfig, setHceConfig] = useState<HceConfigMap>(() => buildFallbackHceConfig())
+  const [ajustesHce, setAjustesHce] = useState<HceAjustesGlobales>(DEFAULT_HCE_AJUSTES_GLOBALES)
   const [estudiosConfig, setEstudiosConfig] = useState<EstudiosConfigEfectiva | null>(null)
   const [cirugiasCompletadas, setCirugiasCompletadas] = useState<CirugiaCompletadaHce[]>([])
 
@@ -209,6 +212,13 @@ export default function ModalHistoriaClinica({
           const cfgData = await cfgRes.json()
           if (cfgData?.catalogos) {
             setHceConfig({ ...buildFallbackHceConfig(), ...cfgData.catalogos })
+          }
+          if (cfgData?.ajustes_hce) {
+            setAjustesHce({
+              hce_cuadros_base: cfgData.ajustes_hce.hce_cuadros_base || DEFAULT_HCE_AJUSTES_GLOBALES.hce_cuadros_base,
+              hce_motivo_categorias: cfgData.ajustes_hce.hce_motivo_categorias || DEFAULT_HCE_AJUSTES_GLOBALES.hce_motivo_categorias,
+              hce_cascada_clinica: cfgData.ajustes_hce.hce_cascada_clinica || DEFAULT_HCE_AJUSTES_GLOBALES.hce_cascada_clinica
+            })
           }
         }
         if (estCfgRes.ok) {
@@ -533,14 +543,14 @@ export default function ModalHistoriaClinica({
     const hoy = new Date().toISOString().slice(0, 10)
     const isPostop = tipo === 'postop'
     const motivoDefault = isPostop ? 'Control postoperatorio' : ''
-    const motivoCfg = isPostop
-      ? (hceConfig.motivos?.items || []).find(
-          m => m.label.toLowerCase() === motivoDefault.toLowerCase()
-        )
-      : undefined
+    const resolvedInit = resolveCuadrosForMotivos(
+      isPostop ? [motivoDefault] : [],
+      hceConfig,
+      ajustesHce
+    )
     const cuadrosInit: CuadroKey[] = isPostop
-      ? (motivoCfg?.cuadros_default?.length
-          ? ['motivo_observaciones', ...motivoCfg.cuadros_default]
+      ? (resolvedInit.cuadros.length > 1
+          ? resolvedInit.cuadros
           : [
               'motivo_observaciones', 'datos_cirugia_postop', 'agudeza_visual', 'refraccion',
               'queratometria', 'presion_intraocular', 'biomicroscopia', 'fondo_ojo',
@@ -1495,6 +1505,7 @@ export default function ModalHistoriaClinica({
                   consultas={consultas}
                   consultaActivaId={consultaActivaId}
                   hceConfig={hceConfig}
+                  ajustesHce={ajustesHce}
                   onSelectConsulta={id => setConsultaActivaId(id)}
                   onNuevaConsulta={handleNuevaConsulta}
                   onEliminarConsulta={handleEliminarConsulta}
