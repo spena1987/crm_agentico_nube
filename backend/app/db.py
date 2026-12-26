@@ -11776,8 +11776,16 @@ def obtener_prestador_por_cirujano(medico_id: Optional[Any] = None, medico_nombr
     if not supabase:
         return None
     try:
-        # 1. Búsqueda por geclisa_pre_id en BD Supabase
+        # 1. Búsqueda prioritaria por UUID (prestadores.id) o geclisa_pre_id en BD Supabase
         if medico_id:
+            try:
+                import uuid as _uuid_mod
+                _uuid_mod.UUID(str(medico_id))
+                res_uuid = supabase.table("prestadores").select("*").eq("id", str(medico_id)).limit(1).execute()
+                if res_uuid.data and len(res_uuid.data) > 0:
+                    return res_uuid.data[0]
+            except (ValueError, TypeError, AttributeError):
+                pass
             try:
                 mid_int = int(medico_id)
                 res = supabase.table("prestadores").select("*").eq("geclisa_pre_id", mid_int).execute()

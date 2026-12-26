@@ -30,6 +30,7 @@ const TIPO_LABEL: Record<TipoPrescripcion, string> = {
   indicacion: 'Indicación',
   certificado: 'Certificado',
   receta_anteojos: 'Anteojos',
+  pedido_estudios: 'Orden de Estudios',
 }
 
 const ESTADO_BADGE: Record<string, { label: string; cls: string }> = {

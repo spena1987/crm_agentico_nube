@@ -41,6 +41,7 @@ import {
   newIdempotencyKey
 } from '@/lib/prescripcionesApi'
 import { useAuth } from '@/context/AuthContext'
+import { usePermissions } from '@/context/PermissionsContext'
 import { formatDateArg } from '@/lib/dateUtils'
 import EditorIndicacionesClinicas, {
   ModuloIndicacionEditable,
@@ -99,6 +100,8 @@ export default function SeccionIndicacionesExpediente({
   const [emitiendo, setEmitiendo] = useState<boolean>(false)
 
   const { user } = useAuth()
+  const { can, profile } = usePermissions()
+  const canFirmarEmitir = can('prescripciones', 'firmar_emitir') && Boolean(profile?.geclisa_pre_id)
   const operadorNombre = (user as any)?.user_metadata?.nombre_completo || (user as any)?.user_metadata?.full_name || user?.email?.split('@')[0] || 'operador'
   const operadorId = user?.id || null
   
@@ -484,7 +487,8 @@ export default function SeccionIndicacionesExpediente({
         method: 'POST',
         body: JSON.stringify({
           datos_emision: datosPayload,
-          asesoria_id: asesoriaId
+          asesoria_id: asesoriaId,
+          es_borrador: !canFirmarEmitir,
         })
       })
 
@@ -1551,15 +1555,17 @@ export default function SeccionIndicacionesExpediente({
                     <span>Enviar a Firma Médica</span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={handleEmitirIndicaciones}
-                    disabled={emitiendo || enviandoBorrador || bloqueadaPorElectronica || !asesoriaId || !hasContenidoValido}
-                    className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
-                  >
-                    {emitiendo ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
-                    <span>Emitir a Geclisa y Enviar WhatsApp</span>
-                  </button>
+                  {canFirmarEmitir && (
+                    <button
+                      type="button"
+                      onClick={handleEmitirIndicaciones}
+                      disabled={emitiendo || enviandoBorrador || bloqueadaPorElectronica || !asesoriaId || !hasContenidoValido}
+                      className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold flex items-center gap-1.5 shadow-sm transition disabled:opacity-50"
+                    >
+                      {emitiendo ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
+                      <span>Emitir a Geclisa y Enviar WhatsApp</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

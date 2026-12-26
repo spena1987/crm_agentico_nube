@@ -656,6 +656,7 @@ class HistoriaOftalmoService:
             "geclisa_pre_id": None,
             "medico_titular_id": None,
             "titular_geclisa_pre_id": None,
+            "firma_url": "",
         }
         if not user_id:
             return info
@@ -690,6 +691,25 @@ class HistoriaOftalmoService:
                     if nombre and t_nom:
                         nombre = f"{nombre} ({t_nom})"
             info["nombre"] = nombre
+
+            # Resolver firma_url propia del prestador (sin herencia silenciosa de medico_titular_id)
+            try:
+                p_res = (
+                    supabase.table("prestadores")
+                    .select("firma_url, matricula, nombre_apellido")
+                    .eq("usuario_perfil_id", user_id)
+                    .limit(1)
+                    .execute()
+                )
+                if p_res.data:
+                    pr = p_res.data[0]
+                    info["firma_url"] = str(pr.get("firma_url") or "").strip()
+                    if not info["matricula"] and pr.get("matricula"):
+                        info["matricula"] = pr.get("matricula") or ""
+                    if not info["nombre"] and pr.get("nombre_apellido"):
+                        info["nombre"] = str(pr.get("nombre_apellido") or "").strip()
+            except Exception as p_err:
+                logger.debug(f"No se pudo resolver prestador/firma_url para {user_id}: {p_err}")
         except Exception as err:
             logger.debug(f"No se pudo resolver perfil profesional {user_id}: {err}")
         return info
@@ -1772,6 +1792,7 @@ class HistoriaOftalmoService:
         prof_dict = {
             "nombre": lote_rows[0].get("profesional_nombre") or prof_info.get("nombre") or "",
             "matricula": lote_rows[0].get("profesional_matricula") or prof_info.get("matricula") or "",
+            "firma_url": prof_info.get("firma_url") or "",
         }
         pdf_bytes = generar_pdf_pedidos_estudios_a5(paciente=paciente, pedidos=lote_rows, profesional=prof_dict)
         filename = f"orden_estudios_{str(lote_id)[:8]}.pdf"

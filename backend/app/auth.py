@@ -403,6 +403,7 @@ class PhysicianContext:
     sexo: str
     esp_id_default: int
     matricula: str
+    firma_url: Optional[str] = None
 
 
 @dataclass
@@ -602,7 +603,7 @@ def resolve_authenticated_physician(
 
     prest_res = (
         supabase.table("prestadores")
-        .select("id, nombre_apellido, matricula, geclisa_pre_id, geclisa_username, id_refeps, sexo, esp_id_default, activo")
+        .select("id, nombre_apellido, matricula, geclisa_pre_id, geclisa_username, id_refeps, sexo, esp_id_default, activo, firma_url")
         .eq("usuario_perfil_id", str(uid))
         .limit(1)
         .execute()
@@ -635,6 +636,7 @@ def resolve_authenticated_physician(
         sexo=str(prest.get("sexo") or "").strip().upper(),
         esp_id_default=int(prest.get("esp_id_default") or 37),
         matricula=str(prest.get("matricula") or "").strip(),
+        firma_url=(prest.get("firma_url") or "").strip() or None,
     )
 
 

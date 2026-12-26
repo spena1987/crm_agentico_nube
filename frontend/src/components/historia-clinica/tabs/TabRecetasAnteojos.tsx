@@ -10,6 +10,8 @@ import {
   SesionGeclisaEstado,
   newIdempotencyKey,
 } from '@/lib/prescripcionesApi'
+import { apiFetch } from '@/lib/api'
+import { usePermissions } from '@/context/PermissionsContext'
 import HistorialPrescripcionesPaciente from '@/components/prescripciones/HistorialPrescripcionesPaciente'
 
 interface TabRecetasAnteojosProps {
@@ -36,6 +38,10 @@ export default function TabRecetasAnteojos({
   onDeleteReceta,
   onImprimirReceta
 }: TabRecetasAnteojosProps) {
+  const { can, profile } = usePermissions()
+  const canFirmarEmitir = can('prescripciones', 'firmar_emitir') && Boolean(profile?.geclisa_pre_id)
+  const [prestadoresLista, setPrestadoresLista] = useState<Array<{ id: string; nombre_apellido: string }>>([])
+  const [prestadorAsignadoId, setPrestadorAsignadoId] = useState('')
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10))
   const [lejosOd, setLejosOd] = useState({ esf: '', cil: '', eje: '', dnp: '' })
   const [lejosOi, setLejosOi] = useState({ esf: '', cil: '', eje: '', dnp: '' })
@@ -160,6 +166,45 @@ export default function TabRecetasAnteojos({
     }
     if (enviarWhatsapp && !telefonoConfirmado.trim()) {
       setEstadoMsg({ type: 'err', text: 'Ingresá un teléfono válido para enviar por WhatsApp o desactivá el envío.' })
+      return
+    }
+    if (!canFirmarEmitir) {
+      if (!prestadorAsignadoId) {
+        setEstadoMsg({ type: 'err', text: 'Seleccioná el médico firmante para enviar el borrador a la Bandeja de Firma.' })
+        return
+      }
+      setGuardando(true)
+      setEstadoMsg(null)
+      try {
+        await prescripcionesApi.crearBorrador({
+          tipo: 'receta_anteojos',
+          origen: 'historia_clinica',
+          paciente_id: paciente.id,
+          consulta_id: consultaActiva?.id || undefined,
+          prestador_asignado_id: prestadorAsignadoId,
+          idempotency_key: idemKey,
+          datos_opticos: {
+            fecha,
+            lejos: { od: lejosOd, oi: lejosOi },
+            cerca: tieneCerca ? { od: cercaOd, oi: cercaOi } : null,
+            tipo_cristal: tipoCristal.trim(),
+            diagnostico: diagnostico.trim(),
+            diagnostico_auto: dxAuto || null,
+            nota_optica: notaOptica.trim(),
+            observaciones,
+          },
+        })
+        setIdemKey(newIdempotencyKey())
+        onRefreshPrescripciones?.()
+        setEstadoMsg({
+          type: 'ok',
+          text: 'Borrador de receta de anteojos enviado a la Bandeja de Firma Médica.',
+        })
+      } catch (err: any) {
+        setEstadoMsg({ type: 'err', text: err?.message || 'Error al crear el borrador.' })
+      } finally {
+        setGuardando(false)
+      }
       return
     }
     if (!sesionGeclisa?.activa) {
@@ -546,24 +591,51 @@ export default function TabRecetasAnteojos({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2 text-[11px]">
-              <label className="inline-flex items-center gap-1.5 font-semibold text-[#16323f] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={enviarWhatsapp}
-                  onChange={e => setEnviarWhatsapp(e.target.checked)}
-                  className="rounded border-[#cbd5e1] text-[#0e7c86] focus:ring-[#0e7c86]"
-                />
-                <Send className="w-3 h-3 text-[#0e7c86]" />
-                Enviar por WhatsApp al emitir
-              </label>
-              {enviarWhatsapp && (
-                <input
-                  type="text"
-                  value={telefonoConfirmado}
-                  onChange={e => setTelefonoConfirmado(e.target.value)}
-                  placeholder="Teléfono WhatsApp"
-                  className="border border-[#dde6ec] rounded px-2 py-0.5 text-[11px] w-40 font-mono"
-                />
+              {!canFirmarEmitir && (
+                <select
+                  value={prestadorAsignadoId}
+                  onChange={e => setPrestadorAsignadoId(e.target.value)}
+                  onFocus={() => {
+                    if (prestadoresLista.length === 0) {
+                      apiFetch('/api/prestadores?activo=true')
+                        .then(r => (r.ok ? r.json() : []))
+                        .then(data => {
+                          const list = Array.isArray(data) ? data : data?.prestadores || []
+                          setPrestadoresLista(list)
+                        })
+                        .catch(() => {})
+                    }
+                  }}
+                  className="border border-amber-300 bg-amber-50 rounded px-2 py-1 text-[11px] font-semibold text-amber-900"
+                >
+                  <option value="">Seleccionar médico firmante...</option>
+                  {prestadoresLista.map(pr => (
+                    <option key={pr.id} value={pr.id}>{pr.nombre_apellido}</option>
+                  ))}
+                </select>
+              )}
+              {canFirmarEmitir && (
+                <>
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-[#16323f] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={enviarWhatsapp}
+                      onChange={e => setEnviarWhatsapp(e.target.checked)}
+                      className="rounded border-[#cbd5e1] text-[#0e7c86] focus:ring-[#0e7c86]"
+                    />
+                    <Send className="w-3 h-3 text-[#0e7c86]" />
+                    Enviar por WhatsApp al emitir
+                  </label>
+                  {enviarWhatsapp && (
+                    <input
+                      type="text"
+                      value={telefonoConfirmado}
+                      onChange={e => setTelefonoConfirmado(e.target.value)}
+                      placeholder="Teléfono WhatsApp"
+                      className="border border-[#dde6ec] rounded px-2 py-0.5 text-[11px] w-40 font-mono"
+                    />
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -573,7 +645,9 @@ export default function TabRecetasAnteojos({
             onClick={handleGuardar}
             className="px-4 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold transition-colors disabled:opacity-50"
           >
-            {guardando ? 'Emitiendo en Geclisa/QBI2...' : 'Emitir, Firmar QBI2 e Imprimir A5'}
+            {guardando
+              ? (canFirmarEmitir ? 'Emitiendo en Geclisa/QBI2...' : 'Enviando a bandeja...')
+              : (canFirmarEmitir ? 'Emitir, Firmar QBI2 e Imprimir' : 'Enviar a Bandeja de Firma')}
           </button>
         </div>
 

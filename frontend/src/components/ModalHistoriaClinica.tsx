@@ -38,8 +38,8 @@ import { resolveCuadrosForMotivos } from './historia-clinica/hceResolver'
 import ModalTicketOCR from './historia-clinica/ocr/ModalTicketOCR'
 import ModalResumenWhatsApp from './historia-clinica/whatsapp/ModalResumenWhatsApp'
 import ModalVideosWhatsApp from './historia-clinica/whatsapp/ModalVideosWhatsApp'
-import PrintContainer, { PrintTipo } from './historia-clinica/print/PrintTemplates'
-import ModalImpresionEditable, { PrintEditableMode } from './historia-clinica/print/ModalImpresionEditable'
+import ModalImpresionEditable from './historia-clinica/print/ModalImpresionEditable'
+import { printPdfBlob } from '@/lib/printPdfBlob'
 import DrawerAccionesRapidas, { DrawerTab } from './historia-clinica/DrawerAccionesRapidas'
 import ModalSesionGeclisa from './prescripciones/ModalSesionGeclisa'
 import { prescripcionesApi, PrescripcionElectronica, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
@@ -148,22 +148,11 @@ export default function ModalHistoriaClinica({
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('farmacos')
   const [modalImpresionOpen, setModalImpresionOpen] = useState(false)
-  const [modalImpresionMode, setModalImpresionMode] = useState<PrintEditableMode>('ultima_consulta')
 
   const handleOpenDrawer = (tab: DrawerTab) => {
     setDrawerTab(tab)
     setDrawerOpen(true)
   }
-
-  const [printConfig, setPrintConfig] = useState<{
-    tipo: PrintTipo
-    recetaAnteojos?: RecetaAnteojos
-    recetaFarmacos?: RecetaFarmacos
-    pedidoEstudios?: PedidoEstudios
-    indicacionesTexto?: { titulo: string; contenido: string }
-    textoEditable?: { titulo: string; contenido: string }
-    seccionesResumen?: Record<string, boolean>
-  } | null>(null)
 
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const isInitialLoad = useRef<boolean>(true)
@@ -992,7 +981,9 @@ export default function ModalHistoriaClinica({
         observaciones: saved.observaciones || recetaData.observaciones
       }
       setRecetasAnteojos(prev => [recetaCompleta, ...prev])
-      handleImprimir({ tipo: 'receta_anteojos', recetaAnteojos: recetaCompleta })
+      if ((recetaCompleta as any).prescripcion_id) {
+        void prescripcionesApi.abrirPdf((recetaCompleta as any).prescripcion_id).catch(() => {})
+      }
     } else {
       alert('No se pudo guardar la receta de anteojos. Verifique la conexión.')
     }
@@ -1059,7 +1050,9 @@ export default function ModalHistoriaClinica({
         indicaciones_generales: saved.indicaciones_generales || recetaData.indicaciones_generales
       }
       setRecetasFarmacos(prev => [recetaCompleta, ...prev])
-      handleImprimir({ tipo: 'receta_farmacos', recetaFarmacos: recetaCompleta })
+      if ((recetaCompleta as any).prescripcion_id) {
+        void prescripcionesApi.abrirPdf((recetaCompleta as any).prescripcion_id).catch(() => {})
+      }
     } else {
       alert('No se pudo guardar la receta médica. Verifique la conexión.')
     }
@@ -1132,7 +1125,7 @@ export default function ModalHistoriaClinica({
         observaciones: saved.observaciones || pedidoData.observaciones
       }
       setPedidosEstudios(prev => [pedidoCompleto, ...prev])
-      handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedidoCompleto })
+      void handleImprimirLotePdf(pedidoCompleto.lote_id || pedidoCompleto.id)
     } else {
       alert('No se pudo guardar la orden de estudios. Verifique la conexión.')
     }
@@ -1208,9 +1201,7 @@ export default function ModalHistoriaClinica({
         return
       }
       const blob = await res.blob()
-      const url = URL.createObjectURL(blob)
-      window.open(url, '_blank', 'noopener,noreferrer')
-      setTimeout(() => URL.revokeObjectURL(url), 60000)
+      printPdfBlob(blob)
     } catch (e: any) {
       alert(`Error generando PDF: ${e?.message || e}`)
     }
@@ -1284,19 +1275,84 @@ export default function ModalHistoriaClinica({
     setPedidosEstudios(prev => prev.filter(p => p.id !== id))
   }
 
-  const handleImprimir = (config: {
-    tipo: PrintTipo
-    recetaAnteojos?: RecetaAnteojos
-    recetaFarmacos?: RecetaFarmacos
-    pedidoEstudios?: PedidoEstudios
-    indicacionesTexto?: { titulo: string; contenido: string }
-    textoEditable?: { titulo: string; contenido: string }
-    seccionesResumen?: Record<string, boolean>
-  }) => {
-    setPrintConfig(config)
-    setTimeout(() => {
-      window.print()
-    }, 250)
+  const handleImprimirEvolucionPdf = async (consultaId?: string) => {
+    if (!paciente?.id || !consultaId) {
+      alert('Seleccioná una evolución guardada para imprimir.')
+      return
+    }
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/pdf-evolucion/${consultaId}`, {
+        method: 'POST',
+        headers: await getAuthHeaders()
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        alert(err?.detail || 'No se pudo generar el PDF de la evolución.')
+        return
+      }
+      const blob = await res.blob()
+      printPdfBlob(blob)
+    } catch (e: any) {
+      alert(`Error generando PDF de evolución: ${e?.message || e}`)
+    }
+  }
+
+  const handleImprimirResumenHcPdf = async (seccionesResumen: string[]) => {
+    if (!paciente?.id) return
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/pdf-resumen-hc`, {
+        method: 'POST',
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ secciones_resumen: seccionesResumen })
+      })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        alert(err?.detail || 'No se pudo generar el PDF del resumen de HC.')
+        return
+      }
+      const blob = await res.blob()
+      printPdfBlob(blob)
+    } catch (e: any) {
+      alert(`Error generando PDF de resumen HC: ${e?.message || e}`)
+    }
+  }
+
+  const handleImprimirTextoIndicacionPdf = async (titulo: string, contenido: string) => {
+    try {
+      const res = await fetch(`${BACKEND_URL}/api/indicaciones/preview-pdf`, {
+        method: 'POST',
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          es_borrador: true,
+          datos_emision: {
+            paciente_id: paciente?.id,
+            paciente_nombre: pacienteData?.nombre || paciente?.nombre,
+            paciente_dni: pacienteData?.dni || paciente?.dni,
+            paciente_obra_social: pacienteData?.obra_social,
+            practica_nombre: titulo,
+            modulos: [{ titulo, cuerpo_indicaciones: contenido }]
+          }
+        })
+      })
+      if (!res.ok) {
+        alert('No se pudo generar la vista previa PDF.')
+        return
+      }
+      const blob = await res.blob()
+      printPdfBlob(blob)
+    } catch (e: any) {
+      alert(`Error generando PDF: ${e?.message || e}`)
+    }
+  }
+
+  const handleImprimirRecetaPdf = (receta: any) => {
+    if (receta?.prescripcion_id) {
+      void prescripcionesApi.abrirPdf(receta.prescripcion_id).catch(() => {
+        alert('No se pudo abrir el PDF firmado de la prescripción.')
+      })
+    } else {
+      alert('Esta receta histórica no tiene PDF electrónico asociado en prescripciones_electronicas.')
+    }
   }
 
 
@@ -1519,11 +1575,9 @@ export default function ModalHistoriaClinica({
                     setModalWaVideosOpen(true)
                   }}
                   onImprimirFicha={() => {
-                    setModalImpresionMode('ultima_consulta')
-                    setModalImpresionOpen(true)
+                    void handleImprimirEvolucionPdf(consultaActiva?.id)
                   }}
                   onImprimirEvolucion={() => {
-                    setModalImpresionMode('resumen_hc')
                     setModalImpresionOpen(true)
                   }}
                   onGenerarRecetaAnteojos={handleAddRecetaAnteojos}
@@ -1564,7 +1618,7 @@ export default function ModalHistoriaClinica({
                   }}
                   onAddReceta={handleAddRecetaAnteojos}
                   onDeleteReceta={handleDeleteRecetaAnteojos}
-                  onImprimirReceta={receta => handleImprimir({ tipo: 'receta_anteojos', recetaAnteojos: receta })}
+                  onImprimirReceta={receta => handleImprimirRecetaPdf(receta)}
                 />
               )}
 
@@ -1587,7 +1641,7 @@ export default function ModalHistoriaClinica({
                   }}
                   onAddReceta={handleAddRecetaFarmacos}
                   onDeleteReceta={handleDeleteRecetaFarmacos}
-                  onImprimirReceta={receta => handleImprimir({ tipo: 'receta_farmacos', recetaFarmacos: receta })}
+                  onImprimirReceta={receta => handleImprimirRecetaPdf(receta)}
                 />
               )}
 
@@ -1608,7 +1662,7 @@ export default function ModalHistoriaClinica({
                       }).catch(() => {})
                     }
                   }}
-                  onImprimirTexto={(titulo, contenido) => handleImprimir({ tipo: 'indicaciones', indicacionesTexto: { titulo, contenido } })}
+                  onImprimirTexto={(titulo, contenido) => { void handleImprimirTextoIndicacionPdf(titulo, contenido) }}
                 />
               )}
 
@@ -1622,7 +1676,7 @@ export default function ModalHistoriaClinica({
                   onAddPedido={handleAddPedidoEstudios}
                   onAddPedidos={handleAddPedidosEstudios}
                   onDeletePedido={handleDeletePedidoEstudios}
-                  onImprimirPedido={pedido => handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedido })}
+                  onImprimirPedido={pedido => { void handleImprimirLotePdf(pedido.lote_id || pedido.id) }}
                   onImprimirLotePdf={handleImprimirLotePdf}
                   onReenviarLoteWhatsapp={handleReenviarLoteWhatsapp}
                   onSincronizarLoteGeclisa={handleSincronizarLoteGeclisa}
@@ -1706,13 +1760,13 @@ export default function ModalHistoriaClinica({
             estudios={estudios}
             onAddRecetaFarmacos={handleAddRecetaFarmacos}
             onDeleteRecetaFarmacos={handleDeleteRecetaFarmacos}
-            onImprimirRecetaFarmacos={receta => handleImprimir({ tipo: 'receta_farmacos', recetaFarmacos: receta })}
+            onImprimirRecetaFarmacos={receta => handleImprimirRecetaPdf(receta)}
             sesionGeclisa={sesionGeclisa}
             onSolicitarLoginGeclisa={() => setModalSesionGeclisaOpen(true)}
             onPrescripcionEmitida={(p) => setPrescripciones(prev => [p, ...prev])}
             onAddPedidoEstudios={handleAddPedidoEstudios}
             onDeletePedidoEstudios={handleDeletePedidoEstudios}
-            onImprimirPedidoEstudios={pedido => handleImprimir({ tipo: 'pedido_estudios', pedidoEstudios: pedido })}
+            onImprimirPedidoEstudios={pedido => { void handleImprimirLotePdf(pedido.lote_id || pedido.id) }}
             onAddEstudio={handleAddEstudio}
             onDeleteEstudio={handleDeleteEstudio}
           />
@@ -1724,38 +1778,10 @@ export default function ModalHistoriaClinica({
             onClose={() => setModalImpresionOpen(false)}
             paciente={pacienteData}
             consultas={consultas}
-            consultaActiva={consultaActiva}
-            initialMode={modalImpresionMode}
-            onImprimir={({ mode, textoEditado, tituloDocumento, seccionesResumen }) => {
+            onImprimirResumen={(seccionesResumen) => {
               setModalImpresionOpen(false)
-              if (mode === 'resumen_hc') {
-                handleImprimir({ tipo: 'resumen_hc', seccionesResumen })
-              } else {
-                handleImprimir({
-                  tipo: 'texto_editable',
-                  textoEditable: {
-                    titulo: tituloDocumento || 'EVOLUCIÓN CLÍNICA OFTALMOLÓGICA',
-                    contenido: textoEditado || ''
-                  }
-                })
-              }
+              void handleImprimirResumenHcPdf(seccionesResumen)
             }}
-          />
-        )}
-
-        {printConfig && pacienteData && (
-          <PrintContainer
-            tipo={printConfig.tipo}
-            paciente={pacienteData}
-            historia={historiaData || undefined}
-            consulta={consultaActiva}
-            consultas={consultas}
-            recetaAnteojos={printConfig.recetaAnteojos}
-            recetaFarmacos={printConfig.recetaFarmacos}
-            pedidoEstudios={printConfig.pedidoEstudios}
-            indicacionesTexto={printConfig.indicacionesTexto}
-            textoEditable={printConfig.textoEditable}
-            seccionesResumen={printConfig.seccionesResumen}
           />
         )}
 
