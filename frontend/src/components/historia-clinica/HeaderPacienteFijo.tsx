@@ -19,6 +19,9 @@ import {
 import { PacienteData, HistoriaClinicaOftalmo, HceConfigMap } from './types'
 import TagSelectorPopover from './TagSelectorPopover'
 
+const OCUPACION_MIRROR_TEXT_CLASSES =
+  'col-start-1 row-start-1 w-full min-w-0 whitespace-pre-wrap break-words text-xs font-semibold leading-[1.35] max-h-[68px] p-0'
+
 interface HeaderPacienteFijoProps {
   paciente: PacienteData
   historia: HistoriaClinicaOftalmo
@@ -147,10 +150,10 @@ export default function HeaderPacienteFijo({
 
       {/* 2. BARRA DE FACTORES DE RIESGO CLÍNICOS Y OBSERVACIONES FIJAS */}
       <div className="px-3 py-1.5 bg-[#fbfcfd] space-y-1.5 text-xs">
-        <div className="flex items-center gap-2 flex-wrap xl:flex-nowrap">
+        <div className="flex items-start gap-2 flex-wrap">
           {/* Alergias (colapsado detrás de botón si no hay alergias) */}
           {tieneAlergias || mostrarAlergias ? (
-            <div className={`flex items-center gap-1.5 px-2 py-0.5 rounded border transition-colors ${
+            <div className={`min-h-[26px] flex items-center gap-1.5 px-2 py-0.5 rounded border transition-colors ${
               tieneAlergias
                 ? 'bg-red-50 border-red-300 text-red-800'
                 : 'bg-white border-[#dde6ec] text-[#526b7a]'
@@ -186,7 +189,7 @@ export default function HeaderPacienteFijo({
           )}
 
           {/* Antecedentes Oculares */}
-          <div className="flex-1 min-w-[200px]">
+          <div className="flex-initial max-w-[280px]">
             <TagSelectorPopover
               catKey="antOc"
               configItems={hceConfig?.antOc?.items}
@@ -200,7 +203,7 @@ export default function HeaderPacienteFijo({
           </div>
 
           {/* Antecedentes Generales */}
-          <div className="flex-1 min-w-[190px]">
+          <div className="flex-initial max-w-[280px]">
             <TagSelectorPopover
               catKey="antGr"
               configItems={hceConfig?.antGr?.items}
@@ -214,7 +217,7 @@ export default function HeaderPacienteFijo({
           </div>
 
           {/* Medicación Habitual */}
-          <div className="flex-1 min-w-[200px]">
+          <div className="flex-initial max-w-[280px]">
             <TagSelectorPopover
               catKey="medic"
               configItems={hceConfig?.medic?.items}
@@ -228,17 +231,37 @@ export default function HeaderPacienteFijo({
           </div>
 
           {/* Ocupación */}
-          <div className="w-40 xl:w-44 flex-shrink-0 flex items-center gap-1.5 px-2 py-0.5 rounded border border-[#dde6ec] bg-white">
-            <span className="text-[9px] uppercase font-extrabold text-[#728a99] flex-shrink-0">
+          <div className="flex-1 min-w-[min(100%,380px)] min-h-[26px] flex items-start gap-1.5 px-2 py-1 rounded border border-[#dde6ec] focus-within:border-[#0e7c86] focus-within:ring-2 focus-within:ring-[#0e7c86]/25 bg-white transition-colors">
+            <label
+              htmlFor="hce-ocupacion"
+              className="text-[9px] uppercase font-extrabold text-[#728a99] flex-shrink-0 leading-[1.35] pt-[2px] cursor-pointer"
+            >
               Ocup.:
-            </span>
-            <input
-              type="text"
-              placeholder="ocupación / hobbies..."
-              value={historia.ocupacion || ''}
-              onChange={e => onUpdateHistoria({ ocupacion: e.target.value })}
-              className="bg-transparent outline-none text-xs font-semibold text-[#16323f] w-full min-w-0"
-            />
+            </label>
+            <div className="grid grid-cols-1 flex-1 min-w-0">
+              <div
+                aria-hidden="true"
+                className={`${OCUPACION_MIRROR_TEXT_CLASSES} overflow-hidden invisible pointer-events-none`}
+              >
+                {(historia.ocupacion || '') + '\u200b'}
+              </div>
+              <textarea
+                id="hce-ocupacion"
+                rows={1}
+                maxLength={200}
+                enterKeyHint="done"
+                placeholder="ocupación / hobbies..."
+                value={historia.ocupacion || ''}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    e.currentTarget.blur()
+                  }
+                }}
+                onChange={e => onUpdateHistoria({ ocupacion: e.target.value.replace(/\r?\n+/g, ' ') })}
+                className={`${OCUPACION_MIRROR_TEXT_CLASSES} bg-transparent outline-none resize-none text-[#16323f] overflow-y-auto`}
+              />
+            </div>
           </div>
         </div>
       </div>
