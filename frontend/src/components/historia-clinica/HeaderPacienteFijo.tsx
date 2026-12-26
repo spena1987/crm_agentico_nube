@@ -30,6 +30,7 @@ interface HeaderPacienteFijoProps {
   onUpdateHistoria: (fields: Partial<HistoriaClinicaOftalmo>) => void
   guardando: boolean
   ultimoGuardado: string | null
+  canEditFiliacion?: boolean
 }
 
 export default function HeaderPacienteFijo({
@@ -39,10 +40,20 @@ export default function HeaderPacienteFijo({
   onUpdatePaciente,
   onUpdateHistoria,
   guardando,
-  ultimoGuardado
+  ultimoGuardado,
+  canEditFiliacion = false
 }: HeaderPacienteFijoProps) {
   const [modalEditarFiliacion, setModalEditarFiliacion] = useState(false)
   const [mostrarAlergias, setMostrarAlergias] = useState(false)
+
+  const safeUpdatePaciente = (fields: Partial<PacienteData>) => {
+    if (!canEditFiliacion) return
+    onUpdatePaciente(fields)
+  }
+
+  const readOnlyInputClasses = !canEditFiliacion
+    ? 'bg-[#f8fafc] text-[#526b7a] cursor-default focus:border-[#dde6ec]'
+    : ''
 
   // Cálculo dinámico de edad
   const edadCalculada = useMemo(() => {
@@ -106,10 +117,10 @@ export default function HeaderPacienteFijo({
             type="button"
             onClick={() => setModalEditarFiliacion(true)}
             className="text-[11px] font-bold text-[#0e7c86] hover:text-[#095f67] hover:bg-[#e4f3f4] px-1.5 py-0.5 rounded transition-colors inline-flex items-center gap-1"
-            title="Editar datos demográficos y de cobertura"
+            title={canEditFiliacion ? 'Editar datos demográficos y de cobertura' : 'Ver datos demográficos y de cobertura'}
           >
-            <Edit3 className="w-3 h-3" />
-            <span className="hidden md:inline">Editar Filiación</span>
+            {canEditFiliacion ? <Edit3 className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+            <span className="hidden md:inline">{canEditFiliacion ? 'Editar Filiación' : 'Ver Filiación'}</span>
           </button>
         </div>
 
@@ -266,16 +277,20 @@ export default function HeaderPacienteFijo({
         </div>
       </div>
 
-      {/* MODAL POPOVER PARA EDITAR FILIACIÓN Y COBERTURA (Bajo demanda) */}
+      {/* MODAL POPOVER PARA VER / EDITAR FILIACIÓN Y COBERTURA (Bajo demanda) */}
       {modalEditarFiliacion && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-xl shadow-2xl border border-[#dde6ec] w-full max-w-2xl overflow-hidden text-[#16323f]">
             {/* Cabecera Modal */}
             <div className="flex items-center justify-between px-4 py-3 bg-[#f7fafb] border-b border-[#eef3f6]">
               <div className="flex items-center gap-2">
-                <Edit3 className="w-4 h-4 text-[#0e7c86]" />
+                {canEditFiliacion ? (
+                  <Edit3 className="w-4 h-4 text-[#0e7c86]" />
+                ) : (
+                  <Eye className="w-4 h-4 text-[#0e7c86]" />
+                )}
                 <h2 className="font-extrabold text-sm text-[#16323f]">
-                  Editar Datos Filiatorios y Cobertura
+                  {canEditFiliacion ? 'Editar Datos Filiatorios y Cobertura' : 'Datos Filiatorios y Cobertura'}
                 </h2>
               </div>
               <button
@@ -289,41 +304,61 @@ export default function HeaderPacienteFijo({
 
             {/* Formulario */}
             <div className="p-4 space-y-3 text-xs">
+              {!canEditFiliacion && (
+                <div className="px-3 py-2 rounded-lg bg-[#f8fafc] border border-[#dde6ec] text-[11px] font-semibold text-[#526b7a]">
+                  Modo solo lectura — requiere permiso &apos;Editar Datos Personales&apos; (Ajustes &gt; Roles).
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
                 <div className="sm:col-span-8">
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Nombre y Apellido</label>
                   <input
                     type="text"
+                    readOnly={!canEditFiliacion}
                     value={paciente.nombre || ''}
-                    onChange={e => onUpdatePaciente({ nombre: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 font-bold text-xs focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ nombre: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 font-bold text-xs focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                   />
                 </div>
                 <div className="sm:col-span-4">
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">DNI</label>
                   <input
                     type="text"
+                    readOnly={!canEditFiliacion}
                     value={paciente.dni || ''}
-                    onChange={e => onUpdatePaciente({ dni: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 font-bold text-xs focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ dni: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 font-bold text-xs focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                   />
                 </div>
 
                 <div className="sm:col-span-4">
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Fecha Nacimiento</label>
-                  <input
-                    type="date"
-                    value={paciente.fecha_nacimiento || ''}
-                    onChange={e => onUpdatePaciente({ fecha_nacimiento: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2 py-1.5 text-xs focus:border-[#0e7c86] outline-none"
-                  />
+                  {canEditFiliacion ? (
+                    <input
+                      type="date"
+                      value={paciente.fecha_nacimiento || ''}
+                      onChange={e => safeUpdatePaciente({ fecha_nacimiento: e.target.value })}
+                      className="w-full border border-[#dde6ec] rounded px-2 py-1.5 text-xs focus:border-[#0e7c86] outline-none"
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      readOnly
+                      value={paciente.fecha_nacimiento || ''}
+                      className={`w-full border border-[#dde6ec] rounded px-2 py-1.5 text-xs outline-none ${readOnlyInputClasses}`}
+                    />
+                  )}
                 </div>
                 <div className="sm:col-span-2">
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5 text-center">Sexo</label>
                   <select
+                    disabled={!canEditFiliacion}
                     value={paciente.sexo || ''}
-                    onChange={e => onUpdatePaciente({ sexo: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-1.5 py-1.5 text-center font-bold text-xs bg-white focus:border-[#0e7c86] outline-none cursor-pointer"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ sexo: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-1.5 py-1.5 text-center font-bold text-xs focus:border-[#0e7c86] outline-none ${
+                      canEditFiliacion ? 'bg-white cursor-pointer' : 'bg-[#f8fafc] text-[#526b7a] cursor-default'
+                    }`}
                   >
                     <option value=""></option>
                     <option value="F">F</option>
@@ -335,9 +370,10 @@ export default function HeaderPacienteFijo({
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Teléfono / Celular WhatsApp</label>
                   <input
                     type="text"
+                    readOnly={!canEditFiliacion}
                     value={paciente.telefono || ''}
-                    onChange={e => onUpdatePaciente({ telefono: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs font-semibold focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ telefono: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs font-semibold focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                     placeholder="ej. 5492614703230"
                   />
                 </div>
@@ -346,9 +382,10 @@ export default function HeaderPacienteFijo({
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Obra Social / Prepaga</label>
                   <input
                     type="text"
+                    readOnly={!canEditFiliacion}
                     value={paciente.obra_social || ''}
-                    onChange={e => onUpdatePaciente({ obra_social: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs font-semibold focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ obra_social: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs font-semibold focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                     placeholder="OSDE, SWISS MEDICAL..."
                   />
                 </div>
@@ -356,9 +393,10 @@ export default function HeaderPacienteFijo({
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Plan</label>
                   <input
                     type="text"
+                    readOnly={!canEditFiliacion}
                     value={paciente.plan_cobertura || ''}
-                    onChange={e => onUpdatePaciente({ plan_cobertura: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ plan_cobertura: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                     placeholder="210, Obligatorio..."
                   />
                 </div>
@@ -366,9 +404,10 @@ export default function HeaderPacienteFijo({
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">N° Afiliado / Credencial</label>
                   <input
                     type="text"
+                    readOnly={!canEditFiliacion}
                     value={paciente.nro_afiliado || ''}
-                    onChange={e => onUpdatePaciente({ nro_afiliado: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs font-semibold focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ nro_afiliado: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs font-semibold focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                     placeholder="N° credencial"
                   />
                 </div>
@@ -377,9 +416,10 @@ export default function HeaderPacienteFijo({
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Domicilio / Dirección</label>
                   <input
                     type="text"
+                    readOnly={!canEditFiliacion}
                     value={paciente.direccion || ''}
-                    onChange={e => onUpdatePaciente({ direccion: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ direccion: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                     placeholder="Calle, número, localidad..."
                   />
                 </div>
@@ -387,9 +427,10 @@ export default function HeaderPacienteFijo({
                   <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Email</label>
                   <input
                     type="email"
+                    readOnly={!canEditFiliacion}
                     value={paciente.email || ''}
-                    onChange={e => onUpdatePaciente({ email: e.target.value })}
-                    className="w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none"
+                    onChange={canEditFiliacion ? e => safeUpdatePaciente({ email: e.target.value }) : undefined}
+                    className={`w-full border border-[#dde6ec] rounded px-2.5 py-1.5 text-xs focus:border-[#0e7c86] outline-none ${readOnlyInputClasses}`}
                     placeholder="correo@ejemplo.com"
                   />
                 </div>
@@ -403,7 +444,7 @@ export default function HeaderPacienteFijo({
                 onClick={() => setModalEditarFiliacion(false)}
                 className="px-4 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded-lg text-xs font-bold transition-colors"
               >
-                Listo / Cerrar
+                {canEditFiliacion ? 'Listo / Cerrar' : 'Cerrar'}
               </button>
             </div>
           </div>
