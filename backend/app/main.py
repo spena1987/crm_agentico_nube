@@ -11475,12 +11475,40 @@ def set_hce_edit_window_endpoint(
     try:
         if "hours" not in payload:
             raise ValueError("El campo 'hours' es requerido")
-        user_id = current_user.get("sub") or current_user.get("id")
+        user_id = current_user if isinstance(current_user, str) else (current_user.get("sub") or current_user.get("id"))
         return HistoriaOftalmoService.set_edit_window_hours(payload["hours"], user_id=user_id)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         logger.error(f"Error actualizando ventana de edición HCE: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/oftalmo/config/ajustes/{clave}")
+def save_hce_ajuste_global_endpoint(
+    clave: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar_config_hce")])),
+):
+    """Guarda una regla global estructural HCE con control de concurrencia optimista."""
+    try:
+        valor = payload.get("valor")
+        if not isinstance(valor, dict):
+            raise ValueError("El campo 'valor' debe ser un objeto")
+        expected_updated_at = payload.get("expected_updated_at")
+        user_id = current_user if isinstance(current_user, str) else (current_user.get("sub") or current_user.get("id"))
+        return HistoriaOftalmoService.save_hce_ajuste_global(
+            clave=clave,
+            valor=valor,
+            expected_updated_at=expected_updated_at,
+            user_id=user_id,
+        )
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error guardando ajuste global HCE ({clave}): {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -11496,7 +11524,7 @@ def save_hce_config_endpoint(
         if not isinstance(items, list):
             raise ValueError("El campo 'items' debe ser una lista")
         expected_updated_at = payload.get("expected_updated_at")
-        user_id = current_user.get("sub") or current_user.get("id")
+        user_id = current_user if isinstance(current_user, str) else (current_user.get("sub") or current_user.get("id"))
         return HistoriaOftalmoService.save_hce_config(
             clave=clave,
             items=items,

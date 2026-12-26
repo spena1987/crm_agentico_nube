@@ -32,6 +32,58 @@ CUADRO_KEYS_VALIDOS = {
     "examen_sensoriomotor", "superficie_ocular", "biomicroscopia", "fondo_ojo", "conducta"
 }
 
+HCE_AJUSTES_GLOBALES_CLAVES = {
+    "hce_cuadros_base",
+    "hce_motivo_categorias",
+    "hce_cascada_clinica",
+}
+
+DEFAULT_ORDEN_MAESTRO_CUADROS = [
+    "motivo_observaciones",
+    "datos_cirugia_postop",
+    "agudeza_visual",
+    "refraccion",
+    "lentes_anteriores",
+    "arm_cicloplejia",
+    "queratometria",
+    "presion_intraocular",
+    "superficie_ocular",
+    "biomicroscopia",
+    "fondo_ojo",
+    "lentes_contacto",
+    "examen_sensoriomotor",
+    "complicaciones_postop",
+    "satisfaccion_postop",
+    "conducta",
+]
+
+DEFAULT_CUADROS_BASICOS = [
+    "agudeza_visual",
+    "refraccion",
+    "arm_cicloplejia",
+    "queratometria",
+    "presion_intraocular",
+    "biomicroscopia",
+    "fondo_ojo",
+    "conducta",
+]
+
+DEFAULT_HCE_AJUSTES_GLOBALES: Dict[str, Dict[str, Any]] = {
+    "hce_cuadros_base": {
+        "orden_maestro": list(DEFAULT_ORDEN_MAESTRO_CUADROS),
+        "cuadros_basicos": list(DEFAULT_CUADROS_BASICOS),
+    },
+    "hce_motivo_categorias": {
+        "categorias": {},
+    },
+    "hce_cascada_clinica": {
+        "motivo_a_dx": {},
+        "dx_a_conducta": {},
+    },
+}
+
+HERENCIA_MODOS_VALIDOS = {"inherit", "extend", "custom"}
+
 def _safe_float(val: Any) -> Optional[float]:
     if val is None:
         return None
@@ -3508,6 +3560,88 @@ class HistoriaOftalmoService:
         return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest() == stored_sig
 
     @staticmethod
+    def _validate_cuadro_list(value: Any, field_name: str, forbid_motivo_obs: bool = False) -> List[str]:
+        if not isinstance(value, list):
+            raise ValueError(f"'{field_name}' debe ser una lista")
+        seen = set()
+        out: List[str] = []
+        for k in value:
+            if not isinstance(k, str) or k not in CUADRO_KEYS_VALIDOS:
+                raise ValueError(f"CuadroKey inválido en '{field_name}': {k}")
+            if forbid_motivo_obs and k == "motivo_observaciones":
+                raise ValueError(f"'motivo_observaciones' no está permitido en '{field_name}'")
+            if k in seen:
+                raise ValueError(f"CuadroKey duplicado en '{field_name}': {k}")
+            seen.add(k)
+            out.append(k)
+        return out
+
+    @staticmethod
+    def _validate_hce_ajuste_global(clave: str, valor: Any) -> Dict[str, Any]:
+        if clave not in HCE_AJUSTES_GLOBALES_CLAVES:
+            raise ValueError(f"Clave de ajuste global inválida: {clave}")
+        if not isinstance(valor, dict):
+            raise ValueError("El campo 'valor' debe ser un objeto")
+
+        if clave == "hce_cuadros_base":
+            orden_maestro = HistoriaOftalmoService._validate_cuadro_list(valor.get("orden_maestro"), "orden_maestro")
+            if len(orden_maestro) != len(CUADRO_KEYS_VALIDOS):
+                raise ValueError("'orden_maestro' debe contener las 16 claves de cuadros clínicos sin duplicados")
+            if orden_maestro[0] != "motivo_observaciones":
+                raise ValueError("'motivo_observaciones' debe ocupar la posición 0 en 'orden_maestro'")
+            cuadros_basicos = HistoriaOftalmoService._validate_cuadro_list(
+                valor.get("cuadros_basicos"), "cuadros_basicos", forbid_motivo_obs=True
+            )
+            return {
+                "orden_maestro": orden_maestro,
+                "cuadros_basicos": cuadros_basicos,
+            }
+
+        if clave == "hce_motivo_categorias":
+            categorias = valor.get("categorias")
+            if not isinstance(categorias, dict):
+                raise ValueError("'categorias' debe ser un objeto")
+            clean_cats: Dict[str, Any] = {}
+            for cat_name, rule in categorias.items():
+                if not isinstance(cat_name, str) or not cat_name.strip():
+                    raise ValueError("Cada categoría debe tener un nombre no vacío")
+                if not isinstance(rule, dict):
+                    raise ValueError(f"La regla de categoría '{cat_name}' debe ser un objeto")
+                extra = HistoriaOftalmoService._validate_cuadro_list(
+                    rule.get("cuadros_extra", []), f"categorias.{cat_name}.cuadros_extra"
+                )
+                excluir = HistoriaOftalmoService._validate_cuadro_list(
+                    rule.get("cuadros_excluir", []),
+                    f"categorias.{cat_name}.cuadros_excluir",
+                    forbid_motivo_obs=True,
+                )
+                es_postop = rule.get("es_postop", False)
+                if not isinstance(es_postop, bool):
+                    raise ValueError(f"'categorias.{cat_name}.es_postop' debe ser booleano")
+                clean_cats[cat_name.strip()] = {
+                    "cuadros_extra": extra,
+                    "cuadros_excluir": excluir,
+                    "es_postop": es_postop,
+                }
+            return {"categorias": clean_cats}
+
+        # clave == "hce_cascada_clinica"
+        clean_cascada: Dict[str, Dict[str, List[str]]] = {}
+        for map_key in ("motivo_a_dx", "dx_a_conducta"):
+            raw_map = valor.get(map_key, {})
+            if not isinstance(raw_map, dict):
+                raise ValueError(f"'{map_key}' debe ser un objeto")
+            clean_map: Dict[str, List[str]] = {}
+            for k, v in raw_map.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError(f"Clave inválida en '{map_key}'")
+                if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
+                    raise ValueError(f"'{map_key}.{k}' debe ser una lista de textos")
+                clean_map[k.strip()] = [s.strip() for s in v if s.strip()]
+            clean_cascada[map_key] = clean_map
+        return clean_cascada
+
+    @staticmethod
     def get_hce_config() -> Dict[str, Any]:
         res = supabase.table("hce_config_catalogos").select("clave, items, updated_at").execute()
         catalogos: Dict[str, Any] = {}
@@ -3516,7 +3650,85 @@ class HistoriaOftalmoService:
                 "items": row.get("items") or [],
                 "updated_at": row.get("updated_at")
             }
-        return {"catalogos": catalogos}
+
+        ajustes_hce: Dict[str, Any] = {
+            k: json.loads(json.dumps(v)) for k, v in DEFAULT_HCE_AJUSTES_GLOBALES.items()
+        }
+        ajustes_updated_at: Dict[str, Optional[str]] = {
+            k: None for k in HCE_AJUSTES_GLOBALES_CLAVES
+        }
+        edit_window_hours = 24
+        try:
+            aj_res = (
+                supabase.table("hce_ajustes_globales")
+                .select("clave, valor, updated_at")
+                .execute()
+            )
+            for row in (aj_res.data or []):
+                c = row.get("clave")
+                if c in HCE_AJUSTES_GLOBALES_CLAVES:
+                    val = row.get("valor")
+                    if isinstance(val, dict):
+                        ajustes_hce[c] = val
+                    ajustes_updated_at[c] = row.get("updated_at")
+                elif c == "edit_window_hours":
+                    val = row.get("valor") or {}
+                    try:
+                        hrs = int(val.get("hours", 24))
+                        edit_window_hours = max(0, min(72, hrs))
+                    except (TypeError, ValueError):
+                        edit_window_hours = 24
+        except Exception as err:
+            logger.warning(f"No se pudo leer hce_ajustes_globales en get_hce_config, usando defaults: {err}")
+
+        return {
+            "catalogos": catalogos,
+            "ajustes_hce": ajustes_hce,
+            "ajustes_updated_at": ajustes_updated_at,
+            "edit_window_hours": edit_window_hours,
+        }
+
+    @staticmethod
+    def save_hce_ajuste_global(
+        clave: str,
+        valor: Dict[str, Any],
+        expected_updated_at: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_valor = HistoriaOftalmoService._validate_hce_ajuste_global(clave, valor)
+
+        curr_res = (
+            supabase.table("hce_ajustes_globales")
+            .select("valor, updated_at")
+            .eq("clave", clave)
+            .limit(1)
+            .execute()
+        )
+        if curr_res.data:
+            curr_row = curr_res.data[0]
+            curr_updated_at = curr_row.get("updated_at")
+            if expected_updated_at is None or str(curr_updated_at) != str(expected_updated_at):
+                raise ConflictError("La configuración fue modificada por otro usuario. Recargá antes de guardar.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "clave": clave,
+            "valor": clean_valor,
+            "updated_at": now_iso,
+            "updated_by": user_id,
+        }
+        if curr_res.data:
+            upd = supabase.table("hce_ajustes_globales").update(payload).eq("clave", clave).execute()
+            saved = upd.data[0] if upd.data else payload
+        else:
+            ins = supabase.table("hce_ajustes_globales").insert(payload).execute()
+            saved = ins.data[0] if ins.data else payload
+
+        return {
+            "clave": clave,
+            "valor": saved.get("valor", clean_valor),
+            "updated_at": saved.get("updated_at", now_iso),
+        }
 
     @staticmethod
     def save_hce_config(
@@ -3531,10 +3743,18 @@ class HistoriaOftalmoService:
         for item in items:
             if not isinstance(item, dict) or not str(item.get("label") or "").strip():
                 raise ValueError("Cada ítem debe incluir un label no vacío")
-            if clave == "motivos" and item.get("cuadros_default") is not None:
-                invalid_keys = [k for k in item["cuadros_default"] if k not in CUADRO_KEYS_VALIDOS]
-                if invalid_keys:
-                    raise ValueError(f"CuadroKey inválido: {', '.join(invalid_keys)}")
+            if clave == "motivos":
+                if item.get("cuadros_default") is not None:
+                    HistoriaOftalmoService._validate_cuadro_list(item["cuadros_default"], "cuadros_default")
+                herencia_modo = item.get("herencia_modo")
+                if herencia_modo is not None and herencia_modo not in HERENCIA_MODOS_VALIDOS:
+                    raise ValueError(f"herencia_modo inválido: {herencia_modo}")
+                if item.get("cuadros_extra") is not None:
+                    HistoriaOftalmoService._validate_cuadro_list(item["cuadros_extra"], "cuadros_extra")
+                if item.get("cuadros_excluir") is not None:
+                    HistoriaOftalmoService._validate_cuadro_list(
+                        item["cuadros_excluir"], "cuadros_excluir", forbid_motivo_obs=True
+                    )
 
         curr_res = supabase.table("hce_config_catalogos").select("items, updated_at").eq("clave", clave).limit(1).execute()
         existing_items: List[Dict[str, Any]] = []

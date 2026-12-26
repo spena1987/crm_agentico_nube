@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState } from 'react'
-import { ConsultaOftalmo, PacienteData, RecetaAnteojos, HceConfigMap, CirugiaCompletadaHce } from '../types'
+import { ConsultaOftalmo, PacienteData, RecetaAnteojos, HceConfigMap, HceAjustesGlobales, CirugiaCompletadaHce } from '../types'
 import FormConsulta from './FormConsulta'
 import TablaEvolucionClinica, { TipoEvolucion } from './TablaEvolucionClinica'
 import { 
@@ -28,6 +28,7 @@ interface TabEvolucionProps {
   consultas: ConsultaOftalmo[]
   consultaActivaId: string | null
   hceConfig?: HceConfigMap
+  ajustesHce?: HceAjustesGlobales
   onSelectConsulta: (id: string) => void
   onNuevaConsulta: (tipo: 'consulta' | 'postop') => void
   onEliminarConsulta: (id: string) => void
@@ -55,6 +56,7 @@ export default function TabEvolucion({
   consultas,
   consultaActivaId,
   hceConfig,
+  ajustesHce,
   onSelectConsulta,
   onNuevaConsulta,
   onEliminarConsulta,
@@ -444,6 +446,7 @@ export default function TabEvolucion({
               consulta={consultaActiva}
               consultaPrevia={consultaPrevia}
               hceConfig={hceConfig}
+              ajustesHce={ajustesHce}
               onChange={onUpdateConsultaActiva}
               onOpenResumenWA={onOpenResumenWA}
               onOpenVideosWA={onOpenVideosWA}
