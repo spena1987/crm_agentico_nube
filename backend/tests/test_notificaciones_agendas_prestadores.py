@@ -295,7 +295,8 @@ def test_clasificar_y_agrupar_destinatarios_deduplicacion_y_exclusion():
         # Pérez Juan: derivador no resoluble
         return None
 
-    with patch("app.services.notificacion_prestadores_service.obtener_prestador_por_cirujano", side_effect=mock_obtener_prestador):
+    with patch("app.services.notificacion_prestadores_service.supabase", None), \
+         patch("app.services.notificacion_prestadores_service.obtener_prestador_por_cirujano", side_effect=mock_obtener_prestador):
         agrupados = NotificacionPrestadoresService.clasificar_y_agrupar_destinatarios(mock_turnos)
 
         # 1. El Dr. Bonanno debe existir en una sola clave consolidada
@@ -347,7 +348,8 @@ def test_deduplicacion_mismo_medico_cirujano_y_derivador():
         "activo": True
     }
 
-    with patch("app.services.notificacion_prestadores_service.obtener_prestador_por_cirujano", return_value=mock_prestador):
+    with patch("app.services.notificacion_prestadores_service.supabase", None), \
+         patch("app.services.notificacion_prestadores_service.obtener_prestador_por_cirujano", return_value=mock_prestador):
         agrupados = NotificacionPrestadoresService.clasificar_y_agrupar_destinatarios(mock_turnos)
 
         assert "p-gras" in agrupados
@@ -386,7 +388,8 @@ def test_obtener_destinatarios_status():
         return {"id": "p-2", "nombre_apellido": "Dr. Dos", "telefono": None, "activo": True}
 
     with patch.object(NotificacionPrestadoresService, "obtener_cirugias_por_fecha", return_value=mock_turnos):
-        with patch("app.services.notificacion_prestadores_service.obtener_prestador_por_cirujano", side_effect=mock_obtener_prestador):
+        with patch("app.services.notificacion_prestadores_service.supabase", None), \
+             patch("app.services.notificacion_prestadores_service.obtener_prestador_por_cirujano", side_effect=mock_obtener_prestador):
             status = NotificacionPrestadoresService.obtener_destinatarios_status("2026-11-10")
 
             assert status["fecha_cirugia"] == "2026-11-10"
