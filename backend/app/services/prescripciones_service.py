@@ -503,6 +503,8 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
                 status_code=422,
                 detail="Debe incluir datos_estudios_json con al menos un estudio o texto_indicacion.",
             )
+        if not geclisa_pim_id_val:
+            geclisa_pim_id_val = get_prescripciones_config()["geclisa_pim_id_estudios"]
     elif tipo in ("indicacion", "certificado") and not (texto_ind and str(texto_ind).strip()):
         raise HTTPException(status_code=422, detail="Se requiere texto_indicacion para indicaciones y certificados.")
 
@@ -1010,7 +1012,7 @@ def _completar_estado_y_artefactos_receta(
         if row.get("paciente_id"):
             p_res = (
                 sb.table("pacientes")
-                .select("nombre, dni, obra_social, nro_hc")
+                .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
                 .eq("id", row["paciente_id"])
                 .limit(1)
                 .execute()
@@ -1034,7 +1036,8 @@ def _completar_estado_y_artefactos_receta(
             "especialidad": "Especialista en Oftalmología",
             "firma_url": med_firma_url,
         }
-        meds = row.get("items_receta_json") or row.get("medicamentos") or []
+        meds = row.get("detalle_medicamentos_json") or row.get("items_receta_json") or row.get("medicamentos") or []
+        dx_receta = row.get("diagnostico") or None
 
         if es_electronica:
             qbi2_bytes = None
@@ -1051,6 +1054,7 @@ def _completar_estado_y_artefactos_receta(
                 es_fallback_local=False,
                 target_mediabox=target_mb,
                 es_portada_combinada=bool(qbi2_bytes),
+                diagnostico=dx_receta,
             )
             final_pdf_bytes = (
                 merge_pdfs_bytes([portada_bytes, qbi2_bytes])
@@ -1066,6 +1070,7 @@ def _completar_estado_y_artefactos_receta(
                 es_fallback_local=True,
                 fallback_motivo=fallback_motivo,
                 es_portada_combinada=False,
+                diagnostico=dx_receta,
             )
 
         if final_pdf_bytes:
@@ -1555,7 +1560,7 @@ def generar_preview_borrador_pdf(prescripcion_id: str) -> Tuple[bytes, str]:
     if row.get("paciente_id"):
         p_res = (
             sb.table("pacientes")
-            .select("nombre, dni, obra_social, nro_hc")
+            .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
             .eq("id", row["paciente_id"])
             .limit(1)
             .execute()
@@ -1619,6 +1624,7 @@ def generar_preview_borrador_pdf(prescripcion_id: str) -> Tuple[bytes, str]:
             medicamentos=meds,
             profesional=prof_dict,
             es_borrador=True,
+            diagnostico=row.get("diagnostico") or None,
         )
     else:
         from app.services.indicaciones_pdf_service import generar_pdf_indicacion_medica
@@ -2225,7 +2231,7 @@ def _resolver_pdf_indicacion(
         if (not pac or "nro_hc" not in pac) and supabase and row.get("paciente_id"):
             p_res = (
                 supabase.table("pacientes")
-                .select("nombre, dni, obra_social, nro_hc")
+                .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
                 .eq("id", row["paciente_id"])
                 .limit(1)
                 .execute()
@@ -2269,7 +2275,9 @@ def _resolver_pdf_indicacion(
             paciente=pac,
             pedidos=_extract_pedidos_list_from_row(row),
             profesional=prof_dict,
+            link_electronico=link_electronico if es_electronica else None,
             es_fallback_local=not es_electronica,
+            fallback_motivo=row.get("fallback_motivo"),
         )
 
     if row.get("tipo") == "receta_anteojos":
@@ -2279,7 +2287,7 @@ def _resolver_pdf_indicacion(
         if (not pac or "nro_hc" not in pac) and supabase and row.get("paciente_id"):
             p_res = (
                 supabase.table("pacientes")
-                .select("nombre, dni, obra_social, nro_hc")
+                .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
                 .eq("id", row["paciente_id"])
                 .limit(1)
                 .execute()
