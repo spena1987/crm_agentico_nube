@@ -234,7 +234,7 @@ export default function ModalHistoriaClinica({
           (supabase as any).from('estudios_oftalmo').select('*').eq('paciente_id', pacienteId).order('fecha', { ascending: false }),
           (supabase as any).from('recetas_anteojos_oftalmo').select('*').eq('paciente_id', pacienteId).order('fecha', { ascending: false }),
           (supabase as any).from('recetas_farmacos_oftalmo').select('*').eq('paciente_id', pacienteId).order('fecha', { ascending: false }),
-          (supabase as any).from('pedidos_estudios_oftalmo').select('*').eq('paciente_id', pacienteId).order('fecha', { ascending: false })
+          (supabase as any).from('pedidos_estudios_oftalmo').select('*').eq('paciente_id', pacienteId).order('fecha', { ascending: false }).order('created_at', { ascending: false })
         ])
 
         const enmiendasPorConsulta: Record<string, any[]> = {}

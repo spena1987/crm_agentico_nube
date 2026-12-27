@@ -469,7 +469,14 @@ class HistoriaOftalmoService:
             recetas_farm_res = supabase.table("recetas_farmacos_oftalmo").select("*").eq("paciente_id", paciente_id).order("fecha", desc=True).execute()
             recetas_farmacos = recetas_farm_res.data or []
 
-            pedidos_res = supabase.table("pedidos_estudios_oftalmo").select("*").eq("paciente_id", paciente_id).order("fecha", desc=True).execute()
+            pedidos_res = (
+                supabase.table("pedidos_estudios_oftalmo")
+                .select("*")
+                .eq("paciente_id", paciente_id)
+                .order("fecha", desc=True)
+                .order("created_at", desc=True)
+                .execute()
+            )
             pedidos_estudios = pedidos_res.data or []
 
             prescripciones_electronicas = []
