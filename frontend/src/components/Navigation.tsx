@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { useAuth } from '@/context/AuthContext'
@@ -110,24 +110,48 @@ const allNavItems: NavItem[] = [
   { code: 'ayuda', label: 'Centro de Ayuda', href: '/ayuda', icon: HelpCircle },
 ]
 
+function getActiveGroupForPath(currentPath: string | null): string | null {
+  if (!currentPath) return null
+  for (const item of allNavItems) {
+    if (!item.subItems) continue
+    const matches = item.subItems.some(
+      (sub) => currentPath === sub.href || currentPath.startsWith(sub.href + '/')
+    )
+    if (matches) return item.code
+  }
+  return null
+}
+
+interface CollapsedTooltipState {
+  label: string
+  badge?: number | string
+  badgeTone?: 'emerald' | 'purple'
+  top: number
+  left: number
+}
+
 export default function Navigation() {
   const pathname = usePathname()
   const { user, signOut } = useAuth()
   const { profile, canAccess, isAdmin, loading: permissionsLoading } = usePermissions()
 
-  // Estado de colapso para monitores medianos/laptops
-  const [isCollapsed, setIsCollapsed] = useState(false)
+  const asideRef = useRef<HTMLElement>(null)
+  const expandBtnRef = useRef<HTMLButtonElement>(null)
+
+  // Overlay efímero en escritorio (rail fijo w-16 en flujo; cero desplazamiento en <main>)
+  const [isOverlayOpen, setIsOverlayOpen] = useState(false)
   // Estado para menú móvil/drawer en pantallas pequeñas
   const [mobileOpen, setMobileOpen] = useState(false)
+  // Tooltip position: fixed para el rail colapsado (no se recorta por overflow-y: auto)
+  const [collapsedTooltip, setCollapsedTooltip] = useState<CollapsedTooltipState | null>(null)
   // Contador de chats con mensajes no leídos
   const [unreadChatCount, setUnreadChatCount] = useState<number>(0)
   // Contador de mensajes no leídos de Óptica Vortix
   const [unreadOpticaCount, setUnreadOpticaCount] = useState<number>(0)
   // Contador de recontactos quirúrgicos pendientes del día o vencidos
   const [recontactosPendientesCount, setRecontactosPendientesCount] = useState<number>(0)
-  const [quirofanoMenuOpen, setQuirofanoMenuOpen] = useState(true)
-  const [asesoriaMenuOpen, setAsesoriaMenuOpen] = useState(true)
-  const [opticaMenuOpen, setOpticaMenuOpen] = useState(true)
+  // Acordeón: máximo un grupo abierto a la vez, inicializado según la ruta actual
+  const [openGroup, setOpenGroup] = useState<string | null>(() => getActiveGroupForPath(pathname))
   const [clinicLogo, setClinicLogo] = useState<string | null>(null)
   const [clinicName, setClinicName] = useState<string>('Centro Médico Nube')
 
@@ -270,18 +294,14 @@ export default function Navigation() {
     } catch (e) {}
   }
 
-  // Cargar preferencia guardada de colapso, auto-colapsar en pantallas medianas y branding inicial
+  // Cargar branding inicial y limpiar overlays/tooltips al redimensionar
   useEffect(() => {
-    const saved = localStorage.getItem('crm_sidebar_collapsed')
-    if (saved !== null) {
-      setIsCollapsed(saved === 'true')
-    } else if (window.innerWidth < 1280 && window.innerWidth >= 1024) {
-      setIsCollapsed(true)
-    }
-
     const handleResize = () => {
+      setCollapsedTooltip(null)
       if (window.innerWidth >= 1024) {
         setMobileOpen(false)
+      } else {
+        setIsOverlayOpen(false)
       }
     }
     window.addEventListener('resize', handleResize)
@@ -292,6 +312,46 @@ export default function Navigation() {
       window.removeEventListener('resize', handleResize)
     }
   }, [])
+
+  // Sincronizar acordeón y limpiar overlays/tooltip cuando cambia la ruta
+  useEffect(() => {
+    setOpenGroup(getActiveGroupForPath(pathname))
+    setCollapsedTooltip(null)
+    setMobileOpen(false)
+    setIsOverlayOpen(false)
+  }, [pathname])
+
+  // Cerrar overlay en escritorio con clic fuera o tecla Escape (restaurando foco)
+  useEffect(() => {
+    if (!isOverlayOpen) return
+    setCollapsedTooltip(null)
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOverlayOpen(false)
+        requestAnimationFrame(() => expandBtnRef.current?.focus())
+      }
+    }
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null
+      if (!target) return
+      if (asideRef.current?.contains(target)) return
+      if (target.closest('[role="dialog"]')) return
+      setIsOverlayOpen(false)
+    }
+
+    document.addEventListener('keydown', handleKeyDown)
+    document.addEventListener('mousedown', handleMouseDown)
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+      document.removeEventListener('mousedown', handleMouseDown)
+    }
+  }, [isOverlayOpen])
+
+  // Limpiar tooltip al abrir el modal de contraseña
+  useEffect(() => {
+    if (showPassModal) setCollapsedTooltip(null)
+  }, [showPassModal])
 
   // Cargar métricas de no leídos y suscribirse a Realtime solo cuando los permisos estén resueltos
   useEffect(() => {
@@ -385,10 +445,26 @@ export default function Navigation() {
     }
   }, [user, permissionsLoading, isAdmin, canAccess])
 
-  const toggleCollapse = () => {
-    const next = !isCollapsed
-    setIsCollapsed(next)
-    localStorage.setItem('crm_sidebar_collapsed', String(next))
+  const closeOverlays = () => {
+    setMobileOpen(false)
+    setIsOverlayOpen(false)
+    setCollapsedTooltip(null)
+  }
+
+  const showCollapsedTooltip = (
+    el: HTMLElement,
+    label: string,
+    badge?: number | string,
+    badgeTone?: 'emerald' | 'purple'
+  ) => {
+    const rect = el.getBoundingClientRect()
+    setCollapsedTooltip({
+      label,
+      badge,
+      badgeTone,
+      top: rect.top + rect.height / 2,
+      left: rect.right + 12,
+    })
   }
 
   // Extraer iniciales y nombre a mostrar
@@ -423,218 +499,267 @@ export default function Navigation() {
     })
     .filter(Boolean) as NavItem[]
 
-  const sidebarContent = (
-    <div className="h-full flex flex-col justify-between select-none">
-      {/* Parte Superior: Logo & Links */}
-      <div className="flex flex-col">
-        {/* Cabecera Logo */}
-        <div className={`p-4 border-b border-[var(--border)] flex items-center justify-between transition-all ${
-          isCollapsed ? 'px-2 justify-center' : 'px-5'
-        }`}>
-          <div className="flex items-center gap-3 min-w-0">
-            {clinicLogo ? (
-              <div className="h-9 w-9 rounded-xl bg-white dark:bg-slate-800 p-1 border border-[var(--border)] shadow-sm flex items-center justify-center shrink-0 overflow-hidden">
-                <img
-                  src={clinicLogo.startsWith('http') ? clinicLogo : `${BACKEND_URL}${clinicLogo}`}
-                  alt="Logo Institución"
-                  className="max-h-full max-w-full object-contain"
-                />
-              </div>
-            ) : (
-              <div className="p-2 rounded-xl bg-blue-600/10 text-blue-600 flex items-center justify-center glow-primary shrink-0">
-                <Activity size={22} className="animate-pulse" />
-              </div>
-            )}
-            {!isCollapsed && (
-              <div className="truncate">
-                <h1 className="font-bold text-sm leading-tight tracking-tight text-[var(--foreground)] truncate">
-                  {clinicName}
-                </h1>
-                <p className="text-[10px] text-[var(--secondary)] font-medium">CRM Médico Institucional</p>
-              </div>
-            )}
-          </div>
-
-          {/* Botón Toggle Colapso (Visible en desktop) */}
-          <button
-            onClick={toggleCollapse}
-            className="hidden lg:flex p-1.5 rounded-lg text-slate-400 hover:text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            title={isCollapsed ? 'Expandir barra lateral' : 'Colapsar barra lateral'}
-          >
-            {isCollapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
-          </button>
+  const renderSidebarContent = ({
+    collapsed,
+    showCollapseToggle,
+  }: {
+    collapsed: boolean
+    showCollapseToggle: boolean
+  }) => (
+    <div className="h-full flex flex-col min-h-0 overflow-hidden select-none">
+      {/* Cabecera Logo (fija) */}
+      <div
+        className={`shrink-0 border-b border-[var(--border)] flex items-center ${
+          collapsed ? 'flex-col gap-2 px-2 py-3 justify-center' : 'p-4 px-5 justify-between'
+        }`}
+      >
+        <div className={`flex items-center min-w-0 ${collapsed ? 'justify-center' : 'gap-3'}`}>
+          {clinicLogo ? (
+            <div className="h-9 w-9 rounded-xl bg-white dark:bg-slate-800 p-1 border border-[var(--border)] shadow-sm flex items-center justify-center shrink-0 overflow-hidden">
+              <img
+                src={clinicLogo.startsWith('http') ? clinicLogo : `${BACKEND_URL}${clinicLogo}`}
+                alt="Logo Institución"
+                className="max-h-full max-w-full object-contain"
+              />
+            </div>
+          ) : (
+            <div className="p-2 rounded-xl bg-blue-600/10 text-blue-600 flex items-center justify-center glow-primary shrink-0">
+              <Activity size={22} className="animate-pulse" />
+            </div>
+          )}
+          {!collapsed && (
+            <div className="truncate">
+              <h1 className="font-bold text-sm leading-tight tracking-tight text-[var(--foreground)] truncate">
+                {clinicName}
+              </h1>
+              <p className="text-[10px] text-[var(--secondary)] font-medium">CRM Médico Institucional</p>
+            </div>
+          )}
         </div>
 
-        {/* Links de Navegación */}
-        <nav className="p-3 flex flex-col gap-1 mt-2">
-          {visibleNavItems.map((item) => {
-            const Icon = item.icon
-            const isQuirofano = item.code === 'programacion-quirurgica'
-            const isQuirofanoActive = pathname === '/programacion-quirurgica' || pathname === '/quirofano-en-vivo' || pathname === '/calculo-lio'
-            
-            const isActive = isQuirofano 
-              ? isQuirofanoActive
-              : item.href === '/' 
-              ? pathname === '/' 
-              : pathname === item.href || pathname.startsWith(item.href + '/')
-              
-            const isChat = item.code === 'chat'
-            const hasUnread = isChat && unreadChatCount > 0
+        {/* Botón Toggle Overlay (solo en desktop) */}
+        {showCollapseToggle && (
+          <button
+            ref={collapsed ? expandBtnRef : undefined}
+            type="button"
+            onClick={() => setIsOverlayOpen((prev) => !prev)}
+            className="hidden lg:flex p-1.5 rounded-lg text-slate-400 hover:text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+            title={collapsed ? 'Expandir barra lateral' : 'Colapsar barra lateral'}
+            aria-label={collapsed ? 'Expandir barra lateral' : 'Colapsar barra lateral'}
+            aria-expanded={!collapsed}
+          >
+            {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
+          </button>
+        )}
+      </div>
 
-            const isAsesoria = item.code === 'pipeline-quirurgico'
-            const isAsesoriaActive = pathname === '/pipeline-quirurgico' || pathname === '/asesoramiento-recepcion'
+      {/* Links de Navegación (única zona con scroll vertical) */}
+      <nav
+        onScroll={() => setCollapsedTooltip(null)}
+        className={`flex-1 min-h-0 p-3 flex flex-col gap-1 ${
+          collapsed ? 'nav-scroll-rail' : 'nav-scroll'
+        }`}
+      >
+        {visibleNavItems.map((item) => {
+          const Icon = item.icon
+          const isChat = item.code === 'chat'
+          const hasUnread = isChat && unreadChatCount > 0
 
-            const isOptica = item.code === 'optica-vortix'
-            const isOpticaActive = pathname.startsWith('/optica-vortix')
-            
-            const isGroupActive = isQuirofano ? isQuirofanoActive : isAsesoria ? isAsesoriaActive : isOptica ? isOpticaActive : isActive
+          const isAsesoria = item.code === 'pipeline-quirurgico'
+          const isOptica = item.code === 'optica-vortix'
 
-            if (item.subItems && !isCollapsed) {
-              const isMenuOpen = isQuirofano ? quirofanoMenuOpen : isAsesoria ? asesoriaMenuOpen : opticaMenuOpen
-              const toggleMenu = () => {
-                if (isQuirofano) setQuirofanoMenuOpen(!quirofanoMenuOpen)
-                else if (isAsesoria) setAsesoriaMenuOpen(!asesoriaMenuOpen)
-                else if (isOptica) setOpticaMenuOpen(!opticaMenuOpen)
-              }
-
-              return (
-                <div key={item.code} className="flex flex-col gap-1">
-                  <button
-                    type="button"
-                    onClick={toggleMenu}
-                    className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold transition-all duration-200 group ${
-                      isGroupActive
-                        ? 'bg-blue-600/10 text-blue-600 dark:text-blue-400 font-bold'
-                        : 'text-[var(--secondary)] hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-[var(--foreground)]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <Icon size={19} className={isGroupActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'} />
-                      <span className="truncate text-xs font-semibold tracking-tight">{item.label}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {isAsesoria && recontactosPendientesCount > 0 && (
-                        <span className="px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30 flex items-center gap-0.5" title={`${recontactosPendientesCount} recontactos pendientes hoy o vencidos`}>
-                          🔥 {recontactosPendientesCount}
-                        </span>
-                      )}
-                      {isOptica && unreadOpticaCount > 0 && (
-                        <span className="px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-emerald-500 text-white flex items-center gap-0.5" title={`${unreadOpticaCount} mensajes sin leer en Óptica Vortix`}>
-                          {unreadOpticaCount > 99 ? '99+' : unreadOpticaCount}
-                        </span>
-                      )}
-                      <ChevronDown
-                        size={14}
-                        className={`text-slate-400 transition-transform duration-200 ${isMenuOpen ? 'rotate-180 text-blue-600' : ''}`}
-                      />
-                    </div>
-                  </button>
-
-                  {isMenuOpen && (
-                    <div className="pl-6 pr-1 flex flex-col gap-1 py-1 border-l-2 border-slate-200 dark:border-slate-800 ml-4">
-                      {item.subItems.map((sub) => {
-                        const SubIcon = sub.icon || Activity
-                        const isSubActive = pathname === sub.href
-                        const esPipeline = sub.code === 'pipeline-quirurgico'
-                        const esOpticaChat = sub.href === '/optica-vortix/chat'
-                        return (
-                          <Link
-                            key={sub.href}
-                            href={sub.href}
-                            onClick={() => setMobileOpen(false)}
-                            className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold transition-all ${
-                              isSubActive
-                                ? 'bg-blue-600 text-white font-bold shadow-sm'
-                                : 'text-[var(--secondary)] hover:text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800/60'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5 truncate">
-                              <SubIcon size={14} className={isSubActive ? 'text-white' : 'text-slate-400'} />
-                              <span className="truncate">{sub.label}</span>
-                            </div>
-                            {esPipeline && recontactosPendientesCount > 0 && (
-                              <span className={`px-1.5 py-0.2 text-[9.5px] font-bold rounded-full ${isSubActive ? 'bg-white text-blue-700' : 'bg-purple-500 text-white animate-pulse'}`}>
-                                {recontactosPendientesCount}
-                              </span>
-                            )}
-                            {esOpticaChat && unreadOpticaCount > 0 && (
-                              <span className={`px-1.5 py-0.2 text-[9.5px] font-bold rounded-full ${isSubActive ? 'bg-white text-blue-700' : 'bg-emerald-500 text-white animate-pulse'}`}>
-                                {unreadOpticaCount > 99 ? '99+' : unreadOpticaCount}
-                              </span>
-                            )}
-                          </Link>
-                        )
-                      })}
-                    </div>
-                  )}
-                </div>
+          const isGroupActive = item.subItems
+            ? item.subItems.some(
+                (sub) => pathname === sub.href || pathname.startsWith(sub.href + '/')
               )
+            : false
+
+          const isActive = item.subItems
+            ? isGroupActive
+            : item.href === '/'
+            ? pathname === '/'
+            : pathname === item.href || pathname.startsWith(item.href + '/')
+
+          if (item.subItems && !collapsed) {
+            const isMenuOpen = openGroup === item.code
+            const toggleMenu = () => {
+              setOpenGroup((prev) => (prev === item.code ? null : item.code))
             }
 
             return (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={() => setMobileOpen(false)}
-                title={isCollapsed ? `${item.label}${hasUnread ? ` (${unreadChatCount} sin leer)` : isAsesoria && recontactosPendientesCount > 0 ? ` (${recontactosPendientesCount} recontactos)` : ''}` : undefined}
-                className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all duration-200 group relative ${
-                  isActive 
-                    ? 'bg-blue-600 text-white shadow-xs glow-primary' 
-                    : 'text-[var(--secondary)] hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-[var(--foreground)]'
-                } ${isCollapsed ? 'justify-center px-2' : ''}`}
-              >
-                <div className="relative shrink-0 flex items-center justify-center">
-                  <Icon 
-                    size={19} 
-                    className={`transition-transform duration-200 group-hover:scale-110 ${
-                      isActive ? 'text-white' : 'text-slate-400 dark:text-slate-400'
-                    }`} 
-                  />
-                  {/* Badge en modo colapsado */}
-                  {isCollapsed && hasUnread && (
-                    <span className="absolute -top-1 -right-1.5 w-3 h-3 bg-emerald-500 rounded-full ring-2 ring-[var(--background)] animate-pulse" />
-                  )}
-                  {isCollapsed && isAsesoria && recontactosPendientesCount > 0 && (
-                    <span className="absolute -top-1 -right-1.5 w-3 h-3 bg-purple-500 rounded-full ring-2 ring-[var(--background)] animate-pulse" />
-                  )}
-                </div>
-                
-                {!isCollapsed && (
-                  <>
-                    <span className="truncate text-xs font-medium tracking-tight">
-                      {item.label}
-                    </span>
-                    {/* Badge numérico en modo expandido */}
-                    {hasUnread && (
-                      <span className="ml-auto bg-emerald-500 text-white font-bold text-[10px] px-1.5 py-0.2 rounded-full min-w-[18px] text-center shadow-xs animate-pulse">
-                        {unreadChatCount > 99 ? '99+' : unreadChatCount}
+              <div key={item.code} className="flex flex-col gap-1">
+                <button
+                  type="button"
+                  aria-expanded={isMenuOpen}
+                  onClick={toggleMenu}
+                  className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-sm font-semibold transition-all duration-200 group ${
+                    isGroupActive
+                      ? 'bg-blue-600/10 text-blue-600 dark:text-blue-400 font-bold'
+                      : 'text-[var(--secondary)] hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-[var(--foreground)]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Icon size={19} className={isGroupActive ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'} />
+                    <span className="truncate text-xs font-semibold tracking-tight">{item.label}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {isAsesoria && recontactosPendientesCount > 0 && (
+                      <span className="px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30 flex items-center gap-0.5" title={`${recontactosPendientesCount} recontactos pendientes hoy o vencidos`}>
+                        🔥 {recontactosPendientesCount}
                       </span>
                     )}
-                  </>
-                )}
+                    {isOptica && unreadOpticaCount > 0 && (
+                      <span className="px-1.5 py-0.2 text-[10px] font-bold rounded-full bg-emerald-500 text-white flex items-center gap-0.5" title={`${unreadOpticaCount} mensajes sin leer en Óptica Vortix`}>
+                        {unreadOpticaCount > 99 ? '99+' : unreadOpticaCount}
+                      </span>
+                    )}
+                    <ChevronDown
+                      size={14}
+                      className={`text-slate-400 transition-transform duration-200 ${isMenuOpen ? 'rotate-180 text-blue-600' : ''}`}
+                    />
+                  </div>
+                </button>
 
-                {/* Tooltip flotante al estar colapsado */}
-                {isCollapsed && (
-                  <span className="absolute left-full ml-3 px-2.5 py-1 bg-slate-900 text-white text-xs font-medium rounded-md shadow-lg opacity-0 pointer-events-none group-hover:opacity-100 transition-opacity z-50 whitespace-nowrap flex items-center gap-1.5">
-                    <span>{item.label}</span>
-                    {hasUnread && (
-                      <span className="bg-emerald-500 text-white font-bold text-[9.5px] px-1.5 py-0.2 rounded-full">
-                        {unreadChatCount}
-                      </span>
-                    )}
-                  </span>
+                {isMenuOpen && (
+                  <div className="pl-6 pr-1 flex flex-col gap-1 py-1 border-l-2 border-slate-200 dark:border-slate-800 ml-4">
+                    {item.subItems.map((sub) => {
+                      const SubIcon = sub.icon || Activity
+                      const isSubActive = pathname === sub.href
+                      const esPipeline = sub.code === 'pipeline-quirurgico'
+                      const esOpticaChat = sub.href === '/optica-vortix/chat'
+                      return (
+                        <Link
+                          key={sub.href}
+                          href={sub.href}
+                          onClick={closeOverlays}
+                          className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold transition-all ${
+                            isSubActive
+                              ? 'bg-blue-600 text-white font-bold shadow-sm'
+                              : 'text-[var(--secondary)] hover:text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 truncate">
+                            <SubIcon size={14} className={isSubActive ? 'text-white' : 'text-slate-400'} />
+                            <span className="truncate">{sub.label}</span>
+                          </div>
+                          {esPipeline && recontactosPendientesCount > 0 && (
+                            <span className={`px-1.5 py-0.2 text-[9.5px] font-bold rounded-full ${isSubActive ? 'bg-white text-blue-700' : 'bg-purple-500 text-white animate-pulse'}`}>
+                              {recontactosPendientesCount}
+                            </span>
+                          )}
+                          {esOpticaChat && unreadOpticaCount > 0 && (
+                            <span className={`px-1.5 py-0.2 text-[9.5px] font-bold rounded-full ${isSubActive ? 'bg-white text-blue-700' : 'bg-emerald-500 text-white animate-pulse'}`}>
+                              {unreadOpticaCount > 99 ? '99+' : unreadOpticaCount}
+                            </span>
+                          )}
+                        </Link>
+                      )
+                    })}
+                  </div>
                 )}
-              </Link>
+              </div>
             )
-          })}
-        </nav>
-      </div>
+          }
 
-      {/* Footer del Sidebar con Usuario, Rol y Logout (Bandeja unificada vive en GlobalTopBar) */}
-      <div className="p-3 border-t border-[var(--border)] space-y-2">
-        <div className={`flex items-center rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-[var(--border)] transition-all ${
-          isCollapsed ? 'p-1.5 justify-center' : 'p-2.5 justify-between gap-2'
-        }`}>
+          const tooltipBadge: number | string | undefined = hasUnread
+            ? unreadChatCount > 99
+              ? '99+'
+              : unreadChatCount
+            : isOptica && unreadOpticaCount > 0
+            ? unreadOpticaCount > 99
+              ? '99+'
+              : unreadOpticaCount
+            : isAsesoria && recontactosPendientesCount > 0
+            ? recontactosPendientesCount
+            : undefined
+
+          const tooltipTone: 'emerald' | 'purple' | undefined =
+            hasUnread || (isOptica && unreadOpticaCount > 0)
+              ? 'emerald'
+              : isAsesoria && recontactosPendientesCount > 0
+              ? 'purple'
+              : undefined
+
+          const ariaLabel = collapsed
+            ? `${item.label}${
+                hasUnread
+                  ? ` (${unreadChatCount} sin leer)`
+                  : isOptica && unreadOpticaCount > 0
+                  ? ` (${unreadOpticaCount} sin leer)`
+                  : isAsesoria && recontactosPendientesCount > 0
+                  ? ` (${recontactosPendientesCount} recontactos)`
+                  : ''
+              }`
+            : undefined
+
+          return (
+            <Link
+              key={item.code}
+              href={item.href}
+              onClick={closeOverlays}
+              aria-label={ariaLabel}
+              onMouseEnter={
+                collapsed
+                  ? (e) => showCollapsedTooltip(e.currentTarget, item.label, tooltipBadge, tooltipTone)
+                  : undefined
+              }
+              onMouseLeave={collapsed ? () => setCollapsedTooltip(null) : undefined}
+              onFocus={
+                collapsed
+                  ? (e) => showCollapsedTooltip(e.currentTarget, item.label, tooltipBadge, tooltipTone)
+                  : undefined
+              }
+              onBlur={collapsed ? () => setCollapsedTooltip(null) : undefined}
+              className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all duration-200 group relative ${
+                isActive
+                  ? 'bg-blue-600 text-white shadow-xs glow-primary'
+                  : 'text-[var(--secondary)] hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-[var(--foreground)]'
+              } ${collapsed ? 'justify-center px-2' : ''}`}
+            >
+              <div className="relative shrink-0 flex items-center justify-center">
+                <Icon
+                  size={19}
+                  className={`transition-transform duration-200 group-hover:scale-110 ${
+                    isActive ? 'text-white' : 'text-slate-400 dark:text-slate-400'
+                  }`}
+                />
+                {/* Badge en modo colapsado */}
+                {collapsed && hasUnread && (
+                  <span className="absolute -top-1 -right-1.5 w-3 h-3 bg-emerald-500 rounded-full ring-2 ring-[var(--card)] animate-pulse" />
+                )}
+                {collapsed && isOptica && unreadOpticaCount > 0 && (
+                  <span className="absolute -top-1 -right-1.5 w-3 h-3 bg-emerald-500 rounded-full ring-2 ring-[var(--card)] animate-pulse" />
+                )}
+                {collapsed && isAsesoria && recontactosPendientesCount > 0 && (
+                  <span className="absolute -top-1 -right-1.5 w-3 h-3 bg-purple-500 rounded-full ring-2 ring-[var(--card)] animate-pulse" />
+                )}
+              </div>
+
+              {!collapsed && (
+                <>
+                  <span className="truncate text-xs font-medium tracking-tight">
+                    {item.label}
+                  </span>
+                  {/* Badge numérico en modo expandido */}
+                  {hasUnread && (
+                    <span className="ml-auto bg-emerald-500 text-white font-bold text-[10px] px-1.5 py-0.2 rounded-full min-w-[18px] text-center shadow-xs animate-pulse">
+                      {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                    </span>
+                  )}
+                </>
+              )}
+            </Link>
+          )
+        })}
+      </nav>
+
+      {/* Footer del Sidebar con Usuario, Rol y Logout (fijo) */}
+      <div className="shrink-0 p-3 border-t border-[var(--border)] space-y-2">
+        <div
+          className={`flex items-center rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-[var(--border)] transition-all ${
+            collapsed ? 'p-1.5 justify-center' : 'p-2.5 justify-between gap-2'
+          }`}
+        >
           <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
@@ -649,7 +774,7 @@ export default function Navigation() {
             >
               {initials}
             </button>
-            {!isCollapsed && (
+            {!collapsed && (
               <div className="truncate min-w-0">
                 <p className="text-xs font-bold leading-tight truncate text-[var(--foreground)]" title={displayName}>
                   {displayName}
@@ -661,7 +786,7 @@ export default function Navigation() {
             )}
           </div>
 
-          {!isCollapsed && (
+          {!collapsed && (
             <div className="flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
@@ -678,13 +803,13 @@ export default function Navigation() {
               </button>
               <Link
                 href="/ayuda"
-                onClick={() => setMobileOpen(false)}
+                onClick={closeOverlays}
                 className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30 rounded-lg transition-colors"
                 title="Centro de Ayuda y Manuales"
               >
                 <HelpCircle size={15} />
               </Link>
-              <button 
+              <button
                 onClick={handleLogout}
                 className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/20 rounded-lg transition-colors"
                 title="Cerrar sesión"
@@ -701,7 +826,7 @@ export default function Navigation() {
   return (
     <>
       {/* Botón flotante para dispositivos móviles / tablets < 1024px */}
-      <div className="lg:hidden fixed top-3 left-3 z-40">
+      <div className="lg:hidden fixed top-3 left-3 z-[55]">
         <button
           onClick={() => setMobileOpen(true)}
           className="p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] shadow-md hover:bg-slate-50 dark:hover:bg-slate-800"
@@ -713,35 +838,70 @@ export default function Navigation() {
 
       {/* Backdrop overlay para móvil */}
       {mobileOpen && (
-        <div 
+        <div
           onClick={() => setMobileOpen(false)}
-          className="lg:hidden fixed inset-0 bg-black/60 backdrop-blur-xs z-50 transition-opacity"
+          className="lg:hidden fixed inset-0 bg-black/60 backdrop-blur-xs z-[60] transition-opacity"
         />
       )}
 
-      {/* Drawer Móvil Deslizable */}
-      <div className={`lg:hidden fixed inset-y-0 left-0 z-50 w-64 bg-[var(--card)] shadow-2xl transform transition-transform duration-200 ease-in-out ${
-        mobileOpen ? 'translate-x-0' : '-translate-x-full'
-      }`}>
-        <div className="absolute top-3 right-3">
+      {/* Drawer Móvil Deslizable (siempre expandido con etiquetas y acciones completas) */}
+      <div
+        className={`lg:hidden fixed inset-y-0 left-0 z-[60] w-64 bg-[var(--card)] shadow-2xl transform transition-transform duration-200 ease-in-out ${
+          mobileOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="absolute top-3 right-3 z-10">
           <button
             onClick={() => setMobileOpen(false)}
             className="p-1.5 rounded-lg text-slate-400 hover:text-[var(--foreground)] hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Cerrar menú de navegación"
           >
             <X size={18} />
           </button>
         </div>
-        {sidebarContent}
+        {renderSidebarContent({ collapsed: false, showCollapseToggle: false })}
       </div>
 
-      {/* Sidebar Desktop con soporte Colapsable Fijo */}
-      <aside 
-        className={`hidden lg:flex flex-col border-r border-[var(--border)] bg-[var(--card)] h-[100dvh] shrink-0 sticky top-0 transition-all duration-200 z-30 ${
-          isCollapsed ? 'w-16' : 'w-56 xl:w-60'
+      {/* Sidebar Desktop: rail fijo w-16 en flujo + overlay sin desplazamiento en <main> */}
+      <aside
+        ref={asideRef}
+        className={`hidden lg:block relative w-16 h-full shrink-0 ${
+          isOverlayOpen ? 'z-40' : 'z-30'
         }`}
       >
-        {sidebarContent}
+        <div
+          className={
+            isOverlayOpen
+              ? 'absolute inset-y-0 left-0 w-56 xl:w-60 h-full bg-[var(--card)] border-r border-[var(--border)] shadow-2xl'
+              : 'h-full w-16 bg-[var(--card)] border-r border-[var(--border)]'
+          }
+        >
+          {renderSidebarContent({
+            collapsed: !isOverlayOpen,
+            showCollapseToggle: true,
+          })}
+        </div>
       </aside>
+
+      {/* Tooltip fixed para el rail colapsado en escritorio (evita clipping por overflow-y: auto) */}
+      {collapsedTooltip && !isOverlayOpen && (
+        <div
+          role="tooltip"
+          style={{ top: collapsedTooltip.top, left: collapsedTooltip.left }}
+          className="hidden lg:flex fixed z-[45] pointer-events-none -translate-y-1/2 px-2.5 py-1 bg-slate-900 text-white text-xs font-medium rounded-md shadow-lg whitespace-nowrap items-center gap-1.5"
+        >
+          <span>{collapsedTooltip.label}</span>
+          {collapsedTooltip.badge !== undefined && (
+            <span
+              className={`text-white font-bold text-[9.5px] px-1.5 py-0.2 rounded-full ${
+                collapsedTooltip.badgeTone === 'purple' ? 'bg-purple-500' : 'bg-emerald-500'
+              }`}
+            >
+              {collapsedTooltip.badge}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Modal Autogestión: Cambiar mi Contraseña */}
       {showPassModal && (
