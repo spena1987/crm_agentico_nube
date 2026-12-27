@@ -39,6 +39,7 @@ def _make_physician_ctx() -> PhysicianContext:
         sexo="M",
         esp_id_default=37,
         matricula="12345",
+        firma_url="https://demo.supabase.co/storage/v1/object/public/firmas/drtest.png",
     )
 
 
@@ -330,7 +331,7 @@ def test_indicacion_paso1_paso2_isolation_and_fallback_stamp():
         assert out["prescripcion"]["pdf_storage_path"] is not None
         stored_bytes = fake_sb.files_store[out["prescripcion"]["pdf_storage_path"]]
         txt = (PdfReader(io.BytesIO(stored_bytes)).pages[0].extract_text() or "").upper()
-        assert "SIN VALIDEZ" in txt
+        assert "CONTINGENCIA LOCAL" in txt
 
 
 def test_receta_read_timeout_reconciles_on_retry():
@@ -852,9 +853,12 @@ def test_resolver_pdf_indicacion_prioriza_qbitos_y_fallback_centrovision():
             es_electronica=True,
             physician=phys,
         )
-        assert res_elec == qb_pdf
-        mock_dl.assert_called_once_with("https://prescriptions.qbitos.com/abc.pdf")
-        mock_cv.assert_not_called()
+        # Diseño unificado (PR #8): indicaciones/certificados siempre renderizan con Lienzo Maestro
+        # incrustando el link/QR verificable, sin bypass al PDF externo de QBI2.
+        assert res_elec == cv_pdf
+        mock_dl.assert_not_called()
+        mock_cv.assert_called_once()
+        assert mock_cv.call_args.kwargs["link_electronico"] == "https://prescriptions.qbitos.com/abc.pdf"
         mock_geclisa_pdf.assert_not_called()
 
     with patch.object(svc, "_descargar_pdf_desde_link") as mock_dl2, \
