@@ -874,3 +874,116 @@ def test_resolver_pdf_indicacion_prioriza_qbitos_y_fallback_centrovision():
         mock_dl2.assert_not_called()
         mock_cv2.assert_called_once()
         mock_geclisa_pdf2.assert_not_called()
+
+
+def test_pedido_estudios_texto_incluye_diagnostico_y_observaciones():
+    txt = svc._formatear_texto_pedido_estudios(
+        pedidos_list=[
+            {
+                "estudio_nombre": "Topografía corneal ORBSCAN y paquimetría",
+                "ojo": "AO",
+                "diagnostico": "Queratocono",
+                "observaciones": "Solicito evaluación corneal.",
+            },
+            {
+                "estudio_nombre": "OCT con mapa epitelial",
+                "ojo": "AO",
+                "diagnostico": "Queratocono",
+                "observaciones": "Solicito evaluación corneal.",
+            },
+            {
+                "estudio_nombre": "CVC (campo visual computarizado)",
+                "ojo": "OD",
+                "observaciones": "Solicito evaluación corneal. · Rx manifiesta: OD: -1.00",
+            },
+        ],
+        diagnostico="Catarata",
+    )
+    assert "Solicitud de estudios:" in txt
+    assert "- Topografía corneal ORBSCAN y paquimetría (AO)" in txt
+    assert "- OCT con mapa epitelial (AO)" in txt
+    assert "- CVC (campo visual computarizado) (OD)" in txt
+    assert "Diagnóstico: Catarata" in txt
+    assert "Observaciones: Solicito evaluación corneal. | Solicito evaluación corneal. · Rx manifiesta: OD: -1.00" in txt
+
+
+def test_crear_y_actualizar_borrador_pedido_estudios_sincroniza_texto_qbi2():
+    presc_id = str(uuid.uuid4())
+    pac_id = str(uuid.uuid4())
+    prest_id = str(uuid.uuid4())
+    state = {}
+
+    class _FakeTable:
+        def __init__(self, name):
+            self.name = name
+            self._payload = None
+
+        def select(self, *a, **k):
+            return self
+
+        def eq(self, *a, **k):
+            return self
+
+        def limit(self, *a, **k):
+            return self
+
+        def insert(self, payload):
+            self._payload = dict(payload)
+            self._payload["id"] = presc_id
+            state.clear()
+            state.update(self._payload)
+            return self
+
+        def update(self, payload):
+            self._payload = dict(payload)
+            state.update(self._payload)
+            return self
+
+        def execute(self):
+            if self.name == "prescripciones_electronicas":
+                if self._payload is not None:
+                    return SimpleNamespace(data=[dict(state)])
+                return SimpleNamespace(data=[dict(state)] if state else [])
+            return SimpleNamespace(data=[])
+
+    fake_sb = MagicMock()
+    fake_sb.table.side_effect = lambda n: _FakeTable(n)
+
+    with patch.object(svc, "_require_supabase", return_value=fake_sb), \
+         patch.object(svc, "_resolver_paciente_y_cobertura", return_value={"paciente": {"id": pac_id}, "selected_plan": {}, "ficha_id": 12345}), \
+         patch.object(svc, "get_prescripciones_config", return_value={"geclisa_pim_id_estudios": 55, "geclisa_pim_id_anteojos": 60}), \
+         patch.object(svc, "_proyectar_estado_quirurgico"):
+        created = svc.crear_borrador(
+            {
+                "tipo": "pedido_estudios",
+                "origen": "historia_clinica",
+                "paciente_id": pac_id,
+                "prestador_asignado_id": prest_id,
+                "diagnostico": "Queratocono",
+                "datos_estudios_json": {
+                    "pedidos": [
+                        {
+                            "estudio_nombre": "OCT con mapa epitelial",
+                            "ojo": "AO",
+                            "observaciones": "Control evolutivo.",
+                        }
+                    ]
+                },
+            },
+            creador_id=str(uuid.uuid4()),
+        )
+        assert "Solicitud de estudios:" in created["texto_indicacion"]
+        assert "- OCT con mapa epitelial (AO)" in created["texto_indicacion"]
+        assert "Diagnóstico: Queratocono" in created["texto_indicacion"]
+        assert "Observaciones: Control evolutivo." in created["texto_indicacion"]
+
+        updated = svc.actualizar_borrador(
+            prescripcion_id=presc_id,
+            data={
+                "expected_version": 1,
+                "diagnostico": "Astigmatismo irregular",
+            },
+            actor_id=str(uuid.uuid4()),
+        )
+        assert "Diagnóstico: Astigmatismo irregular" in updated["texto_indicacion"]
+        assert "Observaciones: Control evolutivo." in updated["texto_indicacion"]

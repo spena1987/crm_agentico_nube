@@ -168,6 +168,47 @@ def consolidar_texto_indicacion(
     return "\n\n".join([p for p in partes if p]).strip()
 
 
+def _formatear_texto_pedido_estudios(
+    pedidos_list: Any,
+    diagnostico: Optional[str] = None,
+    observaciones: Optional[str] = None,
+) -> str:
+    resumen: List[str] = []
+    diag_fallback = ""
+    obs_unicas: List[str] = []
+    obs_vistas = set()
+
+    if isinstance(pedidos_list, list):
+        for p in pedidos_list:
+            if isinstance(p, dict):
+                nom = str(p.get("estudio_nombre") or p.get("nombre") or p.get("titulo") or "Estudio").strip()
+                ojo = str(p.get("ojo") or "AO").strip().upper()
+                resumen.append(f"- {nom} ({ojo})")
+                if not diag_fallback:
+                    d_item = str(p.get("diagnostico") or "").strip()
+                    if d_item:
+                        diag_fallback = d_item
+                o_item = str(p.get("observaciones") or "").strip()
+                if o_item and o_item not in obs_vistas:
+                    obs_vistas.add(o_item)
+                    obs_unicas.append(o_item)
+            elif p:
+                resumen.append(f"- {str(p).strip()}")
+
+    diag_val = str(diagnostico or "").strip() or diag_fallback
+    obs_explicit = str(observaciones or "").strip()
+    obs_val = obs_explicit if obs_explicit else " | ".join(obs_unicas)
+
+    partes: List[str] = []
+    if resumen:
+        partes.append("Solicitud de estudios:\n" + "\n".join(resumen))
+    if diag_val:
+        partes.append(f"Diagnóstico: {diag_val}")
+    if obs_val:
+        partes.append(f"Observaciones: {obs_val}")
+    return "\n\n".join(partes).strip()
+
+
 def _require_supabase():
     if not supabase:
         raise HTTPException(status_code=500, detail="Base de datos Supabase no disponible.")
@@ -478,6 +519,8 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
             geclisa_pim_id_val = get_prescripciones_config()["geclisa_pim_id_anteojos"]
     elif tipo == "pedido_estudios":
         raw_est = data.get("datos_estudios_json")
+        raw_dx_est = str(data.get("diagnostico") or "").strip() or None
+        raw_obs_est = str(data.get("observaciones") or "").strip() or None
         if isinstance(raw_est, dict):
             pedidos_list = raw_est.get("pedidos") or raw_est.get("estudios") or []
             if not pedidos_list and not (texto_ind and str(texto_ind).strip()):
@@ -487,15 +530,11 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
                 )
             datos_estudios_norm = dict(raw_est)
             if not (texto_ind and str(texto_ind).strip()) and isinstance(pedidos_list, list):
-                resumen = []
-                for p in pedidos_list:
-                    if isinstance(p, dict):
-                        nom = str(p.get("estudio_nombre") or p.get("nombre") or p.get("titulo") or "Estudio").strip()
-                        ojo = str(p.get("ojo") or "AO").strip().upper()
-                        resumen.append(f"- {nom} ({ojo})")
-                    elif p:
-                        resumen.append(f"- {str(p).strip()}")
-                texto_ind = "Solicitud de estudios:\n" + "\n".join(resumen)
+                texto_ind = _formatear_texto_pedido_estudios(
+                    pedidos_list=pedidos_list,
+                    diagnostico=raw_dx_est,
+                    observaciones=raw_obs_est,
+                )
         elif texto_ind and str(texto_ind).strip():
             datos_estudios_norm = {"pedidos": [{"estudio_nombre": str(texto_ind).strip(), "ojo": "AO"}]}
         else:
@@ -596,6 +635,19 @@ def actualizar_borrador(
         updates["texto_indicacion"] = formatear_texto_receta_anteojos(norm_opt)
     if "datos_estudios_json" in data and data.get("datos_estudios_json") is not None:
         updates["datos_estudios_json"] = data["datos_estudios_json"]
+    if (
+        cur.get("tipo") == "pedido_estudios"
+        and "texto_indicacion" not in data
+        and ("diagnostico" in data or "datos_estudios_json" in data)
+    ):
+        est_eff = updates.get("datos_estudios_json") or cur.get("datos_estudios_json") or {}
+        pedidos_eff = est_eff.get("pedidos") or est_eff.get("estudios") or [] if isinstance(est_eff, dict) else []
+        dx_eff = updates["diagnostico"] if "diagnostico" in updates else cur.get("diagnostico")
+        if isinstance(pedidos_eff, list) and pedidos_eff:
+            updates["texto_indicacion"] = _formatear_texto_pedido_estudios(
+                pedidos_list=pedidos_eff,
+                diagnostico=dx_eff,
+            )
     if "detalle_medicamentos" in data and data.get("detalle_medicamentos") is not None:
         if cur["tipo"] == "receta":
             _validar_items_receta(data["detalle_medicamentos"])

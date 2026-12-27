@@ -271,7 +271,7 @@ export default function TabPedidosEstudios({
     }
   }
 
-  // Agrupar historial por lote_id (manteniendo orden cronológico descendente)
+  // Agrupar historial por lote_id (orden cronológico descendente: primero lo más reciente)
   const lotesAgrupados = useMemo(() => {
     const groups = new Map<string, PedidoEstudios[]>()
     for (const p of pedidos) {
@@ -280,11 +280,21 @@ export default function TabPedidosEstudios({
       arr.push(p)
       groups.set(key, arr)
     }
-    return Array.from(groups.entries()).map(([loteId, items]) => ({
-      loteId,
-      items,
-      first: items[0]
-    }))
+    return Array.from(groups.entries())
+      .map(([loteId, items]) => ({
+        loteId,
+        items,
+        first: items[0]
+      }))
+      .sort((a, b) => {
+        const fechaA = (a.first.fecha || '').slice(0, 10)
+        const fechaB = (b.first.fecha || '').slice(0, 10)
+        if (fechaB !== fechaA) return fechaB.localeCompare(fechaA)
+        const createdA = a.first.created_at || ''
+        const createdB = b.first.created_at || ''
+        if (createdB !== createdA) return createdB.localeCompare(createdA)
+        return (b.loteId || '').localeCompare(a.loteId || '')
+      })
   }, [pedidos])
 
   return (
