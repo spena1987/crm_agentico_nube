@@ -434,6 +434,7 @@ export interface PedidoEstudio {
   geclisa_sync_status?: string | null
   geclisa_sincronizado_en?: string | null
   geclisa_error?: string | null
+  prescripcion_id?: string | null
   created_at?: string
 }
 

@@ -1249,6 +1249,11 @@ def _emitir_indicacion_o_certificado_geclisa(
                         "lote_id": lote_id,
                         "prescripcion_id": row["id"],
                         "geclisa_im_id": im_id,
+                        "geclisa_sync_status": "sincronizado" if im_id else None,
+                        "geclisa_sincronizado_en": _now_utc().isoformat() if im_id else None,
+                        "titulo": est_nom,
+                        "items": [est_nom],
+                        "estudios": [est_nom],
                         "estudio_nombre": est_nom,
                         "ojo": ojo,
                         "diagnostico": dx,
@@ -1258,6 +1263,7 @@ def _emitir_indicacion_o_certificado_geclisa(
                         "profesional_nombre": physician.nombre_completo,
                         "profesional_matricula": physician.matricula,
                         "fecha": _now_ar().strftime("%Y-%m-%d"),
+                        "whatsapp_status": "pendiente",
                     })
                 if rows_to_insert:
                     sb.table("pedidos_estudios_oftalmo").insert(rows_to_insert).execute()
@@ -1809,6 +1815,16 @@ def anular_prescripcion(
     }
     res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", prescripcion_id).execute()
     updated = res_u.data[0]
+    if row.get("tipo") == "pedido_estudios":
+        try:
+            sb.table("pedidos_estudios_oftalmo").update(
+                {
+                    "whatsapp_status": "anulado",
+                    "geclisa_error": f"Anulada: {motivo_clean}"[:240],
+                }
+            ).eq("prescripcion_id", prescripcion_id).execute()
+        except Exception as exc_ped_an:
+            logger.warning(f"No se pudo marcar anulación en pedidos_estudios_oftalmo para {prescripcion_id}: {exc_ped_an}")
     _proyectar_estado_quirurgico(updated)
 
     wa_anul = None
@@ -1863,6 +1879,7 @@ def despachar_prescripcion_whatsapp(
         "indicacion": "Indicación Médica",
         "certificado": "Certificado Médico",
         "receta_anteojos": "Receta de Anteojos",
+        "pedido_estudios": "Orden de Estudios",
     }.get(row["tipo"], "Documento Médico")
     es_fallback = row["estado"] == "emitida_fallback_local"
     link_elec = row.get("link_electronico") or ""
@@ -1945,6 +1962,18 @@ def despachar_prescripcion_whatsapp(
         sb.table("prescripciones_electronicas").update(
             {"whatsapp_status": "enviado", "whatsapp_mensaje_id": wamid, "whatsapp_error": None}
         ).eq("id", prescripcion_id).execute()
+        if row.get("tipo") == "pedido_estudios":
+            try:
+                sb.table("pedidos_estudios_oftalmo").update(
+                    {
+                        "whatsapp_status": "enviado",
+                        "whatsapp_enviado_en": _now_utc().isoformat(),
+                        "whatsapp_telefono": tel_norm,
+                        "whatsapp_error": None,
+                    }
+                ).eq("prescripcion_id", prescripcion_id).execute()
+            except Exception as exc_ped_wa:
+                logger.warning(f"No se pudo actualizar whatsapp_status en pedidos_estudios_oftalmo para {prescripcion_id}: {exc_ped_wa}")
         if conv_id:
             guardar_mensaje(
                 conversacion_id=conv_id,
@@ -1988,6 +2017,7 @@ def _despachar_aviso_anulacion_whatsapp(row: Dict[str, Any], motivo: str) -> Dic
         "indicacion": "Indicación Médica",
         "certificado": "Certificado Médico",
         "receta_anteojos": "Receta de Anteojos",
+        "pedido_estudios": "Orden de Estudios",
     }.get(row["tipo"], "Prescripción")
     fecha_str = str(row.get("created_at") or "")[:10]
 
