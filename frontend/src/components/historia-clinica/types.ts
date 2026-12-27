@@ -476,7 +476,48 @@ export interface CirugiaCompletadaHce {
   estado?: string
 }
 
-export interface TurnoQuirofanoHce {
+export interface OverrideQuirofanoHce {
+  activo?: boolean
+  calculo_medico_original?: {
+    modelo?: string | null
+    dioptria?: string | number | null
+    es_torico?: boolean
+    torico_valor?: string | number | null
+    torico_eje?: string | number | null
+    lente_incision_grados?: string | number | null
+    calculado_por?: string | null
+    calculado_at?: string | null
+  } | null
+  lente_aplicado_quirofano?: {
+    modelo?: string | null
+    dioptria?: string | number | null
+    es_torico?: boolean
+    torico_valor?: string | number | null
+    torico_eje?: string | number | null
+    lente_incision_grados?: string | number | null
+  } | null
+  modificado_por?: string | null
+  modificado_at?: string | null
+  motivo?: string | null
+}
+
+export interface LioResumenOjoHce {
+  lente_tipo?: string | null
+  lente_dioptria?: string | number | null
+  es_torico?: boolean
+  lente_torico_valor?: string | number | null
+  lente_torico_eje?: string | number | null
+  lente_incision_grados?: string | number | null
+  lio_calculado?: boolean
+  estado_lio?: 'sellado' | 'borrador' | 'pendiente' | string
+  lio_calculado_por?: string | null
+  lio_calculado_at?: string | null
+  lio_formula?: string | null
+  lio_target_refractivo?: string | null
+  override_quirofano?: OverrideQuirofanoHce | null
+}
+
+export interface TurnoQuirofanoHce extends LioResumenOjoHce {
   id: string
   paciente_id?: string
   asesoria_id?: string | null
@@ -489,6 +530,7 @@ export interface TurnoQuirofanoHce {
   consentimiento_estado?: string | null
   consentimiento_pdf_url?: string | null
   parte_quirurgico_pdf_url?: string | null
+  lio_stock_reservado?: boolean
   asesorias_quirurgicas?: {
     id?: string
     practica_nombre?: string | null
@@ -497,7 +539,7 @@ export interface TurnoQuirofanoHce {
   } | null
 }
 
-export interface AsesoriaQuirofanoHce {
+export interface AsesoriaQuirofanoHce extends LioResumenOjoHce {
   id: string
   paciente_id?: string
   practica_nombre?: string | null
@@ -506,6 +548,7 @@ export interface AsesoriaQuirofanoHce {
   estado?: string | null
   fecha_definitiva_cirugia?: string | null
   created_at?: string | null
+  lio_por_ojo?: Record<string, LioResumenOjoHce>
 }
 
 export interface QuirofanoPacienteHceResponse {

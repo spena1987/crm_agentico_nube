@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
   Eye,
   Search,
@@ -100,20 +100,47 @@ export default function CalculoLioPage() {
   const [cirujanoSeleccionado, setCirujanoSeleccionado] = useState<string>('todos')
   const [estadoFiltro, setEstadoFiltro] = useState<string>('todos') // 'todos' | 'pendientes' | 'calculados' | 'stock_pendiente'
 
-  // Restaurar filtros persistentes de LIO
+  const pendingDeepLinkRef = useRef<{
+    busqueda?: string
+    turno_id?: string
+    asesoria_id?: string
+    ojo?: string
+  } | null>(null)
+  const [avisoDeepLink, setAvisoDeepLink] = useState<string | null>(null)
+
+  // Restaurar filtros persistentes de LIO (omitidos temporalmente si hay deep-link exacto)
   useEffect(() => {
     try {
-      const sCir = localStorage.getItem('calculo_lio_cirujano_filtro')
-      if (sCir) setCirujanoSeleccionado(sCir)
-      const sEst = localStorage.getItem('calculo_lio_estado_filtro')
-      if (sEst && ['todos', 'pendientes', 'calculados', 'stock_pendiente'].includes(sEst)) {
-        setEstadoFiltro(sEst)
-      }
       const params = new URLSearchParams(window.location.search)
-      const qBusqueda = params.get('busqueda')
-      if (qBusqueda && qBusqueda.trim()) {
-        setBusqueda(qBusqueda.trim())
-        window.history.replaceState({}, '', window.location.pathname)
+      const qBusqueda = (params.get('busqueda') || '').trim()
+      const qTurnoId = (params.get('turno_id') || '').trim()
+      const qAsesoriaId = (params.get('asesoria_id') || '').trim()
+      const qOjo = (params.get('ojo') || '').trim().toUpperCase()
+      const hasExactDeepLink = Boolean(qTurnoId || qAsesoriaId || qOjo)
+
+      if (hasExactDeepLink || qBusqueda) {
+        pendingDeepLinkRef.current = {
+          busqueda: qBusqueda || undefined,
+          turno_id: qTurnoId || undefined,
+          asesoria_id: qAsesoriaId || undefined,
+          ojo: qOjo === 'OD' || qOjo === 'OI' ? qOjo : undefined,
+        }
+      }
+
+      if (hasExactDeepLink) {
+        setCirujanoSeleccionado('todos')
+        setEstadoFiltro('todos')
+      } else {
+        const sCir = localStorage.getItem('calculo_lio_cirujano_filtro')
+        if (sCir) setCirujanoSeleccionado(sCir)
+        const sEst = localStorage.getItem('calculo_lio_estado_filtro')
+        if (sEst && ['todos', 'pendientes', 'calculados', 'stock_pendiente'].includes(sEst)) {
+          setEstadoFiltro(sEst)
+        }
+      }
+
+      if (qBusqueda) {
+        setBusqueda(qBusqueda)
       }
     } catch (e) {
       console.warn('Error cargando preferencias de calculo_lio:', e)
@@ -276,12 +303,42 @@ export default function CalculoLioPage() {
         setTodosPacientes(listado)
         setCirujanos(data.cirujanos || [])
         
-        // Si hay un paciente activo, refrescar sus datos
-        if (pacienteActivo) {
+        // Resolver deep-link exacto antes de limpiar los query params
+        const dl = pendingDeepLinkRef.current
+        if (dl && (dl.turno_id || dl.asesoria_id || dl.ojo)) {
+          const match =
+            (dl.turno_id && dl.ojo
+              ? listado.find((p: any) => String(p.turno_id || '') === dl.turno_id && String(p.ojo || '').toUpperCase() === dl.ojo)
+              : null) ||
+            (dl.asesoria_id && dl.ojo
+              ? listado.find((p: any) => String(p.asesoria_id || '') === dl.asesoria_id && String(p.ojo || '').toUpperCase() === dl.ojo)
+              : null) ||
+            (dl.turno_id ? listado.find((p: any) => String(p.turno_id || '') === dl.turno_id) : null) ||
+            (dl.asesoria_id ? listado.find((p: any) => String(p.asesoria_id || '') === dl.asesoria_id) : null)
+
+          if (match) {
+            setAvisoDeepLink(null)
+            seleccionarPaciente(match)
+            pendingDeepLinkRef.current = null
+            try {
+              const urlObj = new URL(window.location.href)
+              ;['busqueda', 'turno_id', 'asesoria_id', 'ojo'].forEach((k) => urlObj.searchParams.delete(k))
+              window.history.replaceState({}, '', `${urlObj.pathname}${urlObj.search}`)
+            } catch {}
+          } else if (listado.length > 0 || !busquedaDebounced) {
+            setAvisoDeepLink('El caso enlazado no está disponible en la Mesa de Cálculo (puede haber sido cancelado u operado).')
+            pendingDeepLinkRef.current = null
+            try {
+              const urlObj = new URL(window.location.href)
+              ;['busqueda', 'turno_id', 'asesoria_id', 'ojo'].forEach((k) => urlObj.searchParams.delete(k))
+              window.history.replaceState({}, '', `${urlObj.pathname}${urlObj.search}`)
+            } catch {}
+          }
+        } else if (pacienteActivo) {
           const act = listado.find(
             (p: any) =>
               (p.id_compuesto && p.id_compuesto === pacienteActivo.id_compuesto) ||
-              (p.turno_id && p.turno_id === pacienteActivo.turno_id) ||
+              (p.turno_id && p.turno_id === pacienteActivo.turno_id && String(p.ojo || '').toUpperCase() === String(pacienteActivo.ojo || '').toUpperCase()) ||
               (p.asesoria_id && p.asesoria_id === pacienteActivo.asesoria_id && p.ojo === pacienteActivo.ojo)
           )
           if (act) {
@@ -289,6 +346,14 @@ export default function CalculoLioPage() {
           }
         } else if (listado.length > 0 && !pacienteActivo) {
           seleccionarPaciente(listado[0])
+          if (dl) {
+            pendingDeepLinkRef.current = null
+            try {
+              const urlObj = new URL(window.location.href)
+              ;['busqueda', 'turno_id', 'asesoria_id', 'ojo'].forEach((k) => urlObj.searchParams.delete(k))
+              window.history.replaceState({}, '', `${urlObj.pathname}${urlObj.search}`)
+            } catch {}
+          }
         }
       } else {
         setTodosPacientes([])
@@ -676,7 +741,7 @@ export default function CalculoLioPage() {
         body: JSON.stringify({
           turno_id: pacienteActivo.turno_id,
           asesoria_id: pacienteActivo.asesoria_id,
-          usuario: pacienteActivo.cirujano_nombre || 'Cirujano',
+          usuario: currentUserName || 'Cirujano',
           ojo: pacienteActivo.ojo
         })
       })
@@ -716,7 +781,12 @@ export default function CalculoLioPage() {
       if (res.ok && data.success) {
         setPacienteActivo({ ...pacienteActivo, lio_stock_reservado: nuevoEstado })
         setTodosPacientes((prev) =>
-          prev.map((p) => (p.turno_id === pacienteActivo.turno_id ? { ...p, lio_stock_reservado: nuevoEstado } : p))
+          prev.map((p) =>
+            p.turno_id === pacienteActivo.turno_id &&
+            String(p.ojo || '').toUpperCase() === String(pacienteActivo.ojo || '').toUpperCase()
+              ? { ...p, lio_stock_reservado: nuevoEstado }
+              : p
+          )
         )
       } else {
         alert(data.detail || 'Error al actualizar reserva de stock.')
@@ -761,6 +831,22 @@ export default function CalculoLioPage() {
 
   return (
     <div className="p-4 md:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
+      {avisoDeepLink && (
+        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={15} className="shrink-0" />
+            <span>{avisoDeepLink}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setAvisoDeepLink(null)}
+            className="p-1 rounded hover:bg-amber-500/20"
+            aria-label="Cerrar aviso"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
       {/* 1. CABECERA PRINCIPAL */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="space-y-1">

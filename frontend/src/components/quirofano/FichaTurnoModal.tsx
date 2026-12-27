@@ -41,6 +41,7 @@ import {
   Compass
 } from 'lucide-react'
 import { BACKEND_URL, apiFetch } from '@/lib/api'
+import { normalizeDioptriaInput, formatDioptriaDisplay, dioptriasEqual, buildCalculoLioUrl } from '@/lib/lioUtils'
 import { supabase } from '@/lib/supabase'
 import ModalImprimirPulsera from '@/components/quirofano/ModalImprimirPulsera'
 import ModalEnviarConsentimientoWhatsApp from '@/components/ModalEnviarConsentimientoWhatsApp'
@@ -209,11 +210,11 @@ export default function FichaTurnoModal({
       turno?.lente_dioptria !== undefined &&
       turno?.lente_dioptria !== null &&
       String(turno.lente_dioptria).trim() !== ''
-        ? String(turno.lente_dioptria)
+        ? normalizeDioptriaInput(turno.lente_dioptria)
         : casoConfirmadoInicial?.lente_dioptria !== undefined &&
           casoConfirmadoInicial?.lente_dioptria !== null &&
           String(casoConfirmadoInicial.lente_dioptria).trim() !== ''
-        ? String(casoConfirmadoInicial.lente_dioptria)
+        ? normalizeDioptriaInput(casoConfirmadoInicial.lente_dioptria)
         : '',
     es_torico:
       turno?.es_torico !== undefined && turno?.es_torico !== null
@@ -390,7 +391,7 @@ export default function FichaTurnoModal({
         lente_tipo: caso.lente_tipo || caso.lio_propuesto?.modelo_lio_defecto_nombre || '',
         lente_dioptria:
           caso.lente_dioptria !== undefined && caso.lente_dioptria !== null && String(caso.lente_dioptria).trim() !== ''
-            ? String(caso.lente_dioptria)
+            ? normalizeDioptriaInput(caso.lente_dioptria)
             : '',
         es_torico:
           caso.es_torico !== undefined && caso.es_torico !== null
@@ -1330,7 +1331,7 @@ export default function FichaTurnoModal({
                       )}
                     </div>
                     <p className="text-[11px] text-[var(--secondary)] font-mono mt-0.5">
-                      Cirujano: {turno.cirujano_nombre || 'N/A'} • Ojo: {turno.ojo || 'OD'} • LIO: {turno.lente_tipo || 'N/A'} ({turno.lente_dioptria || 'N/A'} D)
+                      Cirujano: {turno.cirujano_nombre || 'N/A'} • Ojo: {turno.ojo || 'OD'} • LIO: {turno.lente_tipo || 'N/A'} ({turno.lente_dioptria ? formatDioptriaDisplay(turno.lente_dioptria) : 'N/A'})
                     </p>
                   </div>
                 </div>
@@ -1978,16 +1979,23 @@ export default function FichaTurnoModal({
                         ? {
                             modelo: formData.lio_calculo_opciones[0].modelo,
                             dioptria: formData.lio_calculo_opciones[0].dioptria,
-                            es_torico: Boolean(formData.lio_calculo_opciones[0].es_torico)
+                            es_torico: Boolean(formData.lio_calculo_opciones[0].es_torico),
+                            torico_valor: formData.lio_calculo_opciones[0].torico_valor ?? null,
+                            torico_eje: formData.lio_calculo_opciones[0].torico_eje ?? null,
+                            lente_incision_grados: formData.lio_calculo_opciones[0].lente_incision_grados ?? null
                           }
                         : null)
-                    const normDiop = (v: any) => String(v ?? '').trim().replace(/^\+/, '').replace(/d$/i, '').trim()
                     const seModificoRespectoAMedico = Boolean(
                       formData.lio_calculado &&
                         origMed &&
                         ((formData.lente_tipo || '') !== (origMed.modelo || '') ||
-                          normDiop(formData.lente_dioptria) !== normDiop(origMed.dioptria) ||
-                          Boolean(formData.es_torico) !== Boolean(origMed.es_torico))
+                          !dioptriasEqual(formData.lente_dioptria, origMed.dioptria) ||
+                          Boolean(formData.es_torico) !== Boolean(origMed.es_torico) ||
+                          (Boolean(formData.es_torico) &&
+                            (String(formData.lente_torico_valor ?? '') !== String(origMed.torico_valor ?? '') ||
+                              String(formData.lente_torico_eje ?? '') !== String(origMed.torico_eje ?? ''))) ||
+                          String(formData.lente_incision_grados ?? '').trim() !==
+                            String(origMed.lente_incision_grados ?? '').trim())
                     )
                     const propObj = casoLioPropuesto || turno?.lio_propuesto
                     const discServer = turno?.discrepancia_comercial_clinica
@@ -2050,7 +2058,7 @@ export default function FichaTurnoModal({
                                 <strong className="text-[var(--foreground)]">Plan Vigente:</strong>{' '}
                                 <span className="font-bold text-blue-600 dark:text-blue-400">{formData.lente_tipo || 'Sin modelo'}</span>{' '}
                                 {formData.lente_dioptria && (
-                                  <span className="font-mono font-black text-cyan-600 dark:text-cyan-400">+{formData.lente_dioptria} D</span>
+                                  <span className="font-mono font-black text-cyan-600 dark:text-cyan-400">{formatDioptriaDisplay(formData.lente_dioptria)}</span>
                                 )}{' '}
                                 {formData.es_torico && (
                                   <span className="px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/50 text-purple-700 dark:text-purple-300 font-extrabold text-[10px] font-mono border border-purple-500/30">
@@ -2066,7 +2074,12 @@ export default function FichaTurnoModal({
                             </div>
 
                             <a
-                              href="/calculo-lio"
+                              href={buildCalculoLioUrl({
+                                busqueda: turno?.pacientes?.dni || formData.paciente_dni || turno?.pacientes?.nombre || '',
+                                turno_id: turno?.id || '',
+                                asesoria_id: turno?.asesoria_id || formData.asesoria_id || '',
+                                ojo: formData.ojo || turno?.ojo || '',
+                              })}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="px-3 py-1.5 rounded-xl bg-cyan-600/10 hover:bg-cyan-600/20 text-cyan-700 dark:text-cyan-300 border border-cyan-500/40 text-[11px] font-bold flex items-center gap-1.5 shrink-0 transition"
@@ -2175,7 +2188,7 @@ export default function FichaTurnoModal({
                       step="0.25"
                       min="-15.00"
                       max="45.00"
-                      value={formData.lente_dioptria}
+                      value={normalizeDioptriaInput(formData.lente_dioptria)}
                       onChange={(e) => setFormData({ ...formData, lente_dioptria: e.target.value })}
                       placeholder="Ej: 21.50 (opcional sin cálculo)"
                       className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs text-blue-600 dark:text-blue-400 font-mono font-extrabold text-center outline-none focus:border-blue-500"

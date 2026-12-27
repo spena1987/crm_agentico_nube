@@ -31,6 +31,7 @@ export interface TipoPedidoMedico {
 export interface ResumenPendientes {
   pendientes_medicos: number
   firmas_pendientes: number
+  lio_pendientes?: number
   observados_recepcion: number
   devoluciones_pendientes: number
   demorados_count: number
@@ -41,6 +42,30 @@ export interface ResumenPendientes {
   puede_ver_firmas: boolean
   puede_crear: boolean
   puede_ver_observados: boolean
+}
+
+export interface PendienteLioItem {
+  id_compuesto: string
+  turno_id?: string | null
+  asesoria_id?: string | null
+  paciente_id: string
+  paciente_nombre: string
+  paciente_dni?: string | null
+  ojo: 'OD' | 'OI' | string
+  origen: 'turno' | 'asesoria_sin_turno' | string
+  estado_lio: 'pendiente' | 'borrador' | string
+  practica_nombre: string
+  cirujano_id?: string | number | null
+  cirujano_nombre: string
+  fecha_cirugia?: string | null
+  lente_comercial_propuesto?: string | null
+}
+
+export interface PendientesLioResponse {
+  items: PendienteLioItem[]
+  total: number
+  vista: 'mis_pendientes' | 'todos' | string
+  puede_ver_todos: boolean
 }
 
 export interface PedidoMedicoItem {
@@ -247,4 +272,19 @@ export const pendientesMedicosApi = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+
+  listarPendientesLio: (params?: {
+    vista?: 'mis_pendientes' | 'todos'
+    paciente_q?: string
+    limit?: number
+    offset?: number
+  }) => {
+    const sp = new URLSearchParams()
+    if (params?.vista) sp.set('vista', params.vista)
+    if (params?.paciente_q) sp.set('paciente_q', params.paciente_q)
+    if (params?.limit) sp.set('limit', String(params.limit))
+    if (params?.offset !== undefined) sp.set('offset', String(params.offset))
+    const qs = sp.toString()
+    return pmFetch<PendientesLioResponse>(`/lio${qs ? `?${qs}` : ''}`)
+  },
 }

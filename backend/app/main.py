@@ -167,6 +167,7 @@ from app.db import (
     _evaluar_discrepancia_comercial_clinica,
     _caso_requiere_lente,
     _hidratar_lio_metadata_turno,
+    resolve_effective_lio,
     crear_modelo_lio_item,
     eliminar_modelo_lio_item,
     resolver_sku_lio,
@@ -11219,6 +11220,21 @@ def obtener_quirofano_paciente_hce(
             key=lambda t: (str(t.get("fecha_cirugia") or ""), str(t.get("hora_inicio") or "")),
             reverse=True,
         )
+        for t in turnos:
+            as_rel = t.get("asesorias_quirurgicas") or {}
+            ck = as_rel.get("checklist_prequirurgico") if isinstance(as_rel.get("checklist_prequirurgico"), dict) else {}
+            ojo_t = str(t.get("ojo") or "OD").strip().upper()
+            nodo_t = ck.get(f"_lio_calculo_{ojo_t}") if ojo_t in ("OD", "OI") else None
+            resolved_t = resolve_effective_lio(nodo_t, fallback=t)
+            t.update(resolved_t["effective_lens"])
+            t["lio_calculado"] = resolved_t["lio_calculado"]
+            t["estado_lio"] = resolved_t["estado_lio"]
+            t["lio_calculado_por"] = resolved_t["lio_calculado_por"]
+            t["lio_calculado_at"] = resolved_t["lio_calculado_at"]
+            t["lio_formula"] = resolved_t["lio_formula"]
+            t["lio_target_refractivo"] = resolved_t["lio_target_refractivo"]
+            t["override_quirofano"] = resolved_t["override_quirofano"]
+
         asesoria_ids_con_turno = {str(t.get("asesoria_id")) for t in turnos if t.get("asesoria_id")}
         asesorias_sin_turno = [
             a for a in asesorias_raw
@@ -11228,6 +11244,28 @@ def obtener_quirofano_paciente_hce(
             key=lambda a: str(a.get("fecha_definitiva_cirugia") or a.get("created_at") or ""),
             reverse=True,
         )
+        for a in asesorias_sin_turno:
+            ck = a.get("checklist_prequirurgico") if isinstance(a.get("checklist_prequirurgico"), dict) else {}
+            ojo_a = str(a.get("ojo") or "OD").strip().upper()
+            ojos_a = ["OD", "OI"] if ojo_a == "AO" else ([ojo_a] if ojo_a in ("OD", "OI") else ["OD"])
+            resumen_ojos = {}
+            for oj in ojos_a:
+                res_oj = resolve_effective_lio(ck.get(f"_lio_calculo_{oj}"), fallback=a if ojo_a != "AO" else None)
+                resumen_ojos[oj] = {
+                    **res_oj["effective_lens"],
+                    "lio_calculado": res_oj["lio_calculado"],
+                    "estado_lio": res_oj["estado_lio"],
+                    "lio_calculado_por": res_oj["lio_calculado_por"],
+                    "lio_calculado_at": res_oj["lio_calculado_at"],
+                    "lio_formula": res_oj["lio_formula"],
+                    "lio_target_refractivo": res_oj["lio_target_refractivo"],
+                    "override_quirofano": res_oj["override_quirofano"],
+                }
+            a["lio_por_ojo"] = resumen_ojos
+            first_oj = resumen_ojos.get(ojos_a[0]) or {}
+            a["estado_lio"] = first_oj.get("estado_lio", "pendiente")
+            a["lio_calculado"] = all(v.get("lio_calculado") for v in resumen_ojos.values())
+            a["override_quirofano"] = first_oj.get("override_quirofano") or {"activo": False}
 
         cirugias_completadas = [
             {

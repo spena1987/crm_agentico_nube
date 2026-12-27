@@ -29,6 +29,7 @@ from app.services.pendientes_medicos_service import (
     crear_tipo_pedido,
     despachar_whatsapp_pedido,
     listar_pedidos,
+    listar_pendientes_lio,
     listar_tipos_pedido,
     obtener_auditoria_pedido,
     obtener_resumen_pendientes,
@@ -78,6 +79,25 @@ def _actor(request: Request, allowed):
 def get_resumen_api(request: Request, _: str = Depends(_perm_ver_o_firmas)):
     actor = _actor(request, [(MODULO_PENDIENTES, "ver"), (MODULO_PRESCRIPCIONES, "ver")])
     return obtener_resumen_pendientes(actor)
+
+
+@router.get("/lio")
+def listar_pendientes_lio_api(
+    request: Request,
+    vista: str = Query(default="mis_pendientes"),
+    paciente_q: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    _: str = Depends(_perm_ver_o_firmas),
+):
+    actor = _actor(request, [(MODULO_PENDIENTES, "ver"), (MODULO_PRESCRIPCIONES, "ver")])
+    return listar_pendientes_lio(
+        actor=actor,
+        vista=vista,
+        paciente_q=paciente_q,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/pedidos")

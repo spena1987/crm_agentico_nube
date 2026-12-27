@@ -15,6 +15,7 @@ import {
   Clock,
 } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
+import { buildCalculoLioUrl, formatDioptriaDisplay } from '@/lib/lioUtils'
 import {
   AsesoriaQuirofanoHce,
   CirugiaCompletadaHce,
@@ -92,7 +93,7 @@ export default function TabQuirofanoHCE({ paciente, onDataLoaded }: TabQuirofano
   }, [cargarDatos])
 
   const dniTrimmed = String(paciente?.dni || '').trim()
-  const lioUrl = dniTrimmed ? `/calculo-lio?busqueda=${encodeURIComponent(dniTrimmed)}` : null
+  const lioUrl = buildCalculoLioUrl({ busqueda: dniTrimmed || paciente?.nombre || '' })
 
   if (loading) {
     return (
@@ -199,6 +200,23 @@ export default function TabQuirofanoHCE({ paciente, onDataLoaded }: TabQuirofano
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#eef3f6]">
+                    {t.estado_lio && (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-1 rounded-md border flex items-center gap-1 ${
+                          t.estado_lio === 'sellado'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : t.estado_lio === 'borrador'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-rose-50 text-rose-700 border-rose-200'
+                        }`}
+                      >
+                        <Calculator className="w-3 h-3" />
+                        LIO {t.estado_lio === 'sellado' ? 'Sellado' : t.estado_lio === 'borrador' ? 'Borrador' : 'Pendiente'}
+                        {t.lente_tipo ? `: ${t.lente_tipo}` : ''}
+                        {t.lente_dioptria ? ` ${formatDioptriaDisplay(t.lente_dioptria)}` : ''}
+                      </span>
+                    )}
+
                     <span
                       className={`text-[10px] font-bold px-2 py-1 rounded-md border flex items-center gap-1 ${
                         consOk
@@ -236,18 +254,38 @@ export default function TabQuirofanoHCE({ paciente, onDataLoaded }: TabQuirofano
                       </a>
                     )}
 
-                    {lioUrl && (
-                      <a
-                        href={lioUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[11px] font-bold px-2 py-1 rounded-md border border-[#dde6ec] bg-white hover:bg-[#f7fafb] text-[#16323f] flex items-center gap-1 transition-colors ml-auto"
-                      >
-                        <Calculator className="w-3 h-3 text-[#0e7c86]" />
-                        Cálculo de LIO
-                      </a>
-                    )}
+                    <a
+                      href={buildCalculoLioUrl({
+                        busqueda: dniTrimmed || paciente?.nombre || '',
+                        turno_id: t.id,
+                        asesoria_id: t.asesoria_id,
+                        ojo: t.ojo,
+                      })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[11px] font-bold px-2 py-1 rounded-md border border-[#dde6ec] bg-white hover:bg-[#f7fafb] text-[#16323f] flex items-center gap-1 transition-colors ml-auto"
+                    >
+                      <Calculator className="w-3 h-3 text-[#0e7c86]" />
+                      Cálculo de LIO
+                    </a>
                   </div>
+
+                  {t.override_quirofano?.activo && (
+                    <div className="text-[10.5px] bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 text-amber-900 space-y-0.5">
+                      <div className="font-bold">Cambio Auditado desde Quirófano{t.override_quirofano.modificado_por ? ` · ${t.override_quirofano.modificado_por}` : ''}</div>
+                      <div>
+                        <span className="font-semibold">Cálculo original del médico (preservado):</span>{' '}
+                        {t.override_quirofano.calculo_medico_original?.modelo || '—'}{' '}
+                        {t.override_quirofano.calculo_medico_original?.dioptria ? formatDioptriaDisplay(t.override_quirofano.calculo_medico_original.dioptria) : ''}
+                      </div>
+                      <div>
+                        <span className="font-semibold">Modificado en quirófano:</span>{' '}
+                        {t.override_quirofano.lente_aplicado_quirofano?.modelo || '—'}{' '}
+                        {t.override_quirofano.lente_aplicado_quirofano?.dioptria ? formatDioptriaDisplay(t.override_quirofano.lente_aplicado_quirofano.dioptria) : ''}
+                        {t.override_quirofano.motivo ? ` — "${t.override_quirofano.motivo}"` : ''}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )
             })}
@@ -262,28 +300,75 @@ export default function TabQuirofanoHCE({ paciente, onDataLoaded }: TabQuirofano
             Asesorías Quirúrgicas sin Turno Asignado ({asesoriasSinTurno.length})
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-            {asesoriasSinTurno.map((a) => (
-              <div
-                key={a.id}
-                className="bg-white border border-dashed border-[#c7d5de] rounded-xl p-3 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-[#16323f] truncate">
-                    {a.practica_nombre || 'Asesoría quirúrgica'}
+            {asesoriasSinTurno.map((a) => {
+              const ojosResumen = a.lio_por_ojo ? Object.entries(a.lio_por_ojo) : []
+              const ojoParam = ojosResumen.length === 1 ? ojosResumen[0][0] : (a.ojo === 'OD' || a.ojo === 'OI' ? a.ojo : undefined)
+              return (
+                <div
+                  key={a.id}
+                  className="bg-white border border-dashed border-[#c7d5de] rounded-xl p-3 flex flex-col gap-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-[#16323f] truncate">
+                        {a.practica_nombre || 'Asesoría quirúrgica'}
+                      </div>
+                      <div className="text-[11px] text-[#728a99] flex items-center gap-2 flex-wrap">
+                        {a.ojo && <span>Ojo: {a.ojo}</span>}
+                        {a.cirujano_nombre && <span>Cirujano: {a.cirujano_nombre}</span>}
+                        {a.fecha_definitiva_cirugia && <span>Fecha est.: {formatFechaAr(a.fecha_definitiva_cirugia)}</span>}
+                      </div>
+                    </div>
+                    {a.estado && (
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border bg-amber-50 text-amber-800 border-amber-200 whitespace-nowrap">
+                        {a.estado.replace(/_/g, ' ')}
+                      </span>
+                    )}
                   </div>
-                  <div className="text-[11px] text-[#728a99] flex items-center gap-2 flex-wrap">
-                    {a.ojo && <span>Ojo: {a.ojo}</span>}
-                    {a.cirujano_nombre && <span>Cirujano: {a.cirujano_nombre}</span>}
-                    {a.fecha_definitiva_cirugia && <span>Fecha est.: {formatFechaAr(a.fecha_definitiva_cirugia)}</span>}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-[#eef3f6]">
+                    {ojosResumen.length > 0 ? (
+                      ojosResumen.map(([oj, info]) => (
+                        <a
+                          key={oj}
+                          href={buildCalculoLioUrl({
+                            busqueda: dniTrimmed || paciente?.nombre || '',
+                            asesoria_id: a.id,
+                            ojo: oj,
+                          })}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={`text-[10px] font-bold px-2 py-1 rounded-md border flex items-center gap-1 transition-colors ${
+                            info.estado_lio === 'sellado'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                              : info.estado_lio === 'borrador'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                              : 'bg-white text-[#16323f] border-[#dde6ec] hover:bg-[#f7fafb]'
+                          }`}
+                        >
+                          <Calculator className="w-3 h-3 text-[#0e7c86]" />
+                          {oj}: {info.estado_lio === 'sellado' ? 'Sellado' : info.estado_lio === 'borrador' ? 'Borrador' : 'Calcular LIO'}
+                          {info.lente_dioptria ? ` (${formatDioptriaDisplay(info.lente_dioptria)})` : ''}
+                        </a>
+                      ))
+                    ) : (
+                      <a
+                        href={buildCalculoLioUrl({
+                          busqueda: dniTrimmed || paciente?.nombre || '',
+                          asesoria_id: a.id,
+                          ojo: ojoParam,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] font-bold px-2 py-1 rounded-md border border-[#dde6ec] bg-white hover:bg-[#f7fafb] text-[#16323f] flex items-center gap-1 transition-colors ml-auto"
+                      >
+                        <Calculator className="w-3 h-3 text-[#0e7c86]" />
+                        Cálculo de LIO
+                      </a>
+                    )}
                   </div>
                 </div>
-                {a.estado && (
-                  <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border bg-amber-50 text-amber-800 border-amber-200 whitespace-nowrap">
-                    {a.estado.replace(/_/g, ' ')}
-                  </span>
-                )}
-              </div>
-            ))}
+              )
+            })}
           </div>
         </div>
       )}
