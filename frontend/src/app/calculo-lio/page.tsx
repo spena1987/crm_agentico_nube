@@ -63,6 +63,7 @@ interface OpcionLio {
   es_torico: boolean
   torico_valor: number | null
   torico_eje: number | null
+  lente_incision_grados?: number | string | null
   target_refractivo: string
   formula?: string
   observaciones: string
@@ -1605,6 +1606,56 @@ export default function CalculoLioPage() {
                           </div>
                         </div>
 
+                        {/* Incisión Quirúrgica (°) */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-[var(--border)]">
+                          <div className="flex items-center gap-2">
+                            <Compass size={13} className="text-cyan-600 dark:text-cyan-400 shrink-0" />
+                            <label className="text-[11px] font-bold text-[var(--secondary)]">
+                              Incisión (°) <span className="font-normal opacity-75">0° - 360°</span>
+                            </label>
+                          </div>
+                          {deshabilitado ? (
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-mono font-bold text-[var(--foreground)]">
+                              {op.lente_incision_grados !== undefined && op.lente_incision_grados !== null && String(op.lente_incision_grados).trim() !== ''
+                                ? `${op.lente_incision_grados}°`
+                                : 'Sin especificar'}
+                            </span>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="number"
+                                min="0"
+                                max="360"
+                                step="1"
+                                value={op.lente_incision_grados ?? ''}
+                                onChange={(e) =>
+                                  actualizarOpcionLio(
+                                    op.id,
+                                    'lente_incision_grados',
+                                    e.target.value === '' ? null : parseInt(e.target.value, 10)
+                                  )
+                                }
+                                placeholder="Ej: 120°"
+                                className="w-24 px-2.5 py-1.5 bg-white dark:bg-slate-900 rounded-lg border border-[var(--border)] text-xs font-mono font-bold text-center text-cyan-600 dark:text-cyan-400 outline-none focus:border-cyan-500"
+                              />
+                              {[90, 120, 135, 180].map((deg) => (
+                                <button
+                                  key={deg}
+                                  type="button"
+                                  onClick={() => actualizarOpcionLio(op.id, 'lente_incision_grados', deg)}
+                                  className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border transition ${
+                                    Number(op.lente_incision_grados) === deg
+                                      ? 'bg-cyan-600 text-white border-cyan-600'
+                                      : 'bg-white dark:bg-slate-800 text-[var(--secondary)] border-[var(--border)] hover:border-cyan-500'
+                                  }`}
+                                >
+                                  {deg}°
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
                         {/* CHECKBOX EXPLÍCITO: ¿ES LENTE TÓRICO? */}
                         <div className="p-3 rounded-2xl bg-indigo-50/40 dark:bg-indigo-950/20 border border-indigo-200/80 dark:border-indigo-800/50 space-y-3">
                           <div className="flex items-center justify-between">
@@ -1638,7 +1689,7 @@ export default function CalculoLioPage() {
                                 </label>
                                 {deshabilitado ? (
                                   <div className="px-3 py-2 bg-white dark:bg-slate-900 rounded-xl text-xs font-bold text-indigo-900 dark:text-indigo-200 border border-indigo-200">
-                                    T{op.torico_valor} ({TORICOS_OPCIONES.find((t) => t.valor === op.torico_valor)?.label || 'Cilindro'})
+                                    {TORICOS_OPCIONES.find((t) => t.valor === op.torico_valor)?.label || `T${op.torico_valor || ''}`}
                                   </div>
                                 ) : (
                                   <select

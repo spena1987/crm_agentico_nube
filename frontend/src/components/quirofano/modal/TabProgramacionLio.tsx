@@ -626,7 +626,11 @@ export default function TabProgramacionLio({
                               lente_dioptria: normalizeDioptriaInput(op.dioptria),
                               es_torico: Boolean(op.es_torico),
                               lente_torico_valor: op.torico_valor || 0,
-                              lente_torico_eje: op.torico_eje || 90
+                              lente_torico_eje: op.torico_eje || 90,
+                              lente_incision_grados:
+                                op.lente_incision_grados !== undefined && op.lente_incision_grados !== null
+                                  ? op.lente_incision_grados
+                                  : prev.lente_incision_grados
                             }))
                           }}
                           className={`w-full py-2 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${

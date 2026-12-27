@@ -10318,6 +10318,7 @@ class OpcionLioItemPayload(BaseModel):
     es_torico: Optional[bool] = False
     torico_valor: Optional[Union[str, int, float]] = None
     torico_eje: Optional[Union[str, int, float]] = None
+    lente_incision_grados: Optional[Union[str, int, float]] = None
     target_refractivo: Optional[str] = None
     formula: Optional[str] = None
     observaciones: Optional[str] = None
@@ -10433,11 +10434,21 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
             diop_norm = validar_y_normalizar_dioptria(op.dioptria, opcional=es_no_biometrico)
             t_val = normalizar_torico_valor(op.torico_valor) if op.es_torico else None
             t_eje = normalizar_torico_eje(op.torico_eje) if op.es_torico else None
+            inc_raw = getattr(op, "lente_incision_grados", None)
+            inc_norm = None
+            if inc_raw not in (None, ""):
+                try:
+                    inc_num = int(round(float(str(inc_raw).replace("°", "").strip())))
+                    if 0 <= inc_num <= 360:
+                        inc_norm = inc_num
+                except Exception:
+                    inc_norm = None
 
             op_item = op.model_dump() if hasattr(op, "model_dump") else op.dict()
             op_item["dioptria"] = diop_norm
             op_item["torico_valor"] = t_val
             op_item["torico_eje"] = t_eje
+            op_item["lente_incision_grados"] = inc_norm
             opciones_dict.append(op_item)
 
         modelo_ppal = None
@@ -10445,6 +10456,7 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
         es_torico_ppal = False
         torico_valor_ppal = None
         torico_eje_ppal = None
+        incision_ppal = None
 
         # Determinar valores principales del primer lente / plan A
         ppal = next((op for op in opciones_dict if op.get("tipo_opcion") == "principal"), opciones_dict[0])
@@ -10453,6 +10465,7 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
         es_torico_ppal = bool(ppal.get("es_torico"))
         torico_valor_ppal = ppal.get("torico_valor")
         torico_eje_ppal = ppal.get("torico_eje")
+        incision_ppal = ppal.get("lente_incision_grados")
 
         es_confirmado = bool(payload.confirmar)
         lios_cache = obtener_lios_comerciales()
@@ -10545,6 +10558,8 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
                     t_upd["lente_torico_valor"] = torico_valor_ppal
                 if torico_eje_ppal is not None:
                     t_upd["lente_torico_eje"] = torico_eje_ppal
+                if incision_ppal is not None:
+                    t_upd["lente_incision_grados"] = incision_ppal
             return t_upd
 
         # 1. Si hay turno_id, actualizar turnos_quirofano (sin pisar un override activo de Quirófano)

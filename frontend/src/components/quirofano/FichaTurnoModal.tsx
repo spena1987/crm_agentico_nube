@@ -399,6 +399,10 @@ export default function FichaTurnoModal({
             : caso.lio_propuesto?.condicion_toricidad === 'torico',
         lente_torico_valor: caso.lente_torico_valor !== undefined && caso.lente_torico_valor !== null ? caso.lente_torico_valor : prev.lente_torico_valor,
         lente_torico_eje: caso.lente_torico_eje !== undefined && caso.lente_torico_eje !== null ? caso.lente_torico_eje : prev.lente_torico_eje,
+        lente_incision_grados:
+          caso.lente_incision_grados !== undefined && caso.lente_incision_grados !== null
+            ? caso.lente_incision_grados
+            : (caso.lio_calculo_opciones?.[0]?.lente_incision_grados ?? prev.lente_incision_grados),
         lio_calculado: Boolean(caso.lio_calculado),
         lio_calculado_por: caso.lio_calculado_por || '',
         lio_calculo_opciones: caso.lio_calculo_opciones || [],
@@ -2065,6 +2069,13 @@ export default function FichaTurnoModal({
                                     Tórico T{formData.lente_torico_valor} @ {formData.lente_torico_eje}°
                                   </span>
                                 )}
+                                {formData.lente_incision_grados !== undefined &&
+                                  formData.lente_incision_grados !== null &&
+                                  String(formData.lente_incision_grados).trim() !== '' && (
+                                    <span className="text-[var(--secondary)] text-[11px] ml-1">
+                                      • Incisión: {formData.lente_incision_grados}°
+                                    </span>
+                                  )}
                                 {formData.lio_target_refractivo && (
                                   <span className="text-[var(--secondary)] text-[11px] ml-1">
                                     • Target: {formData.lio_target_refractivo}
