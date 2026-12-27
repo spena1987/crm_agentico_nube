@@ -180,32 +180,16 @@ def generar_pdf_indicacion_medica(
     hora_emision = datos_emision.get("hora") or datetime.now().strftime("%H:%M")
     geclisa_im_id = datos_emision.get("geclisa_im_id")
 
-    # Tamaño de página y dimensiones según el lienzo
+    # Tamaño de página y dimensiones según el lienzo (vía capa compartida)
     tamano_hoja = str(cfg.get("tamano_hoja", "media_a4_horizontal")).lower()
-    if "media" in tamano_hoja or "a5" in tamano_hoja or "horizontal" in tamano_hoja:
-        # Media hoja A4 Horizontal: 21.0 cm x 14.85 cm
-        page_size = (595.2756, 420.9449)
-        margin_left = 24
-        margin_right = 24
-        margin_top = 12
-        margin_bottom = 26  # Espacio reservado para pie de página fijo
-        is_compact = True
-    elif "a4" in tamano_hoja:
-        page_size = A4
-        margin_left = 34
-        margin_right = 34
-        margin_top = 24
-        margin_bottom = 36  # Espacio reservado para pie de página fijo
-        is_compact = False
-    else:  # letter
-        page_size = letter
-        margin_left = 34
-        margin_right = 34
-        margin_top = 24
-        margin_bottom = 36  # Espacio reservado para pie de página fijo
-        is_compact = False
-
-    content_width = page_size[0] - (margin_left + margin_right)
+    geom = resolve_page_geometry(tamano_hoja)
+    page_size = geom["page_size"]
+    margin_left = geom["margin_left"]
+    margin_right = geom["margin_right"]
+    margin_top = geom["margin_top"]
+    margin_bottom = geom["margin_bottom"]
+    content_width = geom["content_width"]
+    is_compact = geom["is_compact"]
 
     # Estilos tipográficos
     styles = getSampleStyleSheet()
@@ -477,66 +461,17 @@ def generar_pdf_indicacion_medica(
 
         # 1. ENCABEZADO INSTITUCIONAL
         col_w_header = [110 if is_compact else 130, content_width - (110 if is_compact else 130)]
-        item_geclisa_id = item_ind.get("geclisa_im_id") or geclisa_im_id
-        header_right = [
-            Paragraph(titulo_doc, title_style),
-            Paragraph(f"<b>{nombre_institucion}</b> • {subtitulo_institucion}", subtitle_style),
-            Paragraph(f"Fecha: {fecha_emision} • Hora: {hora_emision} hs" + (f" • Ref Geclisa: #{item_geclisa_id}" if item_geclisa_id else ""), subtitle_style)
-        ]
-
-        header_left = []
-        if logo_path and os.path.exists(logo_path):
-            try:
-                img_w = 95 if is_compact else 115
-                img_h = 30 if is_compact else 40
-                header_left.append(RLImage(logo_path, width=img_w, height=img_h))
-            except Exception:
-                header_left.append(Paragraph(f"<b>{nombre_institucion}</b>", title_style))
-        else:
-            header_left.append(Paragraph(f"<b>{nombre_institucion}</b>", title_style))
-
-        header_table = Table([[header_left, header_right]], colWidths=col_w_header)
-        header_table.setStyle(TableStyle([
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 1 if is_compact else 4),
-        ]))
-        story.append(header_table)
-        story.append(HRFlowable(width="100%", thickness=1.0, color=c_primario, spaceBefore=2 if is_compact else 4, spaceAfter=4 if is_compact else 8))
-
-        # 2. TARJETA OFICIAL DEL PACIENTE (Ficha demográfica completa)
-        col_w_card = [65, (content_width - 140) / 2, 75, (content_width - 140) / 2]
-        card_data = [
-            [
-                Paragraph("<b>Paciente:</b>", body_style),
-                Paragraph(paciente_nombre, body_bold),
-                Paragraph("<b>DNI:</b>", body_style),
-                Paragraph(paciente_dni, body_bold),
-            ],
-            [
-                Paragraph("<b>Cobertura:</b>", body_style),
-                Paragraph(paciente_cobertura_display, body_style),
-                Paragraph("<b>N° Afiliado:</b>", body_style),
-                Paragraph(paciente_afiliado, body_style),
-            ],
-            [
-                Paragraph("<b>Domicilio:</b>", body_style),
-                Paragraph(paciente_domicilio, body_style),
-                Paragraph("", body_style),
-                Paragraph("", body_style),
-            ]
-        ]
-        card_table = Table(card_data, colWidths=col_w_card)
-        card_table.setStyle(TableStyle([
-            ('SPAN', (1, 2), (3, 2)),
-            ('BACKGROUND', (0,0), (-1,-1), c_fondo_card),
-            ('BOX', (0,0), (-1,-1), 0.75, c_borde_card),
-            ('INNERGRID', (0,0), (-1,-1), 0.5, c_borde_card),
-            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-            ('TOPPADDING', (0,0), (-1,-1), 1.5 if is_compact else 4),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 1.5 if is_compact else 4),
-            ('LEFTPADDING', (0,0), (-1,-1), 4),
-            ('RIGHTPADDING', (0,0), (-1,-1), 4),
-        ]))
+        # 1. TARJETA UNIFICADA DEL PACIENTE (vía capa compartida `clinical_pdf_chrome.py`)
+        pac_for_card = {
+            "nombre": paciente_nombre,
+            "dni": paciente_dni,
+            "nro_hc": datos_emision.get("paciente_nro_hc") or datos_emision.get("nro_hc") or "",
+            "geclisa_ficha_id": datos_emision.get("geclisa_ficha_id"),
+            "obra_social": paciente_os,
+            "plan_cobertura": paciente_plan or "—",
+            "nro_afiliado": paciente_afiliado,
+        }
+        card_table, _hc_num = build_patient_card(pac_for_card, content_width, {"lbl": body_bold, "val": body_style})
         story.append(card_table)
         story.append(Spacer(1, 3 if es_alta_densidad else (5 if is_compact else 8)))
 
@@ -692,55 +627,34 @@ def generar_pdf_indicacion_medica(
         render_pagina_indicacion(item_ind, es_ultima=(i == total_ind - 1), page_idx=i+1)
 
     # Pie de página fijo al final de cada hoja (Pinned Footer)
-    def draw_page_footer(canvas, doc_obj):
-        canvas.saveState()
-        p_num = canvas._pageNumber
-        cur_geclisa_id = geclisa_im_id
-        if 1 <= p_num <= len(lista_indicaciones):
-            cur_geclisa_id = lista_indicaciones[p_num - 1].get("geclisa_im_id") or geclisa_im_id
-
-        # Línea divisoria horizontal
-        y_line = 20 if is_compact else 28
-        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
-        canvas.setLineWidth(0.6)
-        canvas.line(margin_left, y_line, page_size[0] - margin_right, y_line)
-
-        # Texto legal institucional configurable
-        canvas.setFont('Helvetica', 6.6 if is_compact else 7.5)
-        canvas.setFillColor(colors.HexColor("#64748B"))
-        y_legal = 12 if is_compact else 18
-        txt_legal = pie_pagina_custom or "Documento médico oficial emitido electrónicamente por Centro Visión."
-        canvas.drawString(margin_left, y_legal, txt_legal[:140])
-
-        # Trazabilidad clínica y Geclisa
-        y_sub = 5 if is_compact else 9
-        canvas.setFont('Helvetica-Bold' if cur_geclisa_id else 'Helvetica', 6.3 if is_compact else 7.2)
-        canvas.setFillColor(colors.HexColor("#475569"))
+    # Encabezado y pie compartidos vía `clinical_pdf_chrome.py` + `NumberedCanvas`
+    def _on_page_ind(canvas_obj, doc_obj):
+        p_num = canvas_obj._pageNumber
+        cur_item = lista_indicaciones[p_num - 1] if 1 <= p_num <= len(lista_indicaciones) else {}
+        cur_geclisa_id = cur_item.get("geclisa_im_id") or geclisa_im_id
+        cur_titulo = str(cur_item.get("titulo") or datos_emision.get("titulo_documento") or cfg.get("titulo_documento") or "ORDEN MÉDICA").strip()
         geclisa_txt = f" • Ref Geclisa: #{cur_geclisa_id}" if cur_geclisa_id else ""
         estado_validacion = "Registro interno sin validación electrónica" if es_fallback_local else "Validado clínicamente"
-        trazabilidad = f"ID Emisión: {emision_id[:8]}{geclisa_txt} • {estado_validacion} • Centro Visión"
-        canvas.drawString(margin_left, y_sub, trazabilidad)
+        meta_page = {
+            "titulo_documento": cur_titulo,
+            "fecha": fecha_emision,
+            "hc_num": str(datos_emision.get("paciente_nro_hc") or datos_emision.get("nro_hc") or ""),
+            "ref_geclisa": str(cur_geclisa_id) if cur_geclisa_id else "",
+            "pie_pagina": pie_pagina_custom or "Documento médico oficial emitido electrónicamente por Centro Visión.",
+            "footer_extra": f"ID Emisión: {emision_id[:8]}{geclisa_txt} • {estado_validacion}",
+        }
+        draw_clinical_chrome(canvas_obj, doc_obj, cfg, meta_page, es_borrador=es_borrador)
 
-        # Marca de agua diagonal para borradores
-        if es_borrador:
-            canvas.saveState()
-            canvas.translate(page_size[0] / 2.0, page_size[1] / 2.0)
-            canvas.rotate(28)
-            canvas.setFillColor(colors.Color(0.75, 0.12, 0.12, alpha=0.14))
-            canvas.setFont("Helvetica-Bold", 24 if is_compact else 30)
-            canvas.drawCentredString(0, 0, "BORRADOR — PENDIENTE FIRMA MÉDICA")
-            canvas.restoreState()
+    def _canvas_maker_ind(*args, **kwargs):
+        return NumberedCanvas(
+            *args,
+            show_page_numbers=(len(lista_indicaciones) > 1),
+            margin_right=margin_right,
+            footer_y=10 if is_compact else 13,
+            **kwargs,
+        )
 
-        # Número de página a la derecha si es multi-página
-        if len(lista_indicaciones) > 1:
-            canvas.setFont('Helvetica', 6.6 if is_compact else 7.5)
-            canvas.setFillColor(colors.HexColor("#64748B"))
-            canvas.drawRightString(page_size[0] - margin_right, y_sub, f"Hoja {p_num} de {len(lista_indicaciones)}")
-
-        canvas.restoreState()
-
-    # Compilar PDF con pie de página fijo
-    doc.build(story, onFirstPage=draw_page_footer, onLaterPages=draw_page_footer)
+    doc.build(story, onFirstPage=_on_page_ind, onLaterPages=_on_page_ind, canvasmaker=_canvas_maker_ind)
     pdf_bytes = buffer.getvalue()
     buffer.close()
 
@@ -786,7 +700,9 @@ def generar_pdf_pedidos_estudios_a5(
     paciente: Dict[str, Any],
     pedidos: List[Dict[str, Any]],
     profesional: Optional[Dict[str, Any]] = None,
+    link_electronico: Optional[str] = None,
     es_fallback_local: bool = False,
+    fallback_motivo: Optional[str] = None,
     es_borrador: bool = False,
     strict_signature: bool = False,
     config_diseno: Optional[Dict[str, Any]] = None,
@@ -892,7 +808,18 @@ def generar_pdf_pedidos_estudios_a5(
             ("LINEBELOW", (0, 0), (-1, -2), 0.3, colors.HexColor("#E2E8F0")),
         ]))
         story.append(body_table)
-        story.append(Spacer(1, 10 if is_compact else 18))
+        link_clean = (link_electronico or "").strip()
+        if link_clean and not es_fallback_local and not es_borrador:
+            story.append(build_compliance_zone([link_clean], content_width))
+        elif es_fallback_local:
+            story.append(
+                build_contingency_banner(
+                    fallback_motivo,
+                    content_width,
+                    require_wet_signature=False,
+                )
+            )
+        story.append(Spacer(1, 6 if is_compact else 12))
         story.append(
             build_signature_block(
                 prof_sig,
@@ -1336,6 +1263,7 @@ def generar_pdf_receta_medicamentos_portada(
     strict_signature: bool = False,
     config_diseno: Optional[Dict[str, Any]] = None,
     fecha: Optional[str] = None,
+    diagnostico: Optional[str] = None,
 ) -> bytes:
     """
     Genera la portada (página 1) en Lienzo Maestro para recetas de medicamentos QBI2
@@ -1404,45 +1332,69 @@ def generar_pdf_receta_medicamentos_portada(
     story.append(HRFlowable(width="100%", thickness=0.7, color=colors.HexColor("#CBD5E1"), spaceAfter=6))
 
     meds = medicamentos or []
+    es_densa = len(meds) >= 3
+    m_lbl_style = ParagraphStyle(
+        "RxMedTblLbl", parent=lbl_style, fontSize=7.0 if es_densa else 7.6, leading=8.8 if es_densa else 9.8
+    )
+    m_val_style = ParagraphStyle(
+        "RxMedTblVal", parent=val_style, fontSize=7.0 if es_densa else 7.6, leading=8.8 if es_densa else 9.8
+    )
     med_rows: List[List[Any]] = [
         [
-            Paragraph("<b>Medicamento / Droga</b>", lbl_style),
-            Paragraph("<b>Dosis</b>", lbl_style),
-            Paragraph("<b>Frecuencia</b>", lbl_style),
-            Paragraph("<b>Duración</b>", lbl_style),
-            Paragraph("<b>Indicaciones</b>", lbl_style),
+            Paragraph("<b>Droga / Presentación (Ley 25.649)</b>", m_lbl_style),
+            Paragraph("<b>Cant.</b>", m_lbl_style),
+            Paragraph("<b>Dosis</b>", m_lbl_style),
+            Paragraph("<b>Frecuencia</b>", m_lbl_style),
+            Paragraph("<b>Duración</b>", m_lbl_style),
         ]
     ]
     if meds:
         for m in meds:
             if not isinstance(m, dict):
                 continue
-            droga = str(m.get("droga") or m.get("nombre") or m.get("farmaco") or m.get("monodroga") or "—").strip()
-            dosis = str(m.get("dosis") or m.get("cantidad") or "—").strip()
+            generico = str(
+                m.get("generico") or m.get("droga") or m.get("nombre") or m.get("farmaco") or m.get("monodroga") or "—"
+            ).strip()
+            presentacion = str(m.get("presentacion") or "").strip()
+            sugerencia = str(m.get("sugerencia") or "").strip()
+            cant = str(m.get("cant") or m.get("cantidad") or "1").strip()
+            dosis = str(m.get("dosis") or "—").strip()
             freq = str(m.get("frecuencia") or m.get("cada") or "—").strip()
-            dur = str(m.get("duracion") or "—").strip()
-            obs = str(m.get("instrucciones") or m.get("observaciones") or "").strip()
+            dur = str(m.get("madDescripcion") or m.get("duracion") or "—").strip()
+            obs = str(m.get("observaciones") or m.get("instrucciones") or "").strip()
+            if len(obs) > 140:
+                obs = obs[:137] + "..."
+
+            col1_parts = [f"<b>{_xml_escape(generico)}</b>"]
+            if presentacion:
+                col1_parts.append(f"<br/>{_xml_escape(presentacion)}")
+            if sugerencia:
+                col1_parts.append(f"<br/><i>Marca sugerida: {_xml_escape(sugerencia)}</i>")
+            if obs:
+                col1_parts.append(f"<br/><font color='#475569'>Obs.: {_xml_escape(obs)}</font>")
+
             med_rows.append([
-                Paragraph(f"<b>{_xml_escape(droga)}</b>", val_style),
-                Paragraph(_xml_escape(dosis), val_style),
-                Paragraph(_xml_escape(freq), val_style),
-                Paragraph(_xml_escape(dur), val_style),
-                Paragraph(_xml_escape(obs), val_style),
+                Paragraph("".join(col1_parts), m_val_style),
+                Paragraph(_xml_escape(cant), m_val_style),
+                Paragraph(_xml_escape(dosis), m_val_style),
+                Paragraph(_xml_escape(freq), m_val_style),
+                Paragraph(_xml_escape(dur), m_val_style),
             ])
     else:
         med_rows.append([
-            Paragraph("Ver detalle en las páginas oficiales adjuntas de QBI2.", val_style),
+            Paragraph("Ver detalle en las páginas oficiales adjuntas de QBI2.", m_val_style),
             "", "", "", "",
         ])
 
     med_tbl = Table(
         med_rows,
+        repeatRows=1,
         colWidths=[
-            content_width * 0.30,
-            content_width * 0.14,
+            content_width * 0.42,
+            content_width * 0.08,
             content_width * 0.16,
-            content_width * 0.14,
-            content_width * 0.26,
+            content_width * 0.18,
+            content_width * 0.16,
         ],
     )
     med_tbl.setStyle(TableStyle([
@@ -1453,10 +1405,28 @@ def generar_pdf_receta_medicamentos_portada(
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LEFTPADDING", (0, 0), (-1, -1), 4),
         ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ("TOPPADDING", (0, 0), (-1, -1), 3.5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+        ("TOPPADDING", (0, 0), (-1, -1), 2.5 if es_densa else 3.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5 if es_densa else 3.5),
     ]))
     story.append(med_tbl)
+
+    dx_clean = str(diagnostico or "").strip()
+    if dx_clean:
+        story.append(Spacer(1, 5))
+        dx_tbl = Table(
+            [[Paragraph("<b>Diagnóstico:</b>", lbl_style), Paragraph(_xml_escape(dx_clean), val_style)]],
+            colWidths=[content_width * 0.20, content_width * 0.80],
+        )
+        dx_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+            ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#CBD5E1")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        story.append(dx_tbl)
 
     if es_portada_combinada:
         story.append(Spacer(1, 5))

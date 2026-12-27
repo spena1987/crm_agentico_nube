@@ -692,7 +692,7 @@ class HistoriaOftalmoService:
                         nombre = f"{nombre} ({t_nom})"
             info["nombre"] = nombre
 
-            # Resolver firma_url propia del prestador (sin herencia silenciosa de medico_titular_id)
+            # Resolver prestador prioritariamente (evita imprimir username `smauro` en lugar de `MAURO, SUSANA`)
             try:
                 p_res = (
                     supabase.table("prestadores")
@@ -704,10 +704,12 @@ class HistoriaOftalmoService:
                 if p_res.data:
                     pr = p_res.data[0]
                     info["firma_url"] = str(pr.get("firma_url") or "").strip()
-                    if not info["matricula"] and pr.get("matricula"):
-                        info["matricula"] = pr.get("matricula") or ""
-                    if not info["nombre"] and pr.get("nombre_apellido"):
-                        info["nombre"] = str(pr.get("nombre_apellido") or "").strip()
+                    if pr.get("matricula"):
+                        info["matricula"] = pr.get("matricula") or info["matricula"]
+                    if pr.get("nombre_apellido"):
+                        pr_nom = str(pr.get("nombre_apellido") or "").strip()
+                        if pr_nom:
+                            info["nombre"] = pr_nom
             except Exception as p_err:
                 logger.debug(f"No se pudo resolver prestador/firma_url para {user_id}: {p_err}")
         except Exception as err:

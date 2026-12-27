@@ -638,3 +638,173 @@ def test_track_b_endpoints_rbac_idor_audit_and_no_store():
         assert resp.body.startswith(b"%PDF")
         mock_audit.assert_called_once()
         assert mock_audit.call_args.kwargs["accion"] == "EXPORTAR_HC_PDF"
+
+
+# ---------------------------------------------------------------------------
+# Post-PR #8 Fixes — Firma 2x, portada medicamentos, pedido_estudios QBI2 pimId=55
+# ---------------------------------------------------------------------------
+
+def test_signature_block_doubles_size_without_overflow():
+    import base64
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (300, 100), (0, 0, 0, 0)).save(buf, format="PNG")
+    raw_png = buf.getvalue()
+
+    with patch.object(chrome, "fetch_signature_image_bytes", return_value=raw_png):
+        kt = chrome.build_signature_block(
+            {"nombre": "MAURO, SUSANA", "matricula": "7330", "firma_url": "https://demo.supabase.co/storage/v1/object/public/firmas/s.png"},
+            content_width=551.28,  # media_a4_horizontal
+        )
+        outer_tbl = kt._content[1]
+        sig_inner_tbl = outer_tbl._cellvalues[0][1]
+        sig_w = sig_inner_tbl._colWidths[0]
+        rl_img = sig_inner_tbl._cellvalues[0][0]
+        assert pytest.approx(rl_img.drawWidth, 0.1) == 204.0  # 300x100 proportional inside 220x68
+        assert rl_img.drawHeight == 68
+        assert sig_w >= 228  # 220 + 8pt horizontal padding (no clipping)
+
+
+def test_combined_qbi2_pdf_reads_detalle_medicamentos_json_and_diagnostico_and_plan():
+    physician = PhysicianContext(
+        usuario_perfil_id="u-1",
+        nombre_completo="MAURO, SUSANA",
+        rol_codigo="medico",
+        prestador_id="p-1",
+        geclisa_pre_id=10,
+        geclisa_username="smauro",
+        id_refeps="REF1",
+        sexo="F",
+        esp_id_default=37,
+        matricula="7330",
+        firma_url="",
+    )
+    row = {
+        "id": "11111111-1111-1111-1111-111111111111",
+        "tipo": "receta",
+        "estado": "borrador_pendiente",
+        "version": 1,
+        "paciente_id": "22222222-2222-2222-2222-222222222222",
+        "diagnostico": "Conjuntivitis bacteriana aguda",
+        "detalle_medicamentos_json": [
+            {
+                "nroreg": 31683,
+                "generico": "gatifloxacina - 0.3% sol.oft.x 5 ml",
+                "presentacion": "frasco gotero x 5 ml",
+                "sugerencia": "GATIMICIN",
+                "cant": 1,
+                "dosis": "1 gota",
+                "frecuencia": "Cada 6 hs",
+                "madDescripcion": "7 días",
+                "observaciones": "Agitar antes de aplicar",
+            }
+        ],
+    }
+    qbi2_a4 = _make_dummy_pdf(595.28, 841.89, "QBI2 OFFICIAL BARCODE PAGE")
+    db_state = dict(row)
+    mock_sb = MagicMock()
+
+    def _update_side_effect(payload):
+        db_state.update(payload)
+        m = MagicMock()
+        m.eq.return_value.execute.return_value = MagicMock(data=[dict(db_state)])
+        return m
+
+    mock_sb.table.return_value.update.side_effect = _update_side_effect
+    mock_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(
+        data=[{"nombre": "PEÑA, JUAN", "dni": "33516799", "obra_social": "SWISS MEDICAL", "plan_cobertura": "OBLIGATORIO", "nro_hc": "421256"}]
+    )
+
+    uploaded = {}
+    with patch.object(ps, "supabase", mock_sb), patch.object(
+        ps.geclisa_client, "obtener_links_receta", return_value=["https://prescriptions.qbitos.com/rx1"]
+    ), patch.object(
+        ps.geclisa_client, "obtener_pdf_receta", return_value=qbi2_a4
+    ), patch.object(
+        ps, "_upload_pdf_to_storage", side_effect=lambda _pid, b, **_kw: uploaded.setdefault("bytes", b) and "r.pdf"
+    ), patch("app.services.indicaciones_pdf_service.load_settings", return_value={}):
+        ps._completar_estado_y_artefactos_receta(row, 500, physician, "tok")
+
+    cover_text = PdfReader(io.BytesIO(uploaded["bytes"])).pages[0].extract_text()
+    assert "Ver detalle en las páginas oficiales" not in cover_text
+    assert "gatifloxacina" in cover_text
+    assert "GATIMICIN" in cover_text
+    assert "1 gota" in cover_text
+    assert "Cada 6 hs" in cover_text
+    assert "7 días" in cover_text
+    assert "Conjuntivitis bacteriana aguda" in cover_text
+    assert "OBLIGATORIO" in cover_text
+
+
+def test_pedido_estudios_auto_assigns_pim_id_55_and_renders_qr_every_page():
+    from app.services.indicaciones_pdf_service import generar_pdf_pedidos_estudios_a5
+
+    mock_sb = MagicMock()
+    mock_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = MagicMock(data=[])
+    mock_sb.table.return_value.insert.side_effect = lambda row: MagicMock(
+        execute=lambda: MagicMock(data=[{"id": "99999999-9999-9999-9999-999999999999", **row}])
+    )
+
+    with patch.object(ps, "supabase", mock_sb), patch.object(
+        ps, "_resolver_paciente_y_cobertura", return_value={"paciente": {"obra_social": "OSDE"}, "selected_plan": {}, "ficha_id": 123}
+    ), patch.object(ps, "_proyectar_estado_quirurgico"):
+        res = ps.crear_borrador(
+            {
+                "tipo": "pedido_estudios",
+                "origen": "historia_clinica",
+                "paciente_id": "22222222-2222-2222-2222-222222222222",
+                "prestador_asignado_id": "33333333-3333-3333-3333-333333333333",
+                "idempotency_key": "cccccccc-1111-1111-1111-111111111111",
+                "datos_estudios_json": {"pedidos": [{"estudio_nombre": "OCT", "ojo": "AO"}]},
+            },
+            creador_id="44444444-4444-4444-4444-444444444444",
+        )
+        assert res["geclisa_pim_id"] == 55
+
+    with patch("app.services.indicaciones_pdf_service.load_settings", return_value={}):
+        pdf_bytes = generar_pdf_pedidos_estudios_a5(
+            paciente={"nombre": "Juan Perez", "dni": "33516799", "nro_hc": "421256"},
+            pedidos=[
+                {"estudio_nombre": "Topografía corneal", "ojo": "AO", "diagnostico": "Catarata"},
+                {"estudio_nombre": "Meibografía", "ojo": "AO", "diagnostico": "Catarata"},
+            ],
+            profesional={"nombre": "MAURO, SUSANA", "matricula": "7330", "firma_url": ""},
+            link_electronico="https://prescriptions.qbitos.com/ESTUDIO123",
+        )
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    assert len(reader.pages) == 2
+    for page in reader.pages:
+        txt = page.extract_text()
+        assert "Prescripción Electrónica Verificable" in txt
+        assert "ESTUDIO123" in txt
+
+
+def test_resolve_profesional_perfil_prefers_prestador_nombre_over_username():
+    class _FakeQ:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def select(self, *_a, **_kw):
+            return self
+
+        def eq(self, *_a, **_kw):
+            return self
+
+        def limit(self, *_a, **_kw):
+            return self
+
+        def execute(self):
+            return types.SimpleNamespace(data=self._rows)
+
+    class _FakeSB:
+        def table(self, name):
+            if name == "usuarios_perfil":
+                return _FakeQ([{"id": "u-1", "nombre_completo": "smauro", "geclisa_matricula": "7330", "geclisa_pre_id": 10, "medico_titular_id": None}])
+            if name == "prestadores":
+                return _FakeQ([{"nombre_apellido": "MAURO, SUSANA", "matricula": "7330", "firma_url": "https://demo.supabase.co/storage/v1/object/public/firmas/s.png"}])
+            return _FakeQ([])
+
+    with patch.object(hce_mod, "supabase", _FakeSB()):
+        info = hce_mod.HistoriaOftalmoService._resolve_profesional_perfil("u-1")
+        assert info["nombre"] == "MAURO, SUSANA"

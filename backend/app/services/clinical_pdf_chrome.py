@@ -408,6 +408,8 @@ def draw_clinical_chrome(
     pie_pagina = str(m.get("pie_pagina") or cfg.get("pie_pagina") or "").strip()
     fecha_str = str(m.get("fecha") or "").strip()
     hc_num = str(m.get("hc_num") or "").strip()
+    ref_geclisa = str(m.get("ref_geclisa") or "").strip()
+    footer_extra = str(m.get("footer_extra") or "").strip()
     mostrar_logo = bool(cfg.get("mostrar_logo", True))
 
     # Encabezado superior
@@ -450,6 +452,8 @@ def draw_clinical_chrome(
         meta_parts.append(f"Fecha: {fecha_str}")
     if hc_num:
         meta_parts.append(f"HC: {hc_num}")
+    if ref_geclisa:
+        meta_parts.append(f"Ref Geclisa: #{ref_geclisa}")
     if meta_parts:
         canvas_obj.setFont("Helvetica", 7.2 if is_compact else 8)
         canvas_obj.setFillColor(colors.HexColor("#334155"))
@@ -467,10 +471,15 @@ def draw_clinical_chrome(
     canvas_obj.line(ml, foot_line_y, w - mr, foot_line_y)
 
     if pie_pagina:
-        canvas_obj.setFont("Helvetica", 6.5)
+        canvas_obj.setFont("Helvetica", 6.3 if is_compact else 6.5)
         canvas_obj.setFillColor(colors.HexColor("#64748B"))
-        max_len = 95 if is_compact else 115
-        canvas_obj.drawString(ml, 10 if is_compact else 13, pie_pagina[:max_len])
+        max_len = 105 if is_compact else 125
+        foot_y = 11 if footer_extra else (10 if is_compact else 13)
+        canvas_obj.drawString(ml, foot_y, pie_pagina[:max_len])
+    if footer_extra:
+        canvas_obj.setFont("Helvetica-Bold", 6.0 if is_compact else 6.3)
+        canvas_obj.setFillColor(colors.HexColor("#475569"))
+        canvas_obj.drawString(ml, 4 if is_compact else 6, footer_extra[:130])
 
     # Marca de agua diagonal para borradores
     if es_borrador:
@@ -593,12 +602,12 @@ def build_signature_block(
         textColor=colors.HexColor("#475569"),
     )
 
-    sig_visual: Any = Spacer(1, 28)
+    sig_visual: Any = Spacer(1, 36)
     if not es_fallback_local and not es_borrador and firma_url:
         sig_bytes = fetch_signature_image_bytes(firma_url, strict=strict_signature)
         if sig_bytes:
             try:
-                rl_img = RLImage(io.BytesIO(sig_bytes), width=110, height=34, kind="proportional")
+                rl_img = RLImage(io.BytesIO(sig_bytes), width=220, height=68, kind="proportional")
                 rl_img.hAlign = "CENTER"
                 sig_visual = rl_img
             except Exception as exc:
@@ -631,7 +640,7 @@ def build_signature_block(
     if caption_extra:
         inner_rows.append([Paragraph(f"<i>{xml_escape(caption_extra)}</i>", meta_style)])
 
-    sig_w = min(210.0, content_width * 0.45)
+    sig_w = min(236.0, content_width * 0.48)
     sig_inner = Table(inner_rows, colWidths=[sig_w])
     sig_inner.setStyle(
         TableStyle(
@@ -659,7 +668,7 @@ def build_signature_block(
             ]
         )
     )
-    return KeepTogether([Spacer(1, 4), outer])
+    return KeepTogether([Spacer(1, 2), outer])
 
 
 def _make_qr_rl_image(url: str, size: float = 46.0) -> Optional[Any]:
@@ -716,7 +725,7 @@ def build_compliance_zone(
         textColor=colors.HexColor("#64748B"),
     )
 
-    qr_img = _make_qr_rl_image(links[0], size=44.0)
+    qr_img = _make_qr_rl_image(links[0], size=38.0)
     lines = [Paragraph("<b>Prescripción Electrónica Verificable (Ley 27.553)</b>", title_style)]
     for idx, url in enumerate(links, start=1):
         prefix = f"Rx {idx}: " if len(links) > 1 else ""
@@ -728,7 +737,7 @@ def build_compliance_zone(
     lines.append(Paragraph("Verifique autenticidad escaneando el QR o abriendo el enlace.", hint_style))
 
     if qr_img is not None:
-        tbl = Table([[qr_img, lines]], colWidths=[52, content_width - 52])
+        tbl = Table([[qr_img, lines]], colWidths=[46, content_width - 46])
     else:
         tbl = Table([[lines]], colWidths=[content_width])
 
@@ -740,12 +749,12 @@ def build_compliance_zone(
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 5),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-                ("TOPPADDING", (0, 0), (-1, -1), 3.5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+                ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
             ]
         )
     )
-    return KeepTogether([Spacer(1, 4), tbl])
+    return KeepTogether([Spacer(1, 2), tbl])
 
 
 def build_contingency_banner(

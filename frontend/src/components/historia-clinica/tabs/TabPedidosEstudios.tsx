@@ -215,6 +215,35 @@ export default function TabPedidosEstudios({
         setBorradorMsg('Borrador de pedido de estudios enviado a la Bandeja de Firma Médica.')
         return
       }
+      // Flujo unificado: médicos emiten electrónicamente en Geclisa/QBI2 (1 firma/QR por lote, pimId=55)
+      if (canFirmarEmitir) {
+        setBorradorMsg(null)
+        try {
+          const emitRes = await prescripcionesApi.emitirDirecto({
+            tipo: 'pedido_estudios',
+            origen: 'historia_clinica',
+            paciente_id: paciente.id,
+            idempotency_key: newIdempotencyKey(),
+            diagnostico: diagnostico || undefined,
+            datos_estudios_json: { pedidos: batch },
+            enviar_whatsapp: enviarWhatsapp,
+            telefono_confirmado: telefonoConfirmado.trim() || undefined,
+          })
+          const p = emitRes.prescripcion
+          setBorradorMsg(
+            p.estado === 'emitida_electronica'
+              ? 'Orden de estudios emitida y firmada electrónicamente en QBI2.'
+              : `Orden de estudios emitida en contingencia local: ${p.fallback_motivo || 'sin validación QBI2'}.`
+          )
+          if (p.id) {
+            await prescripcionesApi.abrirPdf(p.id).catch(() => {})
+          }
+          return
+        } catch (err: any) {
+          alert(err?.message || 'Error al emitir la orden de estudios electrónicamente.')
+          return
+        }
+      }
       if (onAddPedidos) {
         await onAddPedidos(batch, {
           enviarWhatsapp,
