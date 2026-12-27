@@ -451,10 +451,12 @@ def _recolectar_pendientes_lio(
     incluir_datos_paciente: bool = False,
 ) -> List[Dict[str, Any]]:
     from app.db import (
-        _cargar_indice_requiere_lente,
         _caso_requiere_lente,
         _construir_lio_propuesto_desde_asesoria,
         obtener_lios_comerciales,
+    )
+    from app.main import (
+        _cargar_indice_requiere_lente,
         requiere_calculo_lio,
     )
 
@@ -466,7 +468,7 @@ def _recolectar_pendientes_lio(
 
     turnos_cols = (
         "id, paciente_id, asesoria_id, ojo, estado, lleva_lente, lio_calculado, "
-        "lio_calculo_opciones, practica_nombre, practica_codigo, cirujano_nombre, "
+        "lio_calculo_opciones, practica_nombre, practica_codigo, cirujano_id, cirujano_nombre, "
         "fecha_cirugia, lente_tipo"
     )
     if incluir_datos_paciente:
@@ -518,7 +520,7 @@ def _recolectar_pendientes_lio(
         if not req_lio:
             continue
 
-        cir_id = (as_rel or {}).get("medico_cirujano_id")
+        cir_id = t.get("cirujano_id") or (as_rel or {}).get("medico_cirujano_id")
         cir_nombre = (
             t.get("cirujano_nombre")
             or (as_rel or {}).get("medico_cirujano_nombre")

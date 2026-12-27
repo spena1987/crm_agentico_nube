@@ -145,3 +145,66 @@ def test_contar_pendientes_lio_actor_omite_no_cirujano():
     with patch("app.services.pendientes_medicos_service._get_sb") as mock_sb:
         assert contar_pendientes_lio_actor(actor) == 0
         mock_sb.assert_not_called()
+
+
+def test_recolectar_pendientes_lio_imports_y_dedup_reales():
+    from app.services.pendientes_medicos_service import _recolectar_pendientes_lio
+
+    fake_turnos = [
+        {
+            "id": "t1",
+            "paciente_id": "p1",
+            "asesoria_id": "a1",
+            "ojo": "OD",
+            "estado": "confirmado",
+            "lleva_lente": True,
+            "lio_calculado": False,
+            "lio_calculo_opciones": [],
+            "practica_nombre": "Faco con LIO",
+            "practica_codigo": "420101",
+            "cirujano_id": 42,
+            "cirujano_nombre": "Mauro, Susana",
+            "fecha_cirugia": "2026-12-28",
+            "lente_tipo": None,
+            "pacientes": {"nombre": "Peña Juan", "dni": "33516799"},
+        }
+    ]
+    fake_asesorias = [
+        {
+            "id": "a1",
+            "paciente_id": "p1",
+            "ojo": "AO",
+            "estado": "confirmado",
+            "practica_nombre": "Faco con LIO",
+            "practica_codigo": "420101",
+            "medico_cirujano_id": 42,
+            "medico_cirujano_nombre": "Mauro, Susana",
+            "medico_derivador_nombre": None,
+            "fecha_definitiva_cirugia": None,
+            "lio_calculado": False,
+            "lio_calculo_opciones": [],
+            "checklist_prequirurgico": {},
+            "pacientes": {"nombre": "Peña Juan", "dni": "33516799"},
+        }
+    ]
+
+    sb = MagicMock()
+    def _table(name):
+        tbl = MagicMock()
+        if name == "turnos_quirofano":
+            tbl.select.return_value.not_.in_.return_value.execute.return_value = SimpleNamespace(data=fake_turnos)
+        elif name == "asesorias_quirurgicas":
+            tbl.select.return_value.in_.return_value.execute.return_value = SimpleNamespace(data=fake_asesorias)
+        else:
+            tbl.select.return_value.execute.return_value = SimpleNamespace(data=[])
+        return tbl
+    sb.table.side_effect = _table
+
+    actor = _actor(prestador_id="uuid-1", geclisa_pre_id=42)
+    with patch("app.main._cargar_indice_requiere_lente", return_value=({"420101"}, {"by_codigo": {"420101": True}, "by_nombre": {}})), \
+         patch("app.db.obtener_lios_comerciales", return_value=[]), \
+         patch("app.db._construir_lio_propuesto_desde_asesoria", return_value=None):
+        items = _recolectar_pendientes_lio(sb, actor=actor, solo_mios=True, incluir_datos_paciente=True)
+
+    # OD viene del turno (deduplicado), OI viene de la asesoría sin turno
+    assert {(i["origen"], i["ojo"]) for i in items} == {("turno", "OD"), ("asesoria_sin_turno", "OI")}
