@@ -1262,6 +1262,30 @@ export default function ModalHistoriaClinica({
     }
   }
 
+  const handleRefreshPedidosYPrescripciones = async () => {
+    if (!paciente?.id) return
+    try {
+      const [pedRes, rxRes] = await Promise.all([
+        (supabase as any)
+          .from('pedidos_estudios_oftalmo')
+          .select('*')
+          .eq('paciente_id', paciente.id)
+          .order('fecha', { ascending: false })
+          .order('created_at', { ascending: false }),
+        prescripcionesApi.listar({ paciente_id: paciente.id, include_legacy: true }).catch(() => null),
+      ])
+      if (pedRes?.data) {
+        setPedidosEstudios(pedRes.data as PedidoEstudios[])
+      }
+      if (rxRes) {
+        setPrescripciones(rxRes.prescripciones || [])
+        setLegacyIndicaciones(rxRes.legacy_indicaciones || [])
+      }
+    } catch (e) {
+      console.warn('Error refrescando pedidos/prescripciones:', e)
+    }
+  }
+
   const handleDeletePedidoEstudios = async (id: string) => {
     try {
       await fetch(`${BACKEND_URL}/api/oftalmo/pedidos-estudios/${id}`, {
@@ -1272,7 +1296,7 @@ export default function ModalHistoriaClinica({
       // ignore
     }
     await (supabase as any).from('pedidos_estudios_oftalmo').delete().eq('id', id)
-    setPedidosEstudios(prev => prev.filter(p => p.id !== id))
+    setPedidosEstudios(prev => prev.filter(p => p.id !== id && p.lote_id !== id))
   }
 
   const handleImprimirEvolucionPdf = async (consultaId?: string) => {
@@ -1670,6 +1694,7 @@ export default function ModalHistoriaClinica({
                 <TabPedidosEstudios
                   paciente={pacienteData}
                   pedidos={pedidosEstudios}
+                  prescripciones={prescripciones}
                   consultas={consultas}
                   hceConfig={hceConfig}
                   estudiosConfig={estudiosConfig}
@@ -1680,6 +1705,7 @@ export default function ModalHistoriaClinica({
                   onImprimirLotePdf={handleImprimirLotePdf}
                   onReenviarLoteWhatsapp={handleReenviarLoteWhatsapp}
                   onSincronizarLoteGeclisa={handleSincronizarLoteGeclisa}
+                  onRefreshPedidos={handleRefreshPedidosYPrescripciones}
                 />
               )}
 
