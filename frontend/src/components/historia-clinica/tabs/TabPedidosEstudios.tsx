@@ -217,6 +217,9 @@ export default function TabPedidosEstudios({
           datos_estudios_json: { pedidos: batch },
         })
         setBorradorMsg('Borrador de pedido de estudios enviado a la Bandeja de Firma Médica.')
+        setEstudiosSeleccionados([])
+        setObservaciones('')
+        setActivePreset('')
         await onRefreshPedidos?.()
         return
       }
@@ -240,6 +243,9 @@ export default function TabPedidosEstudios({
               ? 'Orden de estudios emitida y firmada electrónicamente en QBI2.'
               : `Orden de estudios emitida en contingencia local: ${p.fallback_motivo || 'sin validación QBI2'}.`
           )
+          setEstudiosSeleccionados([])
+          setObservaciones('')
+          setActivePreset('')
           await onRefreshPedidos?.()
           if (p.id) {
             await prescripcionesApi.abrirPdf(p.id).catch(() => {})
