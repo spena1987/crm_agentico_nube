@@ -1265,17 +1265,19 @@ export default function ModalHistoriaClinica({
   const handleRefreshPedidosYPrescripciones = async () => {
     if (!paciente?.id) return
     try {
-      const [pedRes, rxRes] = await Promise.all([
-        (supabase as any)
-          .from('pedidos_estudios_oftalmo')
-          .select('*')
-          .eq('paciente_id', paciente.id)
-          .order('fecha', { ascending: false })
-          .order('created_at', { ascending: false }),
+      const authHeaders = await getAuthHeaders()
+      const [histRes, rxRes] = await Promise.all([
+        fetch(`${BACKEND_URL}/api/oftalmo/historia/${paciente.id}`, { headers: authHeaders }),
         prescripcionesApi.listar({ paciente_id: paciente.id, include_legacy: true }).catch(() => null),
       ])
-      if (pedRes?.data) {
-        setPedidosEstudios(pedRes.data as PedidoEstudios[])
+      if (histRes.ok) {
+        const histData = await histRes.json()
+        if (Array.isArray(histData?.pedidos_estudios)) {
+          setPedidosEstudios(histData.pedidos_estudios as PedidoEstudios[])
+        }
+        if (!rxRes && Array.isArray(histData?.prescripciones_electronicas)) {
+          setPrescripciones(histData.prescripciones_electronicas)
+        }
       }
       if (rxRes) {
         setPrescripciones(rxRes.prescripciones || [])
