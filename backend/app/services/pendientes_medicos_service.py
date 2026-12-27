@@ -562,8 +562,8 @@ def _recolectar_pendientes_lio(
                 item["paciente_nombre"] = pac.get("nombre") or "Paciente"
                 item["paciente_dni"] = pac.get("dni") or ""
                 if as_rel:
-                    prop = _construir_lio_propuesto_desde_asesoria(as_rel, ojo, lios_cache=lios_cache)
-                    item["lente_comercial_propuesto"] = (prop or {}).get("lente_nombre") or None
+                    prop, _ = _construir_lio_propuesto_desde_asesoria(as_rel, ojo, lios_cache=lios_cache)
+                    item["lente_comercial_propuesto"] = prop.get("lente_nombre") if isinstance(prop, dict) else None
                 else:
                     item["lente_comercial_propuesto"] = None
             items.append(item)
@@ -617,8 +617,8 @@ def _recolectar_pendientes_lio(
             if incluir_datos_paciente:
                 item["paciente_nombre"] = pac.get("nombre") or "Paciente"
                 item["paciente_dni"] = pac.get("dni") or ""
-                prop = _construir_lio_propuesto_desde_asesoria(a, ojo, lios_cache=lios_cache)
-                item["lente_comercial_propuesto"] = (prop or {}).get("lente_nombre") or None
+                prop, _ = _construir_lio_propuesto_desde_asesoria(a, ojo, lios_cache=lios_cache)
+                item["lente_comercial_propuesto"] = prop.get("lente_nombre") if isinstance(prop, dict) else None
             items.append(item)
 
     return items

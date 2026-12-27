@@ -203,8 +203,9 @@ def test_recolectar_pendientes_lio_imports_y_dedup_reales():
     actor = _actor(prestador_id="uuid-1", geclisa_pre_id=42)
     with patch("app.main._cargar_indice_requiere_lente", return_value=({"420101"}, {"by_codigo": {"420101": True}, "by_nombre": {}})), \
          patch("app.db.obtener_lios_comerciales", return_value=[]), \
-         patch("app.db._construir_lio_propuesto_desde_asesoria", return_value=None):
+         patch("app.db._construir_lio_propuesto_desde_asesoria", return_value=({"lente_nombre": "Clareon Vivity (Alcon)"}, "huella-1")):
         items = _recolectar_pendientes_lio(sb, actor=actor, solo_mios=True, incluir_datos_paciente=True)
 
     # OD viene del turno (deduplicado), OI viene de la asesoría sin turno
     assert {(i["origen"], i["ojo"]) for i in items} == {("turno", "OD"), ("asesoria_sin_turno", "OI")}
+    assert all(i["lente_comercial_propuesto"] == "Clareon Vivity (Alcon)" for i in items)
