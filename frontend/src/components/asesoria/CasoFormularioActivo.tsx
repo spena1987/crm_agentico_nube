@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect, useMemo, useRef } from 'react'
+import { formatDioptriaDisplay } from '@/lib/lioUtils'
 import {
   Link2,
   Stethoscope,
@@ -3148,7 +3149,7 @@ export default function CasoFormularioActivo({
                     <span className="px-1.5 py-0.2 rounded bg-blue-900/60 text-blue-300 text-[10px] font-bold">OD</span>
                     <span className="text-white font-bold">{lioOD.opciones?.[0]?.modelo || 'Lente OD'}</span>
                     <span className="text-cyan-400 font-extrabold">
-                      {lioOD.opciones?.[0]?.dioptria ? `+${lioOD.opciones[0].dioptria} D` : 'Sin dioptría'}
+                      {lioOD.opciones?.[0]?.dioptria ? formatDioptriaDisplay(lioOD.opciones[0].dioptria) : 'Sin dioptría'}
                     </span>
                     {lioOD.opciones?.[0]?.es_torico && (
                       <span className="text-[10px] text-purple-300">T{lioOD.opciones?.[0]?.torico_valor} @ {lioOD.opciones?.[0]?.torico_eje}°</span>
@@ -3160,7 +3161,7 @@ export default function CasoFormularioActivo({
                     <span className="px-1.5 py-0.2 rounded bg-emerald-900/60 text-emerald-300 text-[10px] font-bold">OI</span>
                     <span className="text-white font-bold">{lioOI.opciones?.[0]?.modelo || 'Lente OI'}</span>
                     <span className="text-cyan-400 font-extrabold">
-                      {lioOI.opciones?.[0]?.dioptria ? `+${lioOI.opciones[0].dioptria} D` : 'Sin dioptría'}
+                      {lioOI.opciones?.[0]?.dioptria ? formatDioptriaDisplay(lioOI.opciones[0].dioptria) : 'Sin dioptría'}
                     </span>
                     {lioOI.opciones?.[0]?.es_torico && (
                       <span className="text-[10px] text-purple-300">T{lioOI.opciones?.[0]?.torico_valor} @ {lioOI.opciones?.[0]?.torico_eje}°</span>
@@ -3169,7 +3170,7 @@ export default function CasoFormularioActivo({
                 )}
                 {(!lioOD && !lioOI && caso.lente_tipo) && (
                   <div className="text-white font-bold">
-                    {caso.lente_tipo} {caso.lente_dioptria ? `(+${caso.lente_dioptria} D)` : ''}
+                    {caso.lente_tipo} {caso.lente_dioptria ? `(${formatDioptriaDisplay(caso.lente_dioptria)})` : ''}
                   </div>
                 )}
               </div>

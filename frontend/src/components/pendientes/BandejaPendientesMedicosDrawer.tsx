@@ -3,9 +3,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Calculator,
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  ExternalLink,
+  Eye,
   FileSignature,
   History,
   Loader2,
@@ -23,14 +26,16 @@ import {
   AuditoriaEventoItem,
   pendientesMedicosApi,
   PedidoMedicoItem,
+  PendienteLioItem,
   VistaPedidos,
 } from '@/lib/pendientesMedicosApi'
+import { buildCalculoLioUrl } from '@/lib/lioUtils'
 import { useGlobalHceModal } from '@/context/GlobalHceModalContext'
 import { BandejaFirmaMedicaContent } from '@/components/prescripciones/BandejaFirmaMedicaDrawer'
 
 interface BandejaPendientesMedicosDrawerProps {
   isOpen: boolean
-  initialTab?: 'pedidos' | 'firmas'
+  initialTab?: 'pedidos' | 'firmas' | 'lio'
   initialVista?: VistaPedidos
   canVerPedidos: boolean
   canVerFirmas: boolean
@@ -83,8 +88,16 @@ export default function BandejaPendientesMedicosDrawer({
 }: BandejaPendientesMedicosDrawerProps) {
   const { openPatientHce } = useGlobalHceModal()
 
-  const [activeTab, setActiveTab] = useState<'pedidos' | 'firmas'>(initialTab)
+  const [activeTab, setActiveTab] = useState<'pedidos' | 'firmas' | 'lio'>(initialTab)
   const [vista, setVista] = useState<VistaPedidos>('mis_pendientes')
+  const [lioVista, setLioVista] = useState<'mis_pendientes' | 'todos'>('mis_pendientes')
+  const [lioQ, setLioQ] = useState('')
+  const [debouncedLioQ, setDebouncedLioQ] = useState('')
+  const [lioItems, setLioItems] = useState<PendienteLioItem[]>([])
+  const [lioTotal, setLioTotal] = useState(0)
+  const [lioPuedeVerTodos, setLioPuedeVerTodos] = useState(false)
+  const [lioLoading, setLioLoading] = useState(false)
+  const [lioError, setLioError] = useState<string | null>(null)
   const [estadoFiltro, setEstadoFiltro] = useState('')
   const [pacienteQ, setPacienteQ] = useState('')
   const [debouncedPacienteQ, setDebouncedPacienteQ] = useState('')
@@ -137,12 +150,16 @@ export default function BandejaPendientesMedicosDrawer({
 
   useEffect(() => {
     if (!isOpen) return
-    if (initialTab === 'firmas' && canVerFirmas) {
+    if (initialTab === 'lio') {
+      setActiveTab('lio')
+    } else if (initialTab === 'firmas' && canVerFirmas) {
       setActiveTab('firmas')
     } else if (canVerPedidos) {
       setActiveTab('pedidos')
     } else if (canVerFirmas) {
       setActiveTab('firmas')
+    } else {
+      setActiveTab('lio')
     }
 
     if (initialVista) {
@@ -168,6 +185,42 @@ export default function BandejaPendientesMedicosDrawer({
     }, 300)
     return () => clearTimeout(timer)
   }, [pacienteQ])
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedLioQ(lioQ.trim())
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [lioQ])
+
+  const cargarPendientesLio = useCallback(async () => {
+    setLioLoading(true)
+    setLioError(null)
+    try {
+      const res = await pendientesMedicosApi.listarPendientesLio({
+        vista: lioVista,
+        paciente_q: debouncedLioQ || undefined,
+        limit: 50,
+        offset: 0,
+      })
+      setLioItems(res.items || [])
+      setLioTotal(res.total || 0)
+      setLioPuedeVerTodos(Boolean(res.puede_ver_todos))
+      if (res.vista === 'todos' || res.vista === 'mis_pendientes') {
+        if (res.vista !== lioVista) setLioVista(res.vista)
+      }
+    } catch (err: any) {
+      setLioError(err?.message || 'Error al cargar pendientes de cálculo de LIO.')
+    } finally {
+      setLioLoading(false)
+    }
+  }, [lioVista, debouncedLioQ])
+
+  useEffect(() => {
+    if (isOpen && activeTab === 'lio') {
+      void cargarPendientesLio()
+    }
+  }, [isOpen, activeTab, cargarPendientesLio])
 
   const cargarPedidos = useCallback(
     async (options?: { append?: boolean }) => {
@@ -482,11 +535,156 @@ export default function BandejaPendientesMedicosDrawer({
                   <span>Firmas Electrónicas</span>
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setActiveTab('lio')}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold border-b-2 transition-colors ${
+                  activeTab === 'lio'
+                    ? 'border-cyan-600 text-cyan-600 dark:text-cyan-400'
+                    : 'border-transparent text-[var(--secondary)] hover:text-[var(--foreground)]'
+                }`}
+              >
+                <Calculator size={14} />
+                <span>Cálculo de LIO{lioTotal > 0 ? ` (${lioTotal})` : ''}</span>
+              </button>
             </div>
           </div>
 
           {/* Contenido */}
-          {activeTab === 'firmas' && canVerFirmas ? (
+          {activeTab === 'lio' ? (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="px-5 py-3 border-b border-[var(--border)] bg-slate-50/70 dark:bg-slate-900/40 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setLioVista('mis_pendientes')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                        lioVista === 'mis_pendientes'
+                          ? 'bg-cyan-600 text-white border-cyan-600'
+                          : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
+                      }`}
+                    >
+                      Mis Pendientes
+                    </button>
+                    {lioPuedeVerTodos && (
+                      <button
+                        type="button"
+                        onClick={() => setLioVista('todos')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                          lioVista === 'todos'
+                            ? 'bg-slate-800 text-white border-slate-800 dark:bg-slate-200 dark:text-slate-900'
+                            : 'border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]'
+                        }`}
+                      >
+                        Todos
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void cargarPendientesLio()}
+                    disabled={lioLoading}
+                    className="p-1.5 rounded-lg border border-[var(--border)] text-[var(--secondary)] hover:text-[var(--foreground)]"
+                    title="Actualizar pendientes de LIO"
+                  >
+                    <RefreshCw size={14} className={lioLoading ? 'animate-spin' : ''} />
+                  </button>
+                </div>
+                <div className="relative">
+                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    value={lioQ}
+                    onChange={(e) => setLioQ(e.target.value)}
+                    placeholder="Buscar paciente, DNI, práctica o cirujano..."
+                    className="w-full pl-8 pr-2 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] text-xs"
+                  />
+                </div>
+              </div>
+
+              {lioError && (
+                <div className="mx-5 mt-3 p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                  {lioError}
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto p-5 space-y-2.5 panel-scroll">
+                {lioLoading && lioItems.length === 0 ? (
+                  <div className="flex items-center justify-center py-12 text-[var(--secondary)] text-xs gap-2">
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>Cargando cálculos de LIO pendientes...</span>
+                  </div>
+                ) : lioItems.length === 0 ? (
+                  <div className="text-center py-12 text-xs text-[var(--secondary)]">
+                    No hay cálculos de LIO pendientes con los filtros actuales.
+                  </div>
+                ) : (
+                  lioItems.map((it) => {
+                    const href = buildCalculoLioUrl({
+                      busqueda: it.paciente_dni || it.paciente_nombre || '',
+                      turno_id: it.turno_id,
+                      asesoria_id: it.asesoria_id,
+                      ojo: it.ojo,
+                    })
+                    return (
+                      <div
+                        key={it.id_compuesto}
+                        className="rounded-xl border border-[var(--border)] bg-[var(--background)] p-3.5 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-extrabold text-[var(--foreground)]">
+                              {it.paciente_nombre}
+                            </span>
+                            {it.paciente_dni && (
+                              <span className="text-[10px] text-[var(--secondary)] font-mono">
+                                DNI {it.paciente_dni}
+                              </span>
+                            )}
+                            <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/30 text-[10px] font-black">
+                              {it.ojo}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                                it.estado_lio === 'borrador'
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                                  : 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                              }`}
+                            >
+                              {it.estado_lio === 'borrador' ? 'Borrador' : 'Pendiente'}
+                            </span>
+                          </div>
+                          <div className="text-xs font-semibold text-[var(--foreground)] truncate">
+                            {it.practica_nombre}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--secondary)] flex items-center gap-2 flex-wrap">
+                            <span>Cirujano: <b>{it.cirujano_nombre}</b></span>
+                            <span>• {it.origen === 'turno' ? 'Turno Qx' : 'Asesoría sin turno'}</span>
+                            {it.fecha_cirugia && <span>• Fecha: {it.fecha_cirugia}</span>}
+                            {it.lente_comercial_propuesto && (
+                              <span className="text-cyan-700 dark:text-cyan-300 font-semibold">
+                                • {it.lente_comercial_propuesto}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <a
+                          href={href}
+                          className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 transition"
+                        >
+                          <Eye size={12} />
+                          Calcular
+                          <ExternalLink size={10} className="opacity-80" />
+                        </a>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </div>
+          ) : activeTab === 'firmas' && canVerFirmas ? (
             <div className="flex-1 flex flex-col min-h-0">
               <BandejaFirmaMedicaContent
                 isOpen={isOpen && activeTab === 'firmas'}

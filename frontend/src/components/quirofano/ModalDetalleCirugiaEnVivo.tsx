@@ -20,6 +20,7 @@ import {
   FileText
 } from 'lucide-react'
 import { BACKEND_URL, apiFetch } from '@/lib/api'
+import { normalizeDioptriaInput } from '@/lib/lioUtils'
 import ConsolaCabeceraIntraoperatoria from './modal/ConsolaCabeceraIntraoperatoria'
 import TabProgramacionLio from './modal/TabProgramacionLio'
 import TabHistoriaClinicaGeclisa from './modal/TabHistoriaClinicaGeclisa'
@@ -137,7 +138,7 @@ export default function ModalDetalleCirugiaEnVivo({
           medico_derivador_nombre: turno.medico_derivador_nombre || '',
           lleva_lente: turno.lleva_lente || false,
           lente_tipo: turno.lente_tipo || '',
-          lente_dioptria: turno.lente_dioptria || '',
+          lente_dioptria: normalizeDioptriaInput(turno.lente_dioptria),
           es_torico: turno.es_torico || false,
           lente_torico_valor: turno.lente_torico_valor || 0,
           lente_torico_eje: turno.lente_torico_eje || 90,
@@ -320,19 +321,27 @@ export default function ModalDetalleCirugiaEnVivo({
     }
   }
 
+  const [motivoOverrideQx, setMotivoOverrideQx] = useState<string>('')
+
   // Guardar cambios de programación & LIO
   const handleGuardarProgramacion = async (e: React.FormEvent) => {
     e.preventDefault()
     try {
       setGuardandoProg(true)
       setMensajeExitoProg(null)
+      const payload = {
+        ...formData,
+        lente_dioptria: normalizeDioptriaInput(formData.lente_dioptria) || null,
+        motivo_override: motivoOverrideQx.trim() || undefined,
+      }
       const res = await apiFetch(`/api/turnos-quirofano/${turnoLocal.id}`, {
         method: 'PUT',
-        body: JSON.stringify(formData)
+        body: JSON.stringify(payload)
       })
       const data = await res.json()
       if (res.ok && data.success) {
         setMensajeExitoProg('Cambios guardados con éxito en Quirófano y Asesoría.')
+        setMotivoOverrideQx('')
         const turnoCompleto = {
           ...turnoLocal,
           ...data.turno,
@@ -552,6 +561,8 @@ export default function ModalDetalleCirugiaEnVivo({
               mensajeExitoNotasIntra={mensajeExitoNotasIntra}
               onCargarPlantillaDescripcion={handleCargarPlantillaDescripcion}
               cargandoPlantillaDesc={cargandoPlantillaDesc}
+              motivoOverrideQx={motivoOverrideQx}
+              setMotivoOverrideQx={setMotivoOverrideQx}
             />
           )}
 

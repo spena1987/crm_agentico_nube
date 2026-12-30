@@ -10,6 +10,8 @@ Servicio de dominio para Pendientes Administrativos Médicos.
 import logging
 import os
 import re
+import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException
@@ -309,9 +311,19 @@ def obtener_resumen_pendientes(actor: MisPacientesActorContext) -> Dict[str, Any
             demorados_devoluciones = int(dd_res.count or 0)
 
     total_badge = pendientes_medicos + firmas_pendientes + observados_recepcion + devoluciones_pendientes
+    lio_pendientes = 0
+    if actor.prestador_id or getattr(actor, "geclisa_pre_id", None) is not None:
+        try:
+            lio_pendientes = contar_pendientes_lio_actor(actor)
+        except Exception as exc:
+            logger.warning("No se pudo calcular lio_pendientes en resumen: %s", exc)
+            lio_pendientes = 0
+        total_badge += lio_pendientes
+
     return {
         "pendientes_medicos": pendientes_medicos,
         "firmas_pendientes": firmas_pendientes,
+        "lio_pendientes": lio_pendientes,
         "observados_recepcion": observados_recepcion,
         "devoluciones_pendientes": devoluciones_pendientes,
         "demorados_count": demorados_count,
@@ -322,6 +334,356 @@ def obtener_resumen_pendientes(actor: MisPacientesActorContext) -> Dict[str, Any
         "puede_ver_firmas": puede_ver_firmas,
         "puede_crear": puede_crear,
         "puede_ver_observados": puede_ver_observados,
+    }
+
+
+# ------------------------------------------------------------------------------
+# Proyección en vivo de Pendientes de Cálculo de LIO (sin tabla espejo)
+# ------------------------------------------------------------------------------
+
+_LIO_RESUMEN_CACHE: Dict[str, Tuple[float, int]] = {}
+_LIO_RESUMEN_TTL_SECONDS = 15.0
+_ESTADOS_NO_ACTIVOS_LIO = ("cancelado", "suspendido", "operado", "realizado", "completado", "rechazado")
+
+
+def invalidar_cache_lio_pendientes() -> None:
+    """Invalida la caché TTL de conteo de pendientes de LIO por cirujano."""
+    _LIO_RESUMEN_CACHE.clear()
+
+
+def _norm_nombre_cirujano(raw: Optional[str]) -> str:
+    txt = str(raw or "").strip().lower()
+    if not txt:
+        return ""
+    txt = "".join(
+        ch for ch in unicodedata.normalize("NFD", txt) if unicodedata.category(ch) != "Mn"
+    )
+    txt = re.sub(r"\b(dr|dra|med|prof)\.?\s+", " ", txt)
+    txt = re.sub(r"[^a-z0-9, ]+", " ", txt)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _tokens_nombre(raw: Optional[str]) -> Tuple[str, set]:
+    norm = _norm_nombre_cirujano(raw)
+    if not norm:
+        return "", set()
+    clean_spaces = norm.replace(",", " ")
+    tokens = {t for t in clean_spaces.split() if len(t) > 1}
+    return clean_spaces, tokens
+
+
+def _resolver_nombre_prestador_actor(sb, actor: MisPacientesActorContext) -> str:
+    if not actor.prestador_id:
+        return ""
+    try:
+        res = (
+            sb.table("prestadores")
+            .select("nombre_apellido")
+            .eq("id", str(actor.prestador_id))
+            .eq("activo", True)
+            .limit(1)
+            .execute()
+        )
+        if res.data:
+            return str(res.data[0].get("nombre_apellido") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _coincide_cirujano_actor(
+    cirujano_id: Any,
+    cirujano_nombre: Optional[str],
+    actor: MisPacientesActorContext,
+    actor_nombre_prestador: str,
+) -> bool:
+    actor_geclisa_id = getattr(actor, "geclisa_pre_id", None)
+    actor_prestador_id = str(actor.prestador_id) if actor.prestador_id else None
+
+    # 1. ID determinístico: si el registro tiene cirujano_id, no caer al fallback textual.
+    if cirujano_id not in (None, "", 0, "0"):
+        cid_str = str(cirujano_id).strip()
+        if actor_prestador_id and cid_str == actor_prestador_id:
+            return True
+        if actor_geclisa_id is not None and cid_str == str(actor_geclisa_id):
+            return True
+        return False
+
+    # 2. Fallback transicional por nombre solo si ID es nulo y el actor es un prestador activo.
+    if not actor_prestador_id or not actor_nombre_prestador:
+        return False
+    _, reg_tokens = _tokens_nombre(cirujano_nombre)
+    _, act_tokens = _tokens_nombre(actor_nombre_prestador)
+    if len(reg_tokens) >= 2 and reg_tokens == act_tokens:
+        return True
+    return False
+
+
+def _ojos_para_registro(ojo_raw: Optional[str]) -> List[str]:
+    u = str(ojo_raw or "OD").strip().upper()
+    if u == "AO":
+        return ["OD", "OI"]
+    if u in ("OD", "OI"):
+        return [u]
+    return ["OD"]
+
+
+def _extraer_estado_nodo_ojo(checklist: Any, ojo: str, fallback_calc: bool, fallback_opciones: Any) -> Tuple[str, bool]:
+    ck = checklist if isinstance(checklist, dict) else {}
+    nodo = ck.get(f"_lio_calculo_{ojo}")
+    if isinstance(nodo, dict):
+        if bool(nodo.get("lio_calculado")):
+            return "sellado", True
+        if len(nodo.get("opciones") or []) > 0:
+            return "borrador", False
+        return "pendiente", False
+    if fallback_calc:
+        return "sellado", True
+    if isinstance(fallback_opciones, list) and len(fallback_opciones) > 0:
+        return "borrador", False
+    return "pendiente", False
+
+
+def _recolectar_pendientes_lio(
+    sb,
+    actor: Optional[MisPacientesActorContext] = None,
+    solo_mios: bool = False,
+    incluir_datos_paciente: bool = False,
+) -> List[Dict[str, Any]]:
+    from app.db import (
+        _caso_requiere_lente,
+        _construir_lio_propuesto_desde_asesoria,
+        obtener_lios_comerciales,
+    )
+    from app.main import (
+        _cargar_indice_requiere_lente,
+        requiere_calculo_lio,
+    )
+
+    codigos_req, nom_cache = _cargar_indice_requiere_lente()
+    lios_cache = obtener_lios_comerciales() if incluir_datos_paciente else None
+    actor_nombre_prestador = (
+        _resolver_nombre_prestador_actor(sb, actor) if (solo_mios and actor and actor.prestador_id) else ""
+    )
+
+    turnos_cols = (
+        "id, paciente_id, asesoria_id, ojo, estado, lleva_lente, lio_calculado, "
+        "lio_calculo_opciones, practica_nombre, practica_codigo, cirujano_id, cirujano_nombre, "
+        "fecha_cirugia, lente_tipo"
+    )
+    if incluir_datos_paciente:
+        turnos_cols += ", pacientes(nombre, dni)"
+
+    t_res = (
+        sb.table("turnos_quirofano")
+        .select(turnos_cols)
+        .not_.in_("estado", list(_ESTADOS_NO_ACTIVOS_LIO))
+        .execute()
+    )
+    turnos = t_res.data or []
+
+    as_cols = (
+        "id, paciente_id, ojo, estado, practica_nombre, practica_codigo, "
+        "medico_cirujano_id, medico_cirujano_nombre, medico_derivador_nombre, "
+        "fecha_definitiva_cirugia, lio_calculado, lio_calculo_opciones, "
+        "checklist_prequirurgico"
+    )
+    if incluir_datos_paciente:
+        as_cols += ", pacientes(nombre, dni)"
+
+    a_res = (
+        sb.table("asesorias_quirurgicas")
+        .select(as_cols)
+        .in_("estado", ["confirmado", "programado"])
+        .execute()
+    )
+    asesorias = a_res.data or []
+    asesorias_map = {str(a.get("id")): a for a in asesorias if a.get("id")}
+
+    vistos = set()
+    items: List[Dict[str, Any]] = []
+
+    # 1. Turnos activos (prioridad sobre asesoría sin turno)
+    for t in turnos:
+        tid = str(t.get("id") or "")
+        as_id = str(t.get("asesoria_id") or "") or None
+        as_rel = asesorias_map.get(as_id) if as_id else None
+        practica_nombre = t.get("practica_nombre") or (as_rel or {}).get("practica_nombre") or "Cirugía Oftalmológica"
+        practica_codigo = t.get("practica_codigo") or (as_rel or {}).get("practica_codigo")
+
+        req_lio = (
+            bool(t.get("lleva_lente"))
+            or bool(t.get("lente_tipo"))
+            or requiere_calculo_lio(practica_nombre, practica_codigo=practica_codigo, codigos_requiere_lente=codigos_req)
+            or (bool(as_rel) and _caso_requiere_lente(as_rel, nomenclador_cache=nom_cache))
+        )
+        if not req_lio:
+            continue
+
+        cir_id = t.get("cirujano_id") or (as_rel or {}).get("medico_cirujano_id")
+        cir_nombre = (
+            t.get("cirujano_nombre")
+            or (as_rel or {}).get("medico_cirujano_nombre")
+            or (as_rel or {}).get("medico_derivador_nombre")
+            or ""
+        )
+        if solo_mios and actor and not _coincide_cirujano_actor(cir_id, cir_nombre, actor, actor_nombre_prestador):
+            continue
+
+        ck = (as_rel or {}).get("checklist_prequirurgico")
+        pac = (t.get("pacientes") or {}) if incluir_datos_paciente else {}
+
+        for ojo in _ojos_para_registro(t.get("ojo")):
+            dedup_key = ("asesoria", as_id, ojo) if as_id else ("turno", tid, ojo)
+            if dedup_key in vistos:
+                continue
+            vistos.add(dedup_key)
+
+            estado_lio, esta_sellado = _extraer_estado_nodo_ojo(
+                ck, ojo, bool(t.get("lio_calculado")), t.get("lio_calculo_opciones")
+            )
+            if esta_sellado:
+                continue
+
+            item: Dict[str, Any] = {
+                "id_compuesto": f"turno:{tid}:{ojo}",
+                "turno_id": tid,
+                "asesoria_id": as_id,
+                "paciente_id": t.get("paciente_id"),
+                "ojo": ojo,
+                "origen": "turno",
+                "estado_lio": estado_lio,
+                "practica_nombre": practica_nombre,
+                "cirujano_id": cir_id,
+                "cirujano_nombre": cir_nombre or "Sin asignar",
+                "fecha_cirugia": t.get("fecha_cirugia"),
+            }
+            if incluir_datos_paciente:
+                item["paciente_nombre"] = pac.get("nombre") or "Paciente"
+                item["paciente_dni"] = pac.get("dni") or ""
+                if as_rel:
+                    prop, _ = _construir_lio_propuesto_desde_asesoria(as_rel, ojo, lios_cache=lios_cache)
+                    item["lente_comercial_propuesto"] = prop.get("lente_nombre") if isinstance(prop, dict) else None
+                else:
+                    item["lente_comercial_propuesto"] = None
+            items.append(item)
+
+    # 2. Asesorías confirmadas/programadas sin turno para ese ojo
+    for a in asesorias:
+        as_id = str(a.get("id") or "")
+        if not as_id:
+            continue
+        practica_nombre = a.get("practica_nombre") or "Cirugía Oftalmológica"
+        practica_codigo = a.get("practica_codigo")
+        req_lio = _caso_requiere_lente(a, nomenclador_cache=nom_cache) or requiere_calculo_lio(
+            practica_nombre, practica_codigo=practica_codigo, codigos_requiere_lente=codigos_req
+        )
+        if not req_lio:
+            continue
+
+        cir_id = a.get("medico_cirujano_id")
+        cir_nombre = a.get("medico_cirujano_nombre") or a.get("medico_derivador_nombre") or ""
+        if solo_mios and actor and not _coincide_cirujano_actor(cir_id, cir_nombre, actor, actor_nombre_prestador):
+            continue
+
+        ck = a.get("checklist_prequirurgico")
+        pac = (a.get("pacientes") or {}) if incluir_datos_paciente else {}
+
+        for ojo in _ojos_para_registro(a.get("ojo")):
+            dedup_key = ("asesoria", as_id, ojo)
+            if dedup_key in vistos:
+                continue
+            vistos.add(dedup_key)
+
+            estado_lio, esta_sellado = _extraer_estado_nodo_ojo(
+                ck, ojo, bool(a.get("lio_calculado")), a.get("lio_calculo_opciones")
+            )
+            if esta_sellado:
+                continue
+
+            item = {
+                "id_compuesto": f"asesoria:{as_id}:{ojo}",
+                "turno_id": None,
+                "asesoria_id": as_id,
+                "paciente_id": a.get("paciente_id"),
+                "ojo": ojo,
+                "origen": "asesoria_sin_turno",
+                "estado_lio": estado_lio,
+                "practica_nombre": practica_nombre,
+                "cirujano_id": cir_id,
+                "cirujano_nombre": cir_nombre or "Sin asignar",
+                "fecha_cirugia": a.get("fecha_definitiva_cirugia"),
+            }
+            if incluir_datos_paciente:
+                item["paciente_nombre"] = pac.get("nombre") or "Paciente"
+                item["paciente_dni"] = pac.get("dni") or ""
+                prop, _ = _construir_lio_propuesto_desde_asesoria(a, ojo, lios_cache=lios_cache)
+                item["lente_comercial_propuesto"] = prop.get("lente_nombre") if isinstance(prop, dict) else None
+            items.append(item)
+
+    return items
+
+
+def contar_pendientes_lio_actor(actor: MisPacientesActorContext) -> int:
+    if not actor.prestador_id and getattr(actor, "geclisa_pre_id", None) is None:
+        return 0
+    cache_key = f"{actor.prestador_id or ''}:{getattr(actor, 'geclisa_pre_id', '')}"
+    now = time.monotonic()
+    cached = _LIO_RESUMEN_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _LIO_RESUMEN_TTL_SECONDS:
+        return cached[1]
+    sb = _get_sb()
+    items = _recolectar_pendientes_lio(sb, actor=actor, solo_mios=True, incluir_datos_paciente=False)
+    count = len(items)
+    _LIO_RESUMEN_CACHE[cache_key] = (now, count)
+    return count
+
+
+def listar_pendientes_lio(
+    actor: MisPacientesActorContext,
+    vista: str = "mis_pendientes",
+    paciente_q: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    sb = _get_sb()
+    puede_ver_todos = (
+        actor.has_perm(MODULO_PENDIENTES, "ver_todos")
+        or _is_admin_actor(actor)
+        or actor.has_perm("calculo-lio", "ver")
+    )
+    vista_eff = "todos" if (vista == "todos" and puede_ver_todos) else "mis_pendientes"
+    if vista_eff == "mis_pendientes" and not actor.prestador_id and getattr(actor, "geclisa_pre_id", None) is None:
+        if puede_ver_todos:
+            vista_eff = "todos"
+        else:
+            return {"items": [], "total": 0, "vista": vista_eff, "puede_ver_todos": False}
+
+    items = _recolectar_pendientes_lio(
+        sb,
+        actor=actor,
+        solo_mios=(vista_eff == "mis_pendientes"),
+        incluir_datos_paciente=True,
+    )
+
+    q = (paciente_q or "").strip().lower()
+    if q:
+        items = [
+            it for it in items
+            if q in str(it.get("paciente_nombre") or "").lower()
+            or q in str(it.get("paciente_dni") or "").lower()
+            or q in str(it.get("practica_nombre") or "").lower()
+            or q in str(it.get("cirujano_nombre") or "").lower()
+        ]
+
+    items.sort(key=lambda x: (str(x.get("fecha_cirugia") or "9999-12-31"), str(x.get("id_compuesto") or "")))
+    total = len(items)
+    paginated = items[offset : offset + limit]
+    return {
+        "items": paginated,
+        "total": total,
+        "vista": vista_eff,
+        "puede_ver_todos": puede_ver_todos,
     }
 
 
