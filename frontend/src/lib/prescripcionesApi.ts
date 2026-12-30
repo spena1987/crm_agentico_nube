@@ -100,6 +100,30 @@ export interface SesionGeclisaEstado {
   geclisa_username: string | null
   geclisa_usuario_id?: number | null
   expires_at: string | null
+  loaded_by_usuario_id?: string | null
+  origen_sesion?: 'directa' | 'delegada'
+}
+
+export type EstadoPreflightDelegado =
+  | 'listo_receta_c'
+  | 'listo_indicacion_b'
+  | 'sesion_medica_vencida'
+  | 'falta_firma'
+  | 'falta_refeps'
+  | 'delegacion_deshabilitada'
+
+export interface PrestadorDelegacionEstadoItem {
+  prestador_id: string
+  nombre_apellido: string
+  matricula?: string | null
+  geclisa_pre_id?: number | null
+  geclisa_username?: string | null
+  permite_emision_delegada: boolean
+  estado_receta_c: EstadoPreflightDelegado
+  estado_indicacion_b: EstadoPreflightDelegado
+  sesion_b_activa: boolean
+  sesion_b_expires_at?: string | null
+  sesion_b_origen?: 'directa' | 'delegada' | null
 }
 
 export interface PrescripcionElectronica {
@@ -119,7 +143,14 @@ export interface PrescripcionElectronica {
   prestador_original_id?: string | null
   reasignado_at?: string | null
   firmado_por_medico_id?: string | null
+  emitido_por_usuario_id?: string | null
   anulado_por_id?: string | null
+  anulado_por_usuario_id?: string | null
+  es_delegada?: boolean
+  modo_emision?: 'directa_medico' | 'delegada_nativa' | 'delegada_sesion_redis'
+  estado_emision_externa?: 'pendiente' | 'confirmada' | 'fallida' | 'requiere_revision'
+  estado_anulacion_externa?: 'no_aplica' | 'pendiente' | 'confirmada' | 'fallida'
+  anulacion_externa_error?: string | null
   geclisa_ficha_id?: number | null
   geclisa_receta_id?: number | null
   geclisa_im_id?: number | null
@@ -209,6 +240,33 @@ export const prescripcionesApi = {
   async logoutSesionGeclisa(): Promise<SesionGeclisaEstado> {
     const res = await apiFetch('/api/prescripciones/sesion-geclisa/logout', {
       method: 'POST',
+      retryOnNetworkError: false,
+    })
+    return parseJsonOrThrow<SesionGeclisaEstado>(res)
+  },
+
+  async getEstadoPrestadoresDelegacion(): Promise<{ items: PrestadorDelegacionEstadoItem[] }> {
+    const res = await apiFetch('/api/prescripciones/delegacion/estado-prestadores')
+    return parseJsonOrThrow<{ items: PrestadorDelegacionEstadoItem[] }>(res)
+  },
+
+  async loginSesionDelegada(
+    prestadorId: string,
+    username: string,
+    password: string
+  ): Promise<SesionGeclisaEstado> {
+    const res = await apiFetch('/api/prescripciones/sesion-geclisa-delegada/login', {
+      method: 'POST',
+      body: JSON.stringify({ prestador_id: prestadorId, username, password }),
+      retryOnNetworkError: false,
+    })
+    return parseJsonOrThrow<SesionGeclisaEstado>(res)
+  },
+
+  async logoutSesionDelegada(prestadorId: string): Promise<SesionGeclisaEstado> {
+    const res = await apiFetch('/api/prescripciones/sesion-geclisa-delegada/logout', {
+      method: 'POST',
+      body: JSON.stringify({ prestador_id: prestadorId }),
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow<SesionGeclisaEstado>(res)

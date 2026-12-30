@@ -68,6 +68,7 @@ interface Prestador {
   id_refeps?: string | null
   sexo?: 'M' | 'F' | string | null
   esp_id_default?: number | null
+  permite_emision_delegada?: boolean
 }
 
 interface UsuarioCrmOption {
@@ -756,6 +757,30 @@ export default function PrestadoresSettingsCard() {
                   placeholder="37 (Oftalmología)"
                   className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs font-mono outline-none focus:border-blue-500"
                 />
+              </div>
+
+              <div className="sm:col-span-2 pt-1">
+                <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-[var(--card)] border border-[var(--border)] cursor-pointer hover:border-blue-400">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(prestadorEnEdicion.permite_emision_delegada)}
+                    onChange={(e) =>
+                      setPrestadorEnEdicion({
+                        ...prestadorEnEdicion,
+                        permite_emision_delegada: e.target.checked,
+                      })
+                    }
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span className="text-[11px] leading-snug">
+                    <span className="font-semibold text-[var(--foreground)] block">
+                      Permite emisión delegada (Camino C + B)
+                    </span>
+                    <span className="text-[var(--secondary)]">
+                      Habilita a coordinadores autorizados a emitir y anular recetas e indicaciones en nombre de este prestador. Desactivarlo cierra de inmediato su sesión delegada en Redis.
+                    </span>
+                  </span>
+                </label>
               </div>
             </div>
           </div>

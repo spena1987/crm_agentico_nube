@@ -407,6 +407,16 @@ class PhysicianContext:
 
 
 @dataclass
+class PrescriptionActorContext:
+    operador_usuario_id: str
+    operador_nombre: str
+    es_delegada: bool
+    modo_emision: str  # 'directa_medico' | 'delegada_nativa' | 'delegada_sesion_redis'
+    physician: PhysicianContext
+    ip_origen: Optional[str] = None
+
+
+@dataclass
 class MisPacientesActorContext:
     usuario_perfil_id: str
     nombre_completo: str

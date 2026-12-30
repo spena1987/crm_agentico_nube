@@ -288,6 +288,28 @@ export default function HistorialPrescripcionesPaciente({
                   <p className="text-xs text-slate-700 whitespace-pre-line line-clamp-3">{p.texto_indicacion}</p>
                 )}
 
+                {p.es_delegada && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 bg-indigo-50/70 border border-indigo-100 rounded-lg px-2.5 py-1.5">
+                    <span className="font-semibold text-indigo-800">
+                      Emisión delegada ({p.modo_emision === 'delegada_nativa' ? 'Camino C' : 'Camino B'})
+                    </span>
+                    {p.emitido_por_usuario_id && (
+                      <span>• Emitida por usuario {p.emitido_por_usuario_id.slice(0, 8)}</span>
+                    )}
+                    {p.estado_emision_externa === 'requiere_revision' && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                        Requiere revisión médica
+                      </span>
+                    )}
+                    {p.estado === 'anulada' && p.anulado_por_usuario_id && (
+                      <span className="text-red-700">
+                        • Anulada por usuario {p.anulado_por_usuario_id.slice(0, 8)}
+                        {p.estado_anulacion_externa ? ` (${p.estado_anulacion_externa})` : ''}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {p.fallback_motivo && p.estado === 'emitida_fallback_local' && (
                   <div className="flex items-center gap-1.5 text-[11px] text-orange-800">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0" />

@@ -9,6 +9,10 @@ interface ModalSesionGeclisaProps {
   onClose: () => void
   sesionEstado: SesionGeclisaEstado | null
   onSesionActualizada: (estado: SesionGeclisaEstado) => void
+  modo?: 'directo' | 'delegado'
+  prestadorId?: string | null
+  prestadorNombre?: string | null
+  geclisaUsernameSugerido?: string | null
 }
 
 export default function ModalSesionGeclisa({
@@ -16,17 +20,25 @@ export default function ModalSesionGeclisa({
   onClose,
   sesionEstado,
   onSesionActualizada,
+  modo = 'directo',
+  prestadorId = null,
+  prestadorNombre = null,
+  geclisaUsernameSugerido = null,
 }: ModalSesionGeclisaProps) {
-  const [username, setUsername] = useState(sesionEstado?.geclisa_username || '')
+  const esDelegado = modo === 'delegado' && Boolean(prestadorId)
+  const [username, setUsername] = useState(
+    sesionEstado?.geclisa_username || geclisaUsernameSugerido || ''
+  )
   const [password, setPassword] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (sesionEstado?.geclisa_username && !username) {
-      setUsername(sesionEstado.geclisa_username)
+    const suggested = sesionEstado?.geclisa_username || geclisaUsernameSugerido || ''
+    if (suggested && !username) {
+      setUsername(suggested)
     }
-  }, [sesionEstado?.geclisa_username, username])
+  }, [sesionEstado?.geclisa_username, geclisaUsernameSugerido, username])
 
   if (!isOpen) return null
 
@@ -35,7 +47,9 @@ export default function ModalSesionGeclisa({
     setError(null)
     setLoading(true)
     try {
-      const estado = await prescripcionesApi.loginSesionGeclisa(username.trim(), password)
+      const estado = esDelegado
+        ? await prescripcionesApi.loginSesionDelegada(String(prestadorId), username.trim(), password)
+        : await prescripcionesApi.loginSesionGeclisa(username.trim(), password)
       setPassword('')
       onSesionActualizada(estado)
       onClose()
@@ -50,7 +64,9 @@ export default function ModalSesionGeclisa({
     setError(null)
     setLoading(true)
     try {
-      const estado = await prescripcionesApi.logoutSesionGeclisa()
+      const estado = esDelegado
+        ? await prescripcionesApi.logoutSesionDelegada(String(prestadorId))
+        : await prescripcionesApi.logoutSesionGeclisa()
       onSesionActualizada(estado)
       onClose()
     } catch (err: any) {
@@ -69,8 +85,14 @@ export default function ModalSesionGeclisa({
               <KeyRound className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-900">Sesión Geclisa del Médico</h3>
-              <p className="text-xs text-slate-500">Autenticación por jornada • Sin guardado de clave</p>
+              <h3 className="text-sm font-bold text-slate-900">
+                {esDelegado ? `Sesión Geclisa Delegada (${prestadorNombre || 'Médico'})` : 'Sesión Geclisa del Médico'}
+              </h3>
+              <p className="text-xs text-slate-500">
+                {esDelegado
+                  ? 'Token efímero en Redis (2 h inactividad / 8 h máx.) • Sin guardado de clave'
+                  : 'Autenticación por jornada • Sin guardado de clave'}
+              </p>
             </div>
           </div>
           <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
@@ -103,7 +125,9 @@ export default function ModalSesionGeclisa({
           ) : (
             <form onSubmit={handleLogin} className="space-y-3.5">
               <p className="text-xs text-slate-600 leading-relaxed">
-                Ingresá tus credenciales personales de Geclisa para operar Mis Pacientes y emitir prescripciones electrónicas durante tu jornada.
+                {esDelegado
+                  ? `Ingresá las credenciales de Geclisa de ${prestadorNombre || 'este médico'} para cargar su sesión efímera de indicaciones electrónicas (Camino B). La contraseña no se almacena ni se persiste.`
+                  : 'Ingresá tus credenciales personales de Geclisa para operar Mis Pacientes y emitir prescripciones electrónicas durante tu jornada.'}
               </p>
 
               {error && (

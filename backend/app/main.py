@@ -7674,7 +7674,31 @@ def actualizar_prestador_endpoint(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     try:
-        act = actualizar_prestador(prestador_id, _normalizar_campos_pe_prestador(payload))
+        clean_payload = _normalizar_campos_pe_prestador(payload)
+        actor_uid = str((current_user or {}).get("sub") or (current_user or {}).get("id") or "").strip() or None
+        flag_deleg_present = "permite_emision_delegada" in clean_payload
+        if flag_deleg_present and bool(clean_payload.get("permite_emision_delegada")):
+            clean_payload["delegacion_habilitada_por"] = actor_uid
+            clean_payload["delegacion_habilitada_at"] = datetime.now(timezone.utc).isoformat()
+        act = actualizar_prestador(prestador_id, clean_payload)
+        # Revocación proactiva de Camino B en Redis si se deshabilita delegación o se desactiva el prestador
+        deshabilitado = (flag_deleg_present and not bool(clean_payload.get("permite_emision_delegada"))) or (
+            "activo" in clean_payload and clean_payload.get("activo") is False
+        )
+        if deshabilitado:
+            from app.services.geclisa_auth_service import geclisa_physician_session_manager
+            geclisa_physician_session_manager.invalidate_delegated_physician(prestador_id)
+        if flag_deleg_present and actor_uid:
+            from app.services.prescripciones_service import registrar_auditoria_delegada
+            registrar_auditoria_delegada(
+                accion="cambio_flag_delegacion",
+                operador_usuario_id=actor_uid,
+                prestador_id=prestador_id,
+                modo_emision="delegada_sesion_redis",
+                resultado="ok",
+                http_status=200,
+                detalle_error=f"permite_emision_delegada={bool(clean_payload.get('permite_emision_delegada'))}",
+            )
         return {"success": True, "prestador": act}
     except HTTPException:
         raise

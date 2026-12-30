@@ -8,7 +8,13 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from app.auth import require_any_module_permission, require_module_permission, resolve_authenticated_physician
+from app.auth import (
+    PrescriptionActorContext,
+    require_any_module_permission,
+    require_module_permission,
+    resolve_authenticated_physician,
+    resolve_authenticated_rbac_actor,
+)
 from app.services.geclisa_auth_service import GeclisaAuthError, geclisa_physician_session_manager
 from app.services.geclisa_client import geclisa_client
 from app.services import prescripciones_service as svc
@@ -32,6 +38,16 @@ def _run_endpoint(action: str, fn: Callable[[], _T]) -> _T:
 class SesionGeclisaLoginRequest(BaseModel):
     username: str = Field(..., min_length=1)
     password: str = Field(..., min_length=1)
+
+
+class SesionGeclisaDelegadaLoginRequest(BaseModel):
+    prestador_id: str = Field(..., min_length=8)
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+
+class SesionGeclisaDelegadaLogoutRequest(BaseModel):
+    prestador_id: str = Field(..., min_length=8)
 
 
 class OjoOpticoInput(BaseModel):
@@ -124,6 +140,8 @@ class EmitirDirectoRequest(BaseModel):
     origen_receta_oftalmo_id: Optional[str] = None
     enviar_whatsapp: bool = True
     telefono_confirmado: Optional[str] = None
+    prestador_id: Optional[str] = None
+    confirmar_duplicado: bool = False
 
 
 class FirmarBorradorRequest(BaseModel):
@@ -160,14 +178,28 @@ _SHARED_PHYSICIAN_SESSION_PERMS = [
     ("mis-pacientes", "ver"),
 ]
 
+_DELEGATED_PRESCRIPTION_PERMS = [
+    ("prescripciones", "emitir_delegado"),
+    ("prescripciones", "anular_delegado"),
+]
+
+
+def _extract_ip(request: Request) -> Optional[str]:
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip()[:64]
+    if request.client and request.client.host:
+        return str(request.client.host)[:64]
+    return None
+
 
 @router.post("/sesion-geclisa/login")
 def login_sesion_geclisa(payload: SesionGeclisaLoginRequest, request: Request):
-    physician = resolve_authenticated_physician(
-        request,
-        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS,
-    )
     try:
+        physician = resolve_authenticated_physician(
+            request,
+            allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS,
+        )
         return geclisa_physician_session_manager.login(
             usuario_perfil_id=physician.usuario_perfil_id,
             prestador_id=physician.prestador_id,
@@ -175,26 +207,133 @@ def login_sesion_geclisa(payload: SesionGeclisaLoginRequest, request: Request):
             username=payload.username,
             password=payload.password,
         )
+    except HTTPException:
+        # Fallback para coordinadores autorizados de Camino C sin fila en prestadores
+        actor_rbac = resolve_authenticated_rbac_actor(
+            request,
+            allowed_permissions=_DELEGATED_PRESCRIPTION_PERMS,
+            allow_admin_bypass=False,
+        )
+        expected_user = ""
+        try:
+            from app.db import supabase as _sb
+            if _sb:
+                up_res = _sb.table("usuarios_perfil").select("geclisa_username").eq("id", actor_rbac.usuario_perfil_id).limit(1).execute()
+                if up_res.data:
+                    expected_user = str(up_res.data[0].get("geclisa_username") or "").strip()
+        except Exception:
+            expected_user = ""
+        try:
+            return geclisa_physician_session_manager.login(
+                usuario_perfil_id=actor_rbac.usuario_perfil_id,
+                prestador_id=actor_rbac.prestador_id or "",
+                expected_geclisa_username=expected_user,
+                username=payload.username,
+                password=payload.password,
+                allow_unlinked_coordinator=True,
+            )
+        except GeclisaAuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc))
     except GeclisaAuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
 
 
 @router.get("/sesion-geclisa/estado")
 def estado_sesion_geclisa(request: Request):
-    physician = resolve_authenticated_physician(
+    actor_rbac = resolve_authenticated_rbac_actor(
         request,
-        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS,
+        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS + _DELEGATED_PRESCRIPTION_PERMS,
+        allow_admin_bypass=False,
     )
-    return geclisa_physician_session_manager.get_session_status(physician.usuario_perfil_id)
+    return geclisa_physician_session_manager.get_session_status(actor_rbac.usuario_perfil_id)
 
 
 @router.post("/sesion-geclisa/logout")
 def logout_sesion_geclisa(request: Request):
-    physician = resolve_authenticated_physician(
+    actor_rbac = resolve_authenticated_rbac_actor(
         request,
-        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS,
+        allowed_permissions=_SHARED_PHYSICIAN_SESSION_PERMS + _DELEGATED_PRESCRIPTION_PERMS,
+        allow_admin_bypass=False,
     )
-    geclisa_physician_session_manager.invalidate_session(physician.usuario_perfil_id)
+    geclisa_physician_session_manager.invalidate_session(actor_rbac.usuario_perfil_id)
+    return {"activa": False}
+
+
+# ------------------------------------------------------------------
+# Delegación híbrida (Camino C + Camino B)
+# ------------------------------------------------------------------
+
+@router.get("/delegacion/estado-prestadores")
+def estado_prestadores_delegacion(request: Request):
+    actor_rbac = resolve_authenticated_rbac_actor(
+        request,
+        allowed_permissions=_DELEGATED_PRESCRIPTION_PERMS,
+        allow_admin_bypass=False,
+    )
+    return _run_endpoint(
+        "consultar estado de prestadores delegados",
+        lambda: {"items": svc.obtener_estado_preflight_delegado(actor_rbac.usuario_perfil_id)},
+    )
+
+
+@router.post("/sesion-geclisa-delegada/login")
+def login_sesion_geclisa_delegada(payload: SesionGeclisaDelegadaLoginRequest, request: Request):
+    actor_rbac = resolve_authenticated_rbac_actor(
+        request,
+        allowed_permissions=_DELEGATED_PRESCRIPTION_PERMS,
+        allow_admin_bypass=False,
+    )
+    ip = _extract_ip(request)
+    physician = svc.cargar_physician_context_por_id(payload.prestador_id, require_delegation_opt_in=True)
+    try:
+        status = geclisa_physician_session_manager.login_delegated_physician(
+            prestador_id=physician.prestador_id,
+            expected_geclisa_username=physician.geclisa_username,
+            username=payload.username,
+            password=payload.password,
+            loaded_by_usuario_id=actor_rbac.usuario_perfil_id,
+        )
+        svc.registrar_auditoria_delegada(
+            accion="login_sesion_delegada",
+            operador_usuario_id=actor_rbac.usuario_perfil_id,
+            prestador_id=physician.prestador_id,
+            modo_emision="delegada_sesion_redis",
+            resultado="ok",
+            http_status=200,
+            ip_origen=ip,
+        )
+        return status
+    except GeclisaAuthError as exc:
+        svc.registrar_auditoria_delegada(
+            accion="login_sesion_delegada",
+            operador_usuario_id=actor_rbac.usuario_perfil_id,
+            prestador_id=physician.prestador_id,
+            modo_emision="delegada_sesion_redis",
+            resultado="error",
+            http_status=exc.status_code,
+            detalle_error=str(exc),
+            ip_origen=ip,
+        )
+        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+
+
+@router.post("/sesion-geclisa-delegada/logout")
+def logout_sesion_geclisa_delegada(payload: SesionGeclisaDelegadaLogoutRequest, request: Request):
+    actor_rbac = resolve_authenticated_rbac_actor(
+        request,
+        allowed_permissions=_DELEGATED_PRESCRIPTION_PERMS,
+        allow_admin_bypass=False,
+    )
+    geclisa_physician_session_manager.invalidate_delegated_physician(payload.prestador_id)
+    svc.registrar_auditoria_delegada(
+        accion="logout_sesion_delegada",
+        operador_usuario_id=actor_rbac.usuario_perfil_id,
+        prestador_id=payload.prestador_id,
+        modo_emision="delegada_sesion_redis",
+        resultado="ok",
+        http_status=200,
+        ip_origen=_extract_ip(request),
+    )
     return {"activa": False}
 
 
@@ -349,27 +488,99 @@ def actualizar_borrador_api(
     return {"prescripcion": updated}
 
 
+def _resolve_actor_for_operation(
+    request: Request,
+    target_prestador_id: Optional[str],
+    tipo_documento: str,
+    accion: str,  # "emitir" | "anular"
+) -> PrescriptionActorContext:
+    ip = _extract_ip(request)
+    deleg_perm = ("prescripciones", "emitir_delegado" if accion == "emitir" else "anular_delegado")
+    actor_rbac = resolve_authenticated_rbac_actor(
+        request,
+        allowed_permissions=[("prescripciones", "firmar_emitir"), deleg_perm],
+        allow_admin_bypass=False,
+    )
+    is_direct_physician = actor_rbac.has_perm("prescripciones", "firmar_emitir") and bool(actor_rbac.prestador_id)
+    is_deleg_user = actor_rbac.has_perm(*deleg_perm)
+
+    # Caso 1: flujo directo del propio médico (sin target_prestador_id o coincide con el suyo)
+    if is_direct_physician and (not target_prestador_id or str(target_prestador_id) == str(actor_rbac.prestador_id)):
+        physician = resolve_authenticated_physician(request)
+        return PrescriptionActorContext(
+            operador_usuario_id=physician.usuario_perfil_id,
+            operador_nombre=physician.nombre_completo,
+            es_delegada=False,
+            modo_emision="directa_medico",
+            physician=physician,
+            ip_origen=ip,
+        )
+
+    # Caso 2: usuario sin permiso delegado intentando operar sobre otro prestador -> 403 explícito
+    if not is_deleg_user:
+        raise HTTPException(
+            status_code=403,
+            detail=f"No tenés permiso ({deleg_perm[0]}:{deleg_perm[1]}) para operar en nombre de otro prestador.",
+        )
+
+    if not target_prestador_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Debés seleccionar un prestador (prestador_id) para operar en modo delegado.",
+        )
+
+    physician = svc.cargar_physician_context_por_id(str(target_prestador_id), require_delegation_opt_in=True)
+    modo = "delegada_nativa" if tipo_documento == "receta" else "delegada_sesion_redis"
+    return PrescriptionActorContext(
+        operador_usuario_id=actor_rbac.usuario_perfil_id,
+        operador_nombre=actor_rbac.nombre_completo,
+        es_delegada=True,
+        modo_emision=modo,
+        physician=physician,
+        ip_origen=ip,
+    )
+
+
 @router.post("/emitir")
 def emitir_directo_api(payload: EmitirDirectoRequest, request: Request):
-    physician = resolve_authenticated_physician(request)
+    actor = _resolve_actor_for_operation(
+        request=request,
+        target_prestador_id=payload.prestador_id,
+        tipo_documento=payload.tipo,
+        accion="emitir",
+    )
     return _run_endpoint(
         "emitir prescripción",
-        lambda: svc.emitir_directo(payload.model_dump(), physician=physician),
+        lambda: svc.emitir_directo(payload.model_dump(), physician=actor.physician, actor=actor),
     )
 
 
 @router.post("/{prescripcion_id}/firmar")
 def firmar_borrador_api(prescripcion_id: str, payload: FirmarBorradorRequest, request: Request):
-    physician = resolve_authenticated_physician(request)
+    from app.db import supabase as _sb
+    target_prest = None
+    doc_tipo = "indicacion"
+    if _sb:
+        r = _sb.table("prescripciones_electronicas").select("prestador_asignado_id, tipo").eq("id", prescripcion_id).limit(1).execute()
+        if r.data:
+            target_prest = r.data[0].get("prestador_asignado_id")
+            doc_tipo = r.data[0].get("tipo") or doc_tipo
+    actor = _resolve_actor_for_operation(
+        request=request,
+        target_prestador_id=target_prest,
+        tipo_documento=doc_tipo,
+        accion="emitir",
+    )
     return _run_endpoint(
         "firmar borrador",
         lambda: svc.firmar_borrador(
             prescripcion_id=prescripcion_id,
             expected_version=payload.expected_version,
             enviar_whatsapp=payload.enviar_whatsapp,
-            physician=physician,
+            physician=actor.physician,
             telefono_confirmado=payload.telefono_confirmado,
             confirmado_reasignacion=payload.confirmado_reasignacion,
+            actor=actor,
         ),
     )
 
@@ -391,7 +602,20 @@ def forzar_fallback_api(prescripcion_id: str, payload: FirmarBorradorRequest, re
 
 @router.post("/{prescripcion_id}/anular")
 def anular_prescripcion_api(prescripcion_id: str, payload: AnularPrescripcionRequest, request: Request):
-    physician = resolve_authenticated_physician(request)
+    from app.db import supabase as _sb
+    target_prest = None
+    doc_tipo = "indicacion"
+    if _sb:
+        r = _sb.table("prescripciones_electronicas").select("firmado_por_medico_id, prestador_asignado_id, tipo").eq("id", prescripcion_id).limit(1).execute()
+        if r.data:
+            target_prest = r.data[0].get("firmado_por_medico_id") or r.data[0].get("prestador_asignado_id")
+            doc_tipo = r.data[0].get("tipo") or doc_tipo
+    actor = _resolve_actor_for_operation(
+        request=request,
+        target_prestador_id=target_prest,
+        tipo_documento=doc_tipo,
+        accion="anular",
+    )
     return _run_endpoint(
         "anular prescripción",
         lambda: svc.anular_prescripcion(
@@ -399,7 +623,8 @@ def anular_prescripcion_api(prescripcion_id: str, payload: AnularPrescripcionReq
             expected_version=payload.expected_version,
             motivo=payload.motivo,
             notificar_whatsapp=payload.notificar_whatsapp,
-            physician=physician,
+            physician=actor.physician,
+            actor=actor,
         ),
     )
 
