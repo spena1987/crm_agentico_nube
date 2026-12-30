@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import {
   DuracionMedicacionItem,
+  EstadoPreflightDelegado,
   FrecuenciaMedicacionItem,
   HabilitacionResponse,
   MedicamentoBuscarItem,
@@ -20,9 +21,21 @@ import {
   PlanCoberturaGeclisa,
   prescripcionesApi,
   PrescripcionElectronica,
+  PrestadorDelegacionEstadoItem,
   RecetaMedicamentoPayloadItem,
   SesionGeclisaEstado,
 } from '@/lib/prescripcionesApi'
+import { usePermissions } from '@/context/PermissionsContext'
+import ModalSesionGeclisa from './ModalSesionGeclisa'
+
+const ESTADO_PREFLIGHT_LABEL: Record<EstadoPreflightDelegado, { text: string; cls: string }> = {
+  listo_receta_c: { text: 'Listo (Receta - Camino C)', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  listo_indicacion_b: { text: 'Listo (Indicación - Camino B)', cls: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  sesion_medica_vencida: { text: 'Sesión médica vencida', cls: 'bg-amber-100 text-amber-900 border-amber-200' },
+  falta_firma: { text: 'Falta firma', cls: 'bg-red-100 text-red-800 border-red-200' },
+  falta_refeps: { text: 'REFEPS incompleto', cls: 'bg-red-100 text-red-800 border-red-200' },
+  delegacion_deshabilitada: { text: 'Delegación deshabilitada', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+}
 
 const DEFAULT_FRECUENCIAS: FrecuenciaMedicacionItem[] = [
   { id: 1, value: '1c/8 hs' },
@@ -68,6 +81,13 @@ export default function CompositorRecetaElectronica({
   onSolicitarLoginGeclisa,
   onEmitida,
 }: CompositorRecetaElectronicaProps) {
+  const { can } = usePermissions()
+  const puedeEmitirDelegado = can('prescripciones', 'emitir_delegado')
+  const [prestadoresDeleg, setPrestadoresDeleg] = useState<PrestadorDelegacionEstadoItem[]>([])
+  const [selectedPrestadorId, setSelectedPrestadorId] = useState<string>('')
+  const [modalDelegadoOpen, setModalDelegadoOpen] = useState(false)
+  const [duplicadoPendienteMsg, setDuplicadoPendienteMsg] = useState<string | null>(null)
+
   const [habilitacion, setHabilitacion] = useState<HabilitacionResponse | null>(null)
   const [selectedPlanIdx, setSelectedPlanIdx] = useState<number>(0)
   const [esParticular, setEsParticular] = useState(false)
@@ -113,6 +133,31 @@ export default function CompositorRecetaElectronica({
       })
       .catch(() => {})
   }, [])
+
+  const cargarPrestadoresDelegacion = async () => {
+    if (!puedeEmitirDelegado) return
+    try {
+      const res = await prescripcionesApi.getEstadoPrestadoresDelegacion()
+      const list = Array.isArray(res.items) ? res.items : []
+      setPrestadoresDeleg(list)
+      if (!selectedPrestadorId) {
+        const primeroHabilitado = list.find((p) => p.permite_emision_delegada) || list[0]
+        if (primeroHabilitado) setSelectedPrestadorId(primeroHabilitado.prestador_id)
+      }
+    } catch {
+      setPrestadoresDeleg([])
+    }
+  }
+
+  useEffect(() => {
+    if (puedeEmitirDelegado) {
+      cargarPrestadoresDelegacion()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [puedeEmitirDelegado])
+
+  const prestadorDelegSeleccionado =
+    puedeEmitirDelegado ? prestadoresDeleg.find((p) => p.prestador_id === selectedPrestadorId) || null : null
 
   useEffect(() => {
     if (!pacienteDni) return
@@ -165,7 +210,7 @@ export default function CompositorRecetaElectronica({
     setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)))
   }
 
-  const handleEmitir = async () => {
+  const handleEmitir = async (confirmarDuplicado = false) => {
     if (items.length === 0) {
       setErrorMsg('Agregá al menos un medicamento desde el buscador del vademécum.')
       return
@@ -173,6 +218,10 @@ export default function CompositorRecetaElectronica({
     const sinGenerico = items.findIndex((it) => !it.generico.trim())
     if (sinGenerico >= 0) {
       setErrorMsg(`El medicamento #${sinGenerico + 1} requiere denominación genérica obligatoria (Ley 25.649).`)
+      return
+    }
+    if (puedeEmitirDelegado && !selectedPrestadorId) {
+      setErrorMsg('Seleccioná el prestador responsable para emitir la receta delegada.')
       return
     }
     if (!sesionGeclisa?.activa) {
@@ -183,8 +232,9 @@ export default function CompositorRecetaElectronica({
     setEmitiendo(true)
     setErrorMsg(null)
     setBannerFallback(null)
+    setDuplicadoPendienteMsg(null)
     try {
-      const res = await prescripcionesApi.emitirDirecto({
+      const payload: Record<string, any> = {
         tipo: 'receta',
         origen: 'historia_clinica',
         paciente_id: pacienteId,
@@ -202,11 +252,21 @@ export default function CompositorRecetaElectronica({
         })),
         enviar_whatsapp: enviarWhatsapp,
         telefono_confirmado: enviarWhatsapp ? telefonoConfirmado : null,
-      })
+      }
+      if (puedeEmitirDelegado && selectedPrestadorId) {
+        payload.prestador_id = selectedPrestadorId
+      }
+      if (confirmarDuplicado) {
+        payload.confirmar_duplicado = true
+      }
+      const res = await prescripcionesApi.emitirDirecto(payload)
       if (res.prescripcion.estado === 'emitida_fallback_local') {
+        const extra = res.prescripcion.estado_emision_externa === 'requiere_revision'
+          ? ' Emisión delegada en revisión: NO se envió automáticamente por WhatsApp.'
+          : ''
         setBannerFallback(
-          res.prescripcion.fallback_motivo ||
-            'Emitida como registro interno SIN validez electrónica. Se advirtió al paciente.'
+          (res.prescripcion.fallback_motivo ||
+            'Emitida como registro interno SIN validez electrónica.') + extra
         )
       }
       setItems([])
@@ -217,10 +277,15 @@ export default function CompositorRecetaElectronica({
       if (err?.status === 401) {
         onSolicitarLoginGeclisa()
       }
-      setErrorMsg(err?.message || 'Error al emitir receta electrónica.')
-      // Rotar idempotency_key solo si no fue timeout (si fue timeout conservamos la misma clave para reconciliar)
-      if (err?.status && err.status !== 504) {
-        setIdemKey(newIdempotencyKey())
+      if (err?.status === 409 && String(err?.message || '').includes('DUPLICADO_RECIENTE')) {
+        setDuplicadoPendienteMsg(
+          'Ya existe una receta idéntica para este paciente y médico en los últimos 2 minutos. Confirmá si querés reemitir.'
+        )
+      } else {
+        setErrorMsg(err?.message || 'Error al emitir receta electrónica.')
+        if (err?.status && err.status !== 504) {
+          setIdemKey(newIdempotencyKey())
+        }
       }
     } finally {
       setEmitiendo(false)
@@ -250,6 +315,67 @@ export default function CompositorRecetaElectronica({
           {sesionGeclisa?.activa ? `Geclisa: ${sesionGeclisa.geclisa_username}` : 'Activar Sesión Geclisa'}
         </button>
       </div>
+
+      {puedeEmitirDelegado && prestadoresDeleg.length > 0 && (
+        <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs font-bold text-indigo-900">
+              Emisión delegada — Prestador responsable
+            </label>
+            {prestadorDelegSeleccionado && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(() => {
+                  const st = ESTADO_PREFLIGHT_LABEL[prestadorDelegSeleccionado.estado_receta_c]
+                  return (
+                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${st.cls}`}>
+                      {st.text}
+                    </span>
+                  )
+                })()}
+                {prestadorDelegSeleccionado.permite_emision_delegada && (
+                  <button
+                    type="button"
+                    onClick={() => setModalDelegadoOpen(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-50"
+                  >
+                    <KeyRound className="h-3 w-3" />
+                    {prestadorDelegSeleccionado.sesion_b_activa ? 'Sesión B activa' : 'Cargar sesión B'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <select
+            value={selectedPrestadorId}
+            onChange={(e) => setSelectedPrestadorId(e.target.value)}
+            className="w-full rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-medium text-slate-800 focus:border-indigo-500 focus:outline-none"
+          >
+            {prestadoresDeleg.map((p) => (
+              <option key={p.prestador_id} value={p.prestador_id}>
+                {p.nombre_apellido} {p.matricula ? `(MP ${p.matricula})` : ''}
+                {!p.permite_emision_delegada ? ' — Delegación deshabilitada' : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {duplicadoPendienteMsg && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+            <span>{duplicadoPendienteMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleEmitir(true)}
+            disabled={emitiendo}
+            className="rounded-lg bg-amber-600 px-3 py-1 text-xs font-bold text-white hover:bg-amber-700 disabled:opacity-50"
+          >
+            Confirmar reemisión
+          </button>
+        </div>
+      )}
 
       {habilitacion && (!habilitacion.os_habilitada || !habilitacion.electronicas_enabled) && (
         <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
@@ -500,16 +626,46 @@ export default function CompositorRecetaElectronica({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={handleEmitir}
-          disabled={emitiendo || items.length === 0}
-          className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-50"
-        >
-          <Send className="h-3.5 w-3.5" />
-          {emitiendo ? 'Emitiendo en Geclisa...' : 'Emitir Receta Electrónica'}
-        </button>
+        <div className="flex flex-col items-end gap-1.5">
+          {puedeEmitirDelegado && prestadorDelegSeleccionado && (
+            <span className="text-[10px] font-medium text-indigo-700">
+              Emitirá en nombre de <strong>{prestadorDelegSeleccionado.nombre_apellido}</strong> (Camino C)
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => handleEmitir(false)}
+            disabled={
+              emitiendo ||
+              items.length === 0 ||
+              (puedeEmitirDelegado && Boolean(prestadorDelegSeleccionado) && !prestadorDelegSeleccionado?.permite_emision_delegada)
+            }
+            className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-700 disabled:opacity-50"
+          >
+            <Send className="h-3.5 w-3.5" />
+            {emitiendo ? 'Emitiendo en Geclisa...' : 'Emitir Receta Electrónica'}
+          </button>
+        </div>
       </div>
+
+      {modalDelegadoOpen && prestadorDelegSeleccionado && (
+        <ModalSesionGeclisa
+          isOpen={modalDelegadoOpen}
+          onClose={() => setModalDelegadoOpen(false)}
+          modo="delegado"
+          prestadorId={prestadorDelegSeleccionado.prestador_id}
+          prestadorNombre={prestadorDelegSeleccionado.nombre_apellido}
+          geclisaUsernameSugerido={prestadorDelegSeleccionado.geclisa_username}
+          sesionEstado={{
+            activa: prestadorDelegSeleccionado.sesion_b_activa,
+            geclisa_username: prestadorDelegSeleccionado.geclisa_username || null,
+            expires_at: prestadorDelegSeleccionado.sesion_b_expires_at || null,
+          }}
+          onSesionActualizada={() => {
+            cargarPrestadoresDelegacion()
+          }}
+        />
+      )}
     </div>
   )
 }
