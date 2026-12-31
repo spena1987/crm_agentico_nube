@@ -84,6 +84,7 @@ export default function CompositorRecetaElectronica({
   const { can } = usePermissions()
   const puedeEmitirDelegado = can('prescripciones', 'emitir_delegado')
   const [prestadoresDeleg, setPrestadoresDeleg] = useState<PrestadorDelegacionEstadoItem[]>([])
+  const [prestadoresDelegError, setPrestadoresDelegError] = useState<string | null>(null)
   const [selectedPrestadorId, setSelectedPrestadorId] = useState<string>('')
   const [modalDelegadoOpen, setModalDelegadoOpen] = useState(false)
   const [duplicadoPendienteMsg, setDuplicadoPendienteMsg] = useState<string | null>(null)
@@ -136,6 +137,7 @@ export default function CompositorRecetaElectronica({
 
   const cargarPrestadoresDelegacion = async () => {
     if (!puedeEmitirDelegado) return
+    setPrestadoresDelegError(null)
     try {
       const res = await prescripcionesApi.getEstadoPrestadoresDelegacion()
       const list = Array.isArray(res.items) ? res.items : []
@@ -144,8 +146,11 @@ export default function CompositorRecetaElectronica({
         const primeroHabilitado = list.find((p) => p.permite_emision_delegada) || list[0]
         if (primeroHabilitado) setSelectedPrestadorId(primeroHabilitado.prestador_id)
       }
-    } catch {
+    } catch (err: any) {
       setPrestadoresDeleg([])
+      setPrestadoresDelegError(
+        err?.message || 'No se pudo cargar la lista de prestadores delegados desde el backend.'
+      )
     }
   }
 
@@ -315,6 +320,15 @@ export default function CompositorRecetaElectronica({
           {sesionGeclisa?.activa ? `Geclisa: ${sesionGeclisa.geclisa_username}` : 'Activar Sesión Geclisa'}
         </button>
       </div>
+
+      {puedeEmitirDelegado && prestadoresDelegError && (
+        <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+          <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+          <span>
+            Error cargando prestadores delegados: {prestadoresDelegError} (verificá que el backend de Railway esté desplegado desde la rama <code>feat/prescripciones-delegacion-hibrida</code>).
+          </span>
+        </div>
+      )}
 
       {puedeEmitirDelegado && prestadoresDeleg.length > 0 && (
         <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
