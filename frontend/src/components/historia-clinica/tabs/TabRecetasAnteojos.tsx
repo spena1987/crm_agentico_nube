@@ -7,12 +7,14 @@ import { Printer, Copy, Trash2, KeyRound, CheckCircle2, AlertTriangle, Send } fr
 import {
   prescripcionesApi,
   PrescripcionElectronica,
+  PrestadorDelegacionEstadoItem,
   SesionGeclisaEstado,
   newIdempotencyKey,
 } from '@/lib/prescripcionesApi'
 import { apiFetch } from '@/lib/api'
 import { usePermissions } from '@/context/PermissionsContext'
 import HistorialPrescripcionesPaciente from '@/components/prescripciones/HistorialPrescripcionesPaciente'
+import SelectorPrestadorDelegado from '@/components/prescripciones/SelectorPrestadorDelegado'
 
 interface TabRecetasAnteojosProps {
   paciente: PacienteData
@@ -39,7 +41,12 @@ export default function TabRecetasAnteojos({
   onImprimirReceta
 }: TabRecetasAnteojosProps) {
   const { can, profile } = usePermissions()
+  const puedeEmitirDelegado = can('prescripciones', 'emitir_delegado')
   const canFirmarEmitir = can('prescripciones', 'firmar_emitir') && Boolean(profile?.geclisa_pre_id)
+  const [prestadorDeleg, setPrestadorDeleg] = useState<PrestadorDelegacionEstadoItem | null>(null)
+  const sesionBLista = Boolean(
+    prestadorDeleg && prestadorDeleg.permite_emision_delegada && prestadorDeleg.sesion_b_activa
+  )
   const [prestadoresLista, setPrestadoresLista] = useState<Array<{ id: string; nombre_apellido: string }>>([])
   const [prestadorAsignadoId, setPrestadorAsignadoId] = useState('')
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10))
@@ -207,7 +214,16 @@ export default function TabRecetasAnteojos({
       }
       return
     }
-    if (!sesionGeclisa?.activa) {
+    if (puedeEmitirDelegado) {
+      if (!prestadorDeleg?.prestador_id) {
+        setEstadoMsg({ type: 'warn', text: 'Seleccioná el prestador responsable para emitir la receta delegada.' })
+        return
+      }
+      if (!sesionBLista) {
+        setEstadoMsg({ type: 'warn', text: 'Cargá la sesión B del médico seleccionado antes de emitir.' })
+        return
+      }
+    } else if (!sesionGeclisa?.activa) {
       setEstadoMsg({ type: 'warn', text: 'Activá tu sesión personal de Geclisa para emitir y firmar la receta.' })
       onSolicitarLoginGeclisa?.()
       return
@@ -215,7 +231,7 @@ export default function TabRecetasAnteojos({
     setGuardando(true)
     setEstadoMsg(null)
     try {
-      const res = await prescripcionesApi.emitirDirecto({
+      const payload: Record<string, any> = {
         tipo: 'receta_anteojos',
         origen: 'historia_clinica',
         paciente_id: paciente.id,
@@ -233,7 +249,11 @@ export default function TabRecetasAnteojos({
         },
         enviar_whatsapp: enviarWhatsapp,
         telefono_confirmado: telefonoConfirmado || undefined,
-      })
+      }
+      if (puedeEmitirDelegado && prestadorDeleg?.prestador_id) {
+        payload.prestador_id = prestadorDeleg.prestador_id
+      }
+      const res = await prescripcionesApi.emitirDirecto(payload)
 
       setIdemKey(newIdempotencyKey())
       onRefreshPrescripciones?.()
@@ -288,18 +308,20 @@ export default function TabRecetasAnteojos({
             <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
               Nueva Prescripción Óptica (QBI2 + A5)
             </h2>
-            {sesionGeclisa?.activa ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
-                <CheckCircle2 className="w-3 h-3" /> Geclisa: {sesionGeclisa.geclisa_username}
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onSolicitarLoginGeclisa?.()}
-                className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
-              >
-                <KeyRound className="w-3 h-3" /> Activar Sesión Geclisa
-              </button>
+            {!puedeEmitirDelegado && (
+              sesionGeclisa?.activa ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
+                  <CheckCircle2 className="w-3 h-3" /> Geclisa: {sesionGeclisa.geclisa_username}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onSolicitarLoginGeclisa?.()}
+                  className="inline-flex items-center gap-1 rounded-full bg-amber-50 border border-amber-300 px-2 py-0.5 text-[10px] font-bold text-amber-800 hover:bg-amber-100"
+                >
+                  <KeyRound className="w-3 h-3" /> Activar Sesión Geclisa
+                </button>
+              )
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -323,6 +345,14 @@ export default function TabRecetasAnteojos({
             </button>
           </div>
         </div>
+
+        {puedeEmitirDelegado && (
+          <SelectorPrestadorDelegado
+            modo="B"
+            selectedPrestadorId={prestadorDeleg?.prestador_id || ''}
+            onSelectPrestador={setPrestadorDeleg}
+          />
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {/* Lejos */}
@@ -641,7 +671,7 @@ export default function TabRecetasAnteojos({
           </div>
           <button
             type="button"
-            disabled={guardando}
+            disabled={guardando || (puedeEmitirDelegado && !sesionBLista)}
             onClick={handleGuardar}
             className="px-4 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold transition-colors disabled:opacity-50"
           >

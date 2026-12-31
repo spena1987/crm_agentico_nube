@@ -8,8 +8,11 @@ import {
   newIdempotencyKey,
   prescripcionesApi,
   PrescripcionElectronica,
+  PrestadorDelegacionEstadoItem,
   SesionGeclisaEstado,
 } from '@/lib/prescripcionesApi'
+import { usePermissions } from '@/context/PermissionsContext'
+import SelectorPrestadorDelegado from './SelectorPrestadorDelegado'
 
 interface CompositorIndicacionCertificadoProps {
   pacienteId: string
@@ -32,6 +35,13 @@ export default function CompositorIndicacionCertificado({
   onSolicitarLoginGeclisa,
   onEmitida,
 }: CompositorIndicacionCertificadoProps) {
+  const { can } = usePermissions()
+  const puedeEmitirDelegado = can('prescripciones', 'emitir_delegado')
+  const [prestadorDeleg, setPrestadorDeleg] = useState<PrestadorDelegacionEstadoItem | null>(null)
+  const sesionBLista = Boolean(
+    prestadorDeleg && prestadorDeleg.permite_emision_delegada && prestadorDeleg.sesion_b_activa
+  )
+
   const [tipo, setTipo] = useState<'indicacion' | 'certificado'>('indicacion')
   const [plantillas, setPlantillas] = useState<any[]>([])
   const [selectedPlantillaId, setSelectedPlantillaId] = useState<string>('')
@@ -91,7 +101,16 @@ export default function CompositorIndicacionCertificado({
       setErrorMsg('Completá el texto de la indicación o certificado.')
       return
     }
-    if (!sesionGeclisa?.activa) {
+    if (puedeEmitirDelegado) {
+      if (!prestadorDeleg?.prestador_id) {
+        setErrorMsg('Seleccioná el prestador responsable para emitir en modo delegado.')
+        return
+      }
+      if (!sesionBLista) {
+        setErrorMsg('Cargá la sesión B del médico seleccionado antes de emitir.')
+        return
+      }
+    } else if (!sesionGeclisa?.activa) {
       onSolicitarLoginGeclisa()
       return
     }
@@ -101,7 +120,7 @@ export default function CompositorIndicacionCertificado({
     setAvisoFallback(null)
     const plan = habilitacion?.planes?.[0]
     try {
-      const res = await prescripcionesApi.emitirDirecto({
+      const payload: Record<string, any> = {
         tipo,
         origen: 'historia_clinica',
         paciente_id: pacienteId,
@@ -116,7 +135,11 @@ export default function CompositorIndicacionCertificado({
         texto_indicacion: texto.trim(),
         enviar_whatsapp: enviarWhatsapp,
         telefono_confirmado: enviarWhatsapp ? telefonoConfirmado : null,
-      })
+      }
+      if (puedeEmitirDelegado && prestadorDeleg?.prestador_id) {
+        payload.prestador_id = prestadorDeleg.prestador_id
+      }
+      const res = await prescripcionesApi.emitirDirecto(payload)
       if (res.prescripcion.estado === 'emitida_fallback_local') {
         setAvisoFallback(
           res.prescripcion.fallback_motivo ||
@@ -174,20 +197,30 @@ export default function CompositorIndicacionCertificado({
               Certificado
             </button>
           </div>
-          <button
-            type="button"
-            onClick={onSolicitarLoginGeclisa}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold border ${
-              sesionGeclisa?.activa
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                : 'border-amber-300 bg-amber-50 text-amber-900'
-            }`}
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            {sesionGeclisa?.activa ? `Geclisa: ${sesionGeclisa.geclisa_username}` : 'Activar Sesión'}
-          </button>
+          {!puedeEmitirDelegado && (
+            <button
+              type="button"
+              onClick={onSolicitarLoginGeclisa}
+              className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold border ${
+                sesionGeclisa?.activa
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : 'border-amber-300 bg-amber-50 text-amber-900'
+              }`}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {sesionGeclisa?.activa ? `Geclisa: ${sesionGeclisa.geclisa_username}` : 'Activar Sesión'}
+            </button>
+          )}
         </div>
       </div>
+
+      {puedeEmitirDelegado && (
+        <SelectorPrestadorDelegado
+          modo="B"
+          selectedPrestadorId={prestadorDeleg?.prestador_id || ''}
+          onSelectPrestador={setPrestadorDeleg}
+        />
+      )}
 
       {avisoFallback && (
         <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 font-medium">
@@ -324,7 +357,7 @@ export default function CompositorIndicacionCertificado({
         <button
           type="button"
           onClick={handleEmitir}
-          disabled={emitiendo || !texto.trim()}
+          disabled={emitiendo || !texto.trim() || (puedeEmitirDelegado && !sesionBLista)}
           className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
         >
           <Send className="h-3.5 w-3.5" />

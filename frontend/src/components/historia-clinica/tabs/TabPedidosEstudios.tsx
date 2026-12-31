@@ -6,7 +6,13 @@ import { PRESETS, ESTUDIOS, formatOjoLabel } from '../catalogos'
 import { Printer, Trash2, ClipboardList, Send, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 import { usePermissions } from '@/context/PermissionsContext'
-import { prescripcionesApi, PrescripcionElectronica, newIdempotencyKey } from '@/lib/prescripcionesApi'
+import {
+  prescripcionesApi,
+  PrescripcionElectronica,
+  PrestadorDelegacionEstadoItem,
+  newIdempotencyKey,
+} from '@/lib/prescripcionesApi'
+import SelectorPrestadorDelegado from '@/components/prescripciones/SelectorPrestadorDelegado'
 
 interface TabPedidosEstudiosProps {
   paciente: PacienteData
@@ -69,7 +75,12 @@ export default function TabPedidosEstudios({
   onRefreshPedidos,
 }: TabPedidosEstudiosProps) {
   const { can, profile } = usePermissions()
+  const puedeEmitirDelegado = can('prescripciones', 'emitir_delegado')
   const canFirmarEmitir = can('prescripciones', 'firmar_emitir') && Boolean(profile?.geclisa_pre_id)
+  const [prestadorDeleg, setPrestadorDeleg] = useState<PrestadorDelegacionEstadoItem | null>(null)
+  const sesionBLista = Boolean(
+    prestadorDeleg && prestadorDeleg.permite_emision_delegada && prestadorDeleg.sesion_b_activa
+  )
   const [prestadoresLista, setPrestadoresLista] = useState<Array<{ id: string; nombre_apellido: string }>>([])
   const [prestadorAsignadoId, setPrestadorAsignadoId] = useState('')
   const [borradorMsg, setBorradorMsg] = useState<string | null>(null)
@@ -223,11 +234,15 @@ export default function TabPedidosEstudios({
         await onRefreshPedidos?.()
         return
       }
-      // Flujo unificado: médicos emiten electrónicamente en Geclisa/QBI2 (1 firma/QR por lote, pimId=55)
-      if (canFirmarEmitir) {
+      // Flujo unificado: médicos (o delegados con sesión B activa) emiten electrónicamente en Geclisa/QBI2
+      if (canFirmarEmitir || puedeEmitirDelegado) {
+        if (puedeEmitirDelegado && (!prestadorDeleg?.prestador_id || !sesionBLista)) {
+          alert('Seleccioná el prestador responsable y cargá su sesión B antes de emitir.')
+          return
+        }
         setBorradorMsg(null)
         try {
-          const emitRes = await prescripcionesApi.emitirDirecto({
+          const payload: Record<string, any> = {
             tipo: 'pedido_estudios',
             origen: 'historia_clinica',
             paciente_id: paciente.id,
@@ -236,7 +251,11 @@ export default function TabPedidosEstudios({
             datos_estudios_json: { pedidos: batch },
             enviar_whatsapp: enviarWhatsapp,
             telefono_confirmado: telefonoConfirmado.trim() || undefined,
-          })
+          }
+          if (puedeEmitirDelegado && prestadorDeleg?.prestador_id) {
+            payload.prestador_id = prestadorDeleg.prestador_id
+          }
+          const emitRes = await prescripcionesApi.emitirDirecto(payload)
           const p = emitRes.prescripcion
           setBorradorMsg(
             p.estado === 'emitida_electronica'
@@ -339,6 +358,14 @@ export default function TabPedidosEstudios({
             </div>
           )}
         </div>
+
+        {puedeEmitirDelegado && (
+          <SelectorPrestadorDelegado
+            modo="B"
+            selectedPrestadorId={prestadorDeleg?.prestador_id || ''}
+            onSelectPrestador={setPrestadorDeleg}
+          />
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
           <div className="md:col-span-3">
@@ -509,7 +536,7 @@ export default function TabPedidosEstudios({
 
           <button
             type="button"
-            disabled={guardando}
+            disabled={guardando || (puedeEmitirDelegado && !sesionBLista)}
             onClick={handleGuardar}
             className="px-4 py-1.5 bg-[#0e7c86] hover:bg-[#0a636b] text-white rounded text-xs font-bold transition-colors disabled:opacity-50 flex items-center gap-1.5"
           >
