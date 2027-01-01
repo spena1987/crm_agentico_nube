@@ -9070,7 +9070,8 @@ def get_turnos_quirofano(
     quirofano_id: Optional[str] = None,
     cirujano_id: Optional[int] = None,
     estado: Optional[str] = None,
-    incluir_cancelados: bool = True
+    incluir_cancelados: bool = True,
+    paciente_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     if not supabase:
         return []
@@ -9082,6 +9083,8 @@ def get_turnos_quirofano(
             "asesorias_quirurgicas(medico_derivador_nombre, medico_derivador_matricula, practica_nombre, practica_codigo, ojo, checklist_prequirurgico)"
         )
         q = supabase.table("turnos_quirofano").select(select_expr)
+        if paciente_id:
+            q = q.eq("paciente_id", paciente_id)
         if fecha_desde:
             q = q.gte("fecha_cirugia", fecha_desde)
         if fecha_hasta:
@@ -9584,6 +9587,98 @@ def _norm_diop_cmp(val: Any) -> str:
         return s.upper()
 
 
+def resolve_effective_lio(
+    nodo_lio: Optional[Dict[str, Any]],
+    fallback: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Resolver único de LIO efectivo para HCE, modales de quirófano y Protocolo Quirúrgico PDF.
+    Retorna:
+      - effective_lens: los 6 campos ópticos vigentes (override si está activo, o plan médico principal).
+      - original_medical_plan: plan original sellado por el cirujano (preservado).
+      - is_overridden: bool indicando si existe un override activo desde quirófano.
+      - audit: { modificado_por, modificado_at, motivo } o None.
+      - estado_lio: 'sellado' | 'borrador' | 'pendiente'.
+    """
+    nodo = nodo_lio if isinstance(nodo_lio, dict) else {}
+    fb = fallback if isinstance(fallback, dict) else {}
+    opciones = list(nodo.get("opciones") or fb.get("lio_calculo_opciones") or [])
+    ppal = next(
+        (o for o in opciones if isinstance(o, dict) and o.get("tipo_opcion") == "principal"),
+        opciones[0] if (opciones and isinstance(opciones[0], dict)) else {},
+    )
+    ov = nodo.get("override_quirofano") if isinstance(nodo.get("override_quirofano"), dict) else (
+        fb.get("override_quirofano") if isinstance(fb.get("override_quirofano"), dict) else {}
+    )
+    is_overridden = bool(ov.get("activo"))
+    lente_qx = ov.get("lente_aplicado_quirofano") if (is_overridden and isinstance(ov.get("lente_aplicado_quirofano"), dict)) else {}
+    orig_med = (
+        ov.get("calculo_medico_original")
+        if isinstance(ov.get("calculo_medico_original"), dict)
+        else (
+            {
+                "modelo": ppal.get("modelo"),
+                "dioptria": ppal.get("dioptria"),
+                "es_torico": bool(ppal.get("es_torico")),
+                "torico_valor": ppal.get("torico_valor"),
+                "torico_eje": ppal.get("torico_eje"),
+                "lente_incision_grados": ppal.get("lente_incision_grados"),
+                "calculado_por": nodo.get("lio_calculado_por") or fb.get("lio_calculado_por"),
+                "calculado_at": nodo.get("lio_calculado_at") or fb.get("lio_calculado_at"),
+            }
+            if ppal
+            else None
+        )
+    )
+
+    src = lente_qx if is_overridden else (ppal or {})
+    effective_lens = {
+        "lente_tipo": src.get("modelo") or src.get("lente_tipo") or fb.get("lente_tipo") or "",
+        "lente_dioptria": src.get("dioptria") or src.get("lente_dioptria") or fb.get("lente_dioptria") or "",
+        "es_torico": bool(src.get("es_torico") if "es_torico" in src else fb.get("es_torico", False)),
+        "lente_torico_valor": src.get("torico_valor") if "torico_valor" in src else (
+            src.get("lente_torico_valor") if "lente_torico_valor" in src else fb.get("lente_torico_valor")
+        ),
+        "lente_torico_eje": src.get("torico_eje") if "torico_eje" in src else (
+            src.get("lente_torico_eje") if "lente_torico_eje" in src else fb.get("lente_torico_eje")
+        ),
+        "lente_incision_grados": src.get("lente_incision_grados") if "lente_incision_grados" in src else fb.get("lente_incision_grados"),
+    }
+
+    lio_calculado = bool(nodo.get("lio_calculado") if "lio_calculado" in nodo else fb.get("lio_calculado", False))
+    if lio_calculado:
+        estado_lio = "sellado"
+    elif len(opciones) > 0:
+        estado_lio = "borrador"
+    else:
+        estado_lio = "pendiente"
+
+    audit = (
+        {
+            "modificado_por": ov.get("modificado_por"),
+            "modificado_at": ov.get("modificado_at"),
+            "motivo": ov.get("motivo"),
+        }
+        if is_overridden
+        else None
+    )
+
+    return {
+        "effective_lens": effective_lens,
+        "original_medical_plan": orig_med,
+        "is_overridden": is_overridden,
+        "audit": audit,
+        "override_quirofano": ov if ov else {"activo": False},
+        "lio_calculado": lio_calculado,
+        "estado_lio": estado_lio,
+        "lio_calculado_por": nodo.get("lio_calculado_por") or fb.get("lio_calculado_por"),
+        "lio_calculado_at": nodo.get("lio_calculado_at") or fb.get("lio_calculado_at"),
+        "lio_formula": ppal.get("formula") or fb.get("lio_formula"),
+        "lio_target_refractivo": ppal.get("target_refractivo") or fb.get("lio_target_refractivo"),
+        "lio_calculo_opciones": opciones,
+    }
+
+
 def _procesar_lio_desde_quirofano(
     calc_prev: Optional[Dict[str, Any]],
     datos_turno: Dict[str, Any],
@@ -9611,6 +9706,8 @@ def _procesar_lio_desde_quirofano(
     t_eje_raw = datos_turno.get("lente_torico_eje")
     torico_valor_qx = str(t_val_raw).strip() if (es_torico_qx and t_val_raw not in (None, "", 0, "0")) else None
     torico_eje_qx = str(t_eje_raw).strip() if (es_torico_qx and t_eje_raw not in (None, "", 0, "0")) else None
+    inc_raw = datos_turno.get("lente_incision_grados")
+    incision_qx = str(inc_raw).strip() if inc_raw not in (None, "") else None
 
     usuario = str(datos_turno.get("usuario_operador") or datos_turno.get("modificado_por") or "Quirófano").strip()
     motivo = str(datos_turno.get("motivo_override") or "").strip() or None
@@ -9630,6 +9727,7 @@ def _procesar_lio_desde_quirofano(
             "es_torico": es_torico_qx,
             "torico_valor": torico_valor_qx,
             "torico_eje": torico_eje_qx,
+            "lente_incision_grados": incision_qx,
             "origen": "quirofano",
         }
         disc = _evaluar_discrepancia_comercial_clinica(
@@ -9664,12 +9762,14 @@ def _procesar_lio_desde_quirofano(
         es_t = bool(op.get("es_torico"))
         tv = str(op.get("torico_valor") or op.get("lente_torico_valor") or "").strip() if es_t else ""
         te = str(op.get("torico_eje") or op.get("lente_torico_eje") or "").strip() if es_t else ""
+        inc = str(op.get("lente_incision_grados") if op.get("lente_incision_grados") not in (None, "") else "").strip()
         return (
             str(op.get("modelo") or op.get("lente_tipo") or "").strip().upper(),
             _norm_diop_cmp(op.get("dioptria") or op.get("lente_dioptria")),
             es_t,
             "" if tv in ("0", "None") else tv.upper(),
             "" if te in ("0", "None") else te.upper(),
+            "" if inc == "None" else inc,
         )
 
     nuevo_op = {
@@ -9679,6 +9779,7 @@ def _procesar_lio_desde_quirofano(
         "es_torico": es_torico_qx,
         "torico_valor": torico_valor_qx,
         "torico_eje": torico_eje_qx,
+        "lente_incision_grados": incision_qx,
     }
     if _firma(nuevo_op) == _firma(op_vigente):
         return None
@@ -9693,6 +9794,7 @@ def _procesar_lio_desde_quirofano(
             "es_torico": bool(ppal_prev.get("es_torico")),
             "torico_valor": ppal_prev.get("torico_valor"),
             "torico_eje": ppal_prev.get("torico_eje"),
+            "lente_incision_grados": ppal_prev.get("lente_incision_grados"),
             "calculado_por": (calc_prev or {}).get("lio_calculado_por"),
             "calculado_at": (calc_prev or {}).get("lio_calculado_at"),
             "origen": (calc_prev or {}).get("origen_calculo") or "medico",
@@ -9710,6 +9812,7 @@ def _procesar_lio_desde_quirofano(
             "es_torico": bool(op_vigente.get("es_torico")),
             "torico_valor": op_vigente.get("torico_valor"),
             "torico_eje": op_vigente.get("torico_eje"),
+            "lente_incision_grados": op_vigente.get("lente_incision_grados"),
         },
         "nuevo": copy.deepcopy(nuevo_op),
     })
@@ -11773,8 +11876,16 @@ def obtener_prestador_por_cirujano(medico_id: Optional[Any] = None, medico_nombr
     if not supabase:
         return None
     try:
-        # 1. Búsqueda por geclisa_pre_id en BD Supabase
+        # 1. Búsqueda prioritaria por UUID (prestadores.id) o geclisa_pre_id en BD Supabase
         if medico_id:
+            try:
+                import uuid as _uuid_mod
+                _uuid_mod.UUID(str(medico_id))
+                res_uuid = supabase.table("prestadores").select("*").eq("id", str(medico_id)).limit(1).execute()
+                if res_uuid.data and len(res_uuid.data) > 0:
+                    return res_uuid.data[0]
+            except (ValueError, TypeError, AttributeError):
+                pass
             try:
                 mid_int = int(medico_id)
                 res = supabase.table("prestadores").select("*").eq("geclisa_pre_id", mid_int).execute()

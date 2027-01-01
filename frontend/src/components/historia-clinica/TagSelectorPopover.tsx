@@ -29,6 +29,7 @@ export default function TagSelectorPopover({
   disabled = false
 }: TagSelectorPopoverProps) {
   const [isOpen, setIsOpen] = useState(false)
+  const [alignRight, setAlignRight] = useState(false)
   const [search, setSearch] = useState('')
   const [newTagInput, setNewTagInput] = useState('')
   const containerRef = useRef<HTMLDivElement>(null)
@@ -125,15 +126,21 @@ export default function TagSelectorPopover({
       {/* Contenedor clickeable de tags */}
       <div
         onClick={() => {
-          if (!disabled) setIsOpen(!isOpen)
+          if (disabled) return
+          if (!isOpen) {
+            const rect = containerRef.current?.getBoundingClientRect()
+            const shouldAlignRight = Boolean(rect && rect.left + 336 > window.innerWidth && rect.right >= 336)
+            setAlignRight(shouldAlignRight)
+          }
+          setIsOpen(!isOpen)
         }}
         className={`min-h-[26px] p-1 border border-[#dde6ec] rounded transition-colors flex flex-wrap gap-1.5 items-center ${
           disabled ? 'bg-slate-100 cursor-default' : 'bg-white hover:border-[#0e7c86] cursor-pointer'
         }`}
       >
         {values.length === 0 ? (
-          <span className="text-[11px] text-[#728a99] italic flex items-center gap-1">
-            <Plus className="w-3 h-3 text-[#0e7c86]" /> {placeholder}
+          <span className="text-[11px] text-[#728a99] italic flex items-center gap-1 whitespace-nowrap">
+            <Plus className="w-3 h-3 text-[#0e7c86] flex-shrink-0" /> {placeholder}
           </span>
         ) : (
           values.map(val => {
@@ -174,8 +181,8 @@ export default function TagSelectorPopover({
       {isOpen && (
         <div
           ref={popoverRef}
-          className="absolute z-50 mt-1 w-[330px] bg-white border border-[#dde6ec] rounded-lg shadow-2xl flex flex-col max-h-[380px] overflow-hidden text-[#16323f]"
-          style={{ top: '100%', left: 0 }}
+          className="absolute z-50 mt-1 w-[330px] max-w-[calc(100vw-24px)] bg-white border border-[#dde6ec] rounded-lg shadow-2xl flex flex-col max-h-[380px] overflow-hidden text-[#16323f]"
+          style={alignRight ? { top: '100%', right: 0 } : { top: '100%', left: 0 }}
         >
           {/* Cabecera con buscador */}
           <div className="p-2 border-b border-[#eef3f6] flex items-center gap-2 bg-[#f7fafb]">

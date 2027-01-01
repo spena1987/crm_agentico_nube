@@ -20,7 +20,6 @@ import {
   Stethoscope
 } from 'lucide-react'
 import { BACKEND_URL as API_BASE_URL } from '@/lib/api'
-import { supabase } from '@/lib/supabase'
 
 interface LienzoIndicacionesConfig {
   titulo_documento: string
@@ -96,35 +95,17 @@ export default function IndicacionesTemplateDesignerCard() {
   const cargarConfiguracion = async () => {
     try {
       setLoading(true)
-      let data: any = null
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/settings`)
-        if (res.ok) {
-          data = await res.json()
-        }
-      } catch (e) {
-        console.warn('Error consultando /api/settings, fallback a Supabase:', e)
-      }
-
-      if (!data) {
-        const { data: dbData } = await (supabase as any)
-          .from('configuracion_sistema')
-          .select('valor')
-          .eq('clave', 'ajustes_crm')
-          .maybeSingle()
-        if (dbData && dbData.valor) {
-          data = dbData.valor
-        }
-      }
-
-      if (data) {
+      const res = await fetch(`${API_BASE_URL}/api/settings`)
+      if (res.ok) {
+        const data = await res.json()
         const lienzo = data.lienzo_indicaciones || {}
         const clinica = data.clinica || {}
         setConfig({
           ...DEFAULT_LIENZO,
           ...lienzo,
           nombre_institucion: lienzo.nombre_institucion || clinica.nombre || DEFAULT_LIENZO.nombre_institucion,
-          logo_url: lienzo.logo_url || clinica.logo_url || ''
+          logo_url: lienzo.logo_url || clinica.logo_url || '',
+          mostrar_firma: true,
         })
       }
     } catch (err) {
@@ -157,46 +138,19 @@ export default function IndicacionesTemplateDesignerCard() {
       setSaving(true)
       setFeedback(null)
 
-      let apiSaved = false
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/settings`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            lienzo_indicaciones: config
-          })
-        })
-        if (res.ok) apiSaved = true
-      } catch (apiErr) {
-        console.warn('API /api/settings no respondió, guardando en Supabase:', apiErr)
-      }
+      const res = await fetch(`${API_BASE_URL}/api/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lienzo_indicaciones: {
+            ...config,
+            mostrar_firma: true,
+          },
+        }),
+      })
 
-      const { data: currentDb } = await (supabase as any)
-        .from('configuracion_sistema')
-        .select('valor')
-        .eq('clave', 'ajustes_crm')
-        .maybeSingle()
-
-      const currentVal = currentDb && currentDb.valor ? (currentDb.valor as any) : {}
-      const newVal = {
-        ...currentVal,
-        lienzo_indicaciones: {
-          ...(currentVal.lienzo_indicaciones || {}),
-          ...config
-        }
-      }
-
-      const { error: dbError } = await (supabase as any)
-        .from('configuracion_sistema')
-        .upsert({
-          clave: 'ajustes_crm',
-          valor: newVal,
-          updated_at: new Date().toISOString(),
-          actualizado_por: 'admin_crm'
-        })
-
-      if (apiSaved || !dbError) {
-        setFeedback({ tipo: 'success', texto: '¡Lienzo maestro de indicaciones guardado exitosamente!' })
+      if (res.ok) {
+        setFeedback({ tipo: 'success', texto: '¡Lienzo maestro guardado exitosamente!' })
       } else {
         setFeedback({ tipo: 'error', texto: 'Error al guardar la configuración del lienzo.' })
       }
@@ -461,7 +415,7 @@ export default function IndicacionesTemplateDesignerCard() {
                 Arquitectura de Canvas Institucional (1 Lienzo para Muchas Indicaciones)
               </h4>
               <p className="text-slate-600 dark:text-slate-300 mt-1">
-                Este lienzo define la identidad visual común de las órdenes médicas y recetas. La redacción clínica específica (textos, fármacos, pautas de alarma) se administra de forma modular en <b>Ajustes &gt; Nomencladores &gt; Indicaciones Médicas</b>.
+                Este lienzo define la identidad visual común de <b>todos los documentos clínicos</b> (Indicaciones, Pedidos de Estudios, Recetas de Anteojos, Medicamentos y exportaciones de Historia Clínica). La redacción clínica específica se administra en <b>Ajustes &gt; Nomencladores &gt; Indicaciones Médicas</b>.
               </p>
             </div>
           </div>
@@ -697,20 +651,26 @@ export default function IndicacionesTemplateDesignerCard() {
                     />
                   </div>
 
-                  <div className="pt-2 flex items-center justify-between border-t border-[var(--border-color)]">
+                  <div className="pt-2 flex items-center justify-between border-t border-[var(--border-color)] gap-3">
                     <div>
-                      <span className="text-xs font-medium text-[var(--foreground)] block">
-                        Mostrar Firma y Sello del Cirujano al Pie
-                      </span>
-                      <span className="text-[10px] text-[var(--secondary)]">
-                        Imprime el nombre y matrícula profesional del médico al pie del documento.
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-medium text-[var(--foreground)]">
+                          Firma y Sello Médico al Pie
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                          Obligatoria por Ley 27.553
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-[var(--secondary)] block mt-0.5">
+                        Todos los documentos prescriptivos requieren firma, nombre y matrícula del médico. En contingencia en papel se reserva el espacio para firma hológrafa.
                       </span>
                     </div>
                     <input
                       type="checkbox"
-                      checked={config.mostrar_firma}
-                      onChange={(e) => setConfig({ ...config, mostrar_firma: e.target.checked })}
-                      className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
+                      checked={true}
+                      disabled
+                      readOnly
+                      className="w-4 h-4 rounded text-emerald-600 opacity-70 cursor-not-allowed shrink-0"
                     />
                   </div>
                 </div>

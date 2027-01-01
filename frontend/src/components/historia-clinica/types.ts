@@ -170,6 +170,41 @@ export type HceClaveCatalogo =
   | 'estereopsis'
   | 'packs_estudios'
 
+export type HceHerenciaModo = 'inherit' | 'extend' | 'custom'
+
+export type HceAjusteClave =
+  | 'hce_cuadros_base'
+  | 'hce_motivo_categorias'
+  | 'hce_cascada_clinica'
+
+export interface HceCuadrosBaseConfig {
+  orden_maestro: CuadroKey[]
+  cuadros_basicos: CuadroKey[]
+}
+
+export interface HceMotivoCategoriaDelta {
+  cuadros_extra: CuadroKey[]
+  cuadros_excluir: CuadroKey[]
+  es_postop: boolean
+}
+
+export interface HceMotivoCategoriasConfig {
+  categorias: Record<string, HceMotivoCategoriaDelta>
+}
+
+export interface HceCascadaClinicaConfig {
+  motivo_a_dx: Record<string, string[]>
+  dx_a_conducta: Record<string, string[]>
+}
+
+export interface HceAjustesGlobales {
+  hce_cuadros_base: HceCuadrosBaseConfig
+  hce_motivo_categorias: HceMotivoCategoriasConfig
+  hce_cascada_clinica: HceCascadaClinicaConfig
+}
+
+export type HceAjustesUpdatedAtMap = Record<HceAjusteClave, string | null>
+
 export interface HceCatalogoItem {
   id: string
   label: string
@@ -178,6 +213,9 @@ export interface HceCatalogoItem {
   activo: boolean
   orden: number
   cuadros_default?: CuadroKey[]
+  herencia_modo?: HceHerenciaModo
+  cuadros_extra?: CuadroKey[]
+  cuadros_excluir?: CuadroKey[]
   metadata?: Record<string, any>
 }
 
@@ -396,6 +434,7 @@ export interface PedidoEstudio {
   geclisa_sync_status?: string | null
   geclisa_sincronizado_en?: string | null
   geclisa_error?: string | null
+  prescripcion_id?: string | null
   created_at?: string
 }
 
@@ -426,4 +465,96 @@ export interface HistoriaOftalmoPayload {
   recetas_anteojos: RecetaAnteojos[]
   recetas_farmacos: RecetaFarmacos[]
   pedidos_estudios: PedidoEstudio[]
+}
+
+export interface CirugiaCompletadaHce {
+  turno_id: string
+  fecha_cx: string
+  ojo: string
+  cx_realizada: string
+  cirujano_nombre?: string
+  estado?: string
+}
+
+export interface OverrideQuirofanoHce {
+  activo?: boolean
+  calculo_medico_original?: {
+    modelo?: string | null
+    dioptria?: string | number | null
+    es_torico?: boolean
+    torico_valor?: string | number | null
+    torico_eje?: string | number | null
+    lente_incision_grados?: string | number | null
+    calculado_por?: string | null
+    calculado_at?: string | null
+  } | null
+  lente_aplicado_quirofano?: {
+    modelo?: string | null
+    dioptria?: string | number | null
+    es_torico?: boolean
+    torico_valor?: string | number | null
+    torico_eje?: string | number | null
+    lente_incision_grados?: string | number | null
+  } | null
+  modificado_por?: string | null
+  modificado_at?: string | null
+  motivo?: string | null
+}
+
+export interface LioResumenOjoHce {
+  lente_tipo?: string | null
+  lente_dioptria?: string | number | null
+  es_torico?: boolean
+  lente_torico_valor?: string | number | null
+  lente_torico_eje?: string | number | null
+  lente_incision_grados?: string | number | null
+  lio_calculado?: boolean
+  estado_lio?: 'sellado' | 'borrador' | 'pendiente' | string
+  lio_calculado_por?: string | null
+  lio_calculado_at?: string | null
+  lio_formula?: string | null
+  lio_target_refractivo?: string | null
+  override_quirofano?: OverrideQuirofanoHce | null
+}
+
+export interface TurnoQuirofanoHce extends LioResumenOjoHce {
+  id: string
+  paciente_id?: string
+  asesoria_id?: string | null
+  fecha_cirugia?: string | null
+  hora_inicio?: string | null
+  ojo?: string | null
+  practica_nombre?: string | null
+  cirujano_nombre?: string | null
+  estado?: string | null
+  consentimiento_estado?: string | null
+  consentimiento_pdf_url?: string | null
+  parte_quirurgico_pdf_url?: string | null
+  lio_stock_reservado?: boolean
+  asesorias_quirurgicas?: {
+    id?: string
+    practica_nombre?: string | null
+    estado?: string | null
+    fecha_definitiva_cirugia?: string | null
+  } | null
+}
+
+export interface AsesoriaQuirofanoHce extends LioResumenOjoHce {
+  id: string
+  paciente_id?: string
+  practica_nombre?: string | null
+  ojo?: string | null
+  cirujano_nombre?: string | null
+  estado?: string | null
+  fecha_definitiva_cirugia?: string | null
+  created_at?: string | null
+  lio_por_ojo?: Record<string, LioResumenOjoHce>
+}
+
+export interface QuirofanoPacienteHceResponse {
+  success: boolean
+  paciente_id: string
+  turnos: TurnoQuirofanoHce[]
+  asesorias_sin_turno: AsesoriaQuirofanoHce[]
+  cirugias_completadas: CirugiaCompletadaHce[]
 }

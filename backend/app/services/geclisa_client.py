@@ -29,6 +29,7 @@ _redis_client_initialized: bool = False
 _geclisa_bulkhead = threading.Semaphore(3)
 _CIRCUIT_REDIS_KEY = "geclisa:circuit_open_until"
 _CATALOG_SYNC_CIRCUIT_REDIS_KEY = "geclisa:catalog_sync_circuit_open_until"
+_PATIENT_SEARCH_CIRCUIT_REDIS_KEY = "geclisa:patient_search_circuit_open_until"
 _ELEMENTOS_TIPOS_CACHE_KEY = "geclisa:elementos_tipos:v1"
 
 
@@ -152,6 +153,7 @@ class GeclisaClient:
         self._token_lock = threading.Lock()
         self._circuit_open_until: float = 0.0
         self._catalog_circuit_open_until: float = 0.0
+        self._patient_search_circuit_open_until: float = 0.0
 
         # Caché en memoria para stock de LIOs (TTL 45 segundos)
         self._stock_lotes_cache: Dict[int, Any] = {}
@@ -168,6 +170,8 @@ class GeclisaClient:
     def _circuit_keys(self, circuit_scope: str = "default"):
         if circuit_scope == "catalog_sync":
             return "_catalog_circuit_open_until", _CATALOG_SYNC_CIRCUIT_REDIS_KEY
+        if circuit_scope == "patient_search":
+            return "_patient_search_circuit_open_until", _PATIENT_SEARCH_CIRCUIT_REDIS_KEY
         return "_circuit_open_until", _CIRCUIT_REDIS_KEY
 
     def _is_circuit_open(self, circuit_scope: str = "default") -> bool:
@@ -822,6 +826,155 @@ class GeclisaClient:
         Busca al paciente directamente por su ID de Ficha en Geclisa.
         """
         return self.obtener_ficha_completa(ficha_id)
+
+    def _map_search_exception_status(self, exc: Exception) -> str:
+        """Mapea excepciones de red/concurrencia a códigos de estado para búsqueda clínica."""
+        if isinstance(exc, GeclisaBulkheadFull):
+            return "bulkhead_full"
+        if isinstance(exc, requests.exceptions.Timeout):
+            return "timeout"
+        if "circuit breaker" in str(exc).lower():
+            return "circuit_open"
+        return "degraded"
+
+    def _normalizar_item_busqueda_geclisa(self, item: dict) -> dict:
+        """
+        Normaliza un item devuelto por GET /api/Pacientes o GET /api/Pacientes/Patient
+        sin ejecutar llamadas adicionales de cobertura (enriquecimiento diferido al importar).
+        """
+        raw_id = item.get("id") or item.get("fichaId") or item.get("ficId")
+        ficha_id = int(raw_id) if raw_id is not None and str(raw_id).isdigit() else None
+        nombre = str(item.get("nombre") or item.get("ficNombre") or "").strip()
+        apellido = str(item.get("apellido") or item.get("ficApe") or item.get("ficApellido") or "").strip()
+        nombre_completo = f"{apellido}, {nombre}".strip(" ,") if apellido else nombre
+
+        dni = self._normalizar_documento_numerico(item.get("nroDoc") or item.get("ficNrodoc"))
+        nro_hc = str(item.get("nroHc") or item.get("ficHistoriac") or "").strip() or None
+        celular = str(item.get("celular") or item.get("ficCel") or "").strip() or None
+        telefono_fijo = str(item.get("telefono") or item.get("ficTele") or "").strip() or None
+        telefono = celular or telefono_fijo
+        email = str(item.get("email") or item.get("ficEmail") or "").strip() or None
+        fecha_nac = item.get("fechaNacimiento") or item.get("ficFechanac")
+        if fecha_nac and "T" in str(fecha_nac):
+            fecha_nac = str(fecha_nac).split("T")[0]
+        sexo = str(item.get("sexo") or item.get("ficSexo") or "").strip() or None
+        tipo_doc = str(item.get("tipoDoc") or item.get("ficTipodoc") or "").strip() or None
+
+        return {
+            "id": f"geclisa_{ficha_id}" if ficha_id else None,
+            "nombre": nombre_completo or "Paciente Geclisa",
+            "nombre_pila": nombre,
+            "apellido": apellido,
+            "dni": dni or None,
+            "tipo_documento": tipo_doc,
+            "nro_hc": nro_hc,
+            "geclisa_ficha_id": ficha_id,
+            "telefono": telefono,
+            "celular": celular,
+            "telefono_fijo": telefono_fijo,
+            "email": email,
+            "fecha_nacimiento": fecha_nac,
+            "sexo": sexo,
+            "obra_social": None,
+            "plan_cobertura": None,
+            "nro_afiliado": None,
+            "direccion": None,
+            "medico_cabecera": None,
+            "origen": "geclisa",
+            "ya_en_crm": False,
+            "requiere_enriquecimiento": True,
+        }
+
+    def buscar_paciente_por_nro_hc_exacto(self, nro_hc: str, timeout: float = 4.5) -> dict:
+        """
+        Consulta coincidencia exacta por nroHc en Geclisa.
+        Ruta: GET /api/Pacientes?nroHc={val}&PageIndex=1&PageSize=5
+        Envelope real: {"data": [...], "pageIndex": int, "totalPages": int, "totalItems": int}
+        """
+        nro_hc_limpio = str(nro_hc or "").strip()
+        if not nro_hc_limpio:
+            return {"status": "ok", "items": [], "total_items": 0, "error": None}
+
+        if self._is_circuit_open("patient_search"):
+            return {"status": "circuit_open", "items": [], "total_items": 0, "error": "circuit_open"}
+
+        url = f"{self.base_url}/api/Pacientes"
+        try:
+            headers = self._get_headers()
+            response = self._do_request(
+                "GET",
+                url,
+                headers=headers,
+                params={"nroHc": nro_hc_limpio, "PageIndex": 1, "PageSize": 5},
+                circuit_scope="patient_search",
+                use_bulkhead=True,
+                max_attempts=1,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+            raw_items = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            total_items = int(data.get("totalItems", len(raw_items))) if isinstance(data, dict) else len(raw_items)
+
+            items = [
+                self._normalizar_item_busqueda_geclisa(it)
+                for it in raw_items
+                if isinstance(it, dict) and it.get("pacienteHabilitado") is not False
+            ]
+            return {"status": "ok", "items": items, "total_items": total_items, "error": None}
+        except Exception as exc:
+            status = self._map_search_exception_status(exc)
+            logger.warning(f"[Geclisa] Error en buscar_paciente_por_nro_hc_exacto({nro_hc_limpio}): {status} - {exc}")
+            return {"status": status, "items": [], "total_items": 0, "error": str(exc)}
+
+    def buscar_pacientes_paginado(self, query: str, page_size: int = 15, timeout: float = 4.5) -> dict:
+        """
+        Búsqueda paginada en Geclisa por apellido/nombre, DNI o subcadena de nroHc.
+        Ruta: GET /api/Pacientes/Patient?searchString={q}&PageIndex=1&PageSize={page_size}
+        Envelope real: {"data": [...], "pageIndex": int, "totalPages": int, "totalItems": int}
+        """
+        sanitized = " ".join(str(query or "").replace(",", " ").split()).strip()
+        if not sanitized:
+            return {"status": "ok", "items": [], "total_items": 0, "has_more": False, "error": None}
+
+        if self._is_circuit_open("patient_search"):
+            return {"status": "circuit_open", "items": [], "total_items": 0, "has_more": False, "error": "circuit_open"}
+
+        url = f"{self.base_url}/api/Pacientes/Patient"
+        try:
+            headers = self._get_headers()
+            response = self._do_request(
+                "GET",
+                url,
+                headers=headers,
+                params={"searchString": sanitized, "PageIndex": 1, "PageSize": page_size},
+                circuit_scope="patient_search",
+                use_bulkhead=True,
+                max_attempts=1,
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+            raw_items = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+            total_items = int(data.get("totalItems", len(raw_items))) if isinstance(data, dict) else len(raw_items)
+
+            items = [
+                self._normalizar_item_busqueda_geclisa(it)
+                for it in raw_items
+                if isinstance(it, dict) and it.get("pacienteHabilitado") is not False
+            ]
+            has_more = total_items > len(raw_items)
+            return {
+                "status": "ok",
+                "items": items,
+                "total_items": total_items,
+                "has_more": has_more,
+                "error": None,
+            }
+        except Exception as exc:
+            status = self._map_search_exception_status(exc)
+            logger.warning(f"[Geclisa] Error en buscar_pacientes_paginado('{sanitized}'): {status} - {exc}")
+            return {"status": status, "items": [], "total_items": 0, "has_more": False, "error": str(exc)}
 
     def buscar_prestadores(self, query: str = "") -> list:
         """
@@ -1634,7 +1787,9 @@ class GeclisaClient:
         me_id: Optional[int] = None,
         pre_id: Optional[int] = None,
         esp_id: Optional[int] = None,
-        tev_cod: str = "HC"
+        tev_cod: str = "HC",
+        token_override: Optional[str] = None,
+        exclude_hc_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Inserta o actualiza una evolución clínica de texto libre estructurado en Geclisa.
@@ -1643,7 +1798,9 @@ class GeclisaClient:
         - Si hc_id es None o 0: Se inserta un nuevo registro y Geclisa asigna el próximo hcId.
         - Si hc_id > 0: Geclisa actualiza la evolución existente.
         """
-        token = self._obtener_token()
+        clean_override = (token_override or "").strip()
+        used_physician_token = bool(clean_override)
+        token = clean_override or self._obtener_token()
         url = f"{self.base_url}/api/Pantallas/texto-libre/{tev_cod}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -1711,14 +1868,24 @@ class GeclisaClient:
             if not assigned_hc_id and resp.text and resp.text.strip().isdigit():
                 assigned_hc_id = int(resp.text.strip())
 
-            # Si era nuevo y no vino el hcId en la respuesta, lo rescatamos consultando las evoluciones recientes
+            # Si era nuevo y no vino el hcId en la respuesta, intentar rescate seguro por coincidencia de contenido
             if not assigned_hc_id and not target_hc_id:
                 try:
                     resumen = self.obtener_historia_clinica_resumen(int(ficha_id))
                     if resumen and resumen.get("encontrado"):
                         evs = resumen.get("evoluciones_recientes") or []
-                        if evs:
-                            assigned_hc_id = evs[0].get("hc_id")
+                        probe = " ".join((evolucion or "").split())[:60].lower()
+                        excl_int = int(exclude_hc_id) if (exclude_hc_id and int(exclude_hc_id) > 0) else None
+                        for ev in evs:
+                            cand_id = ev.get("hc_id")
+                            if not cand_id:
+                                continue
+                            if excl_int is not None and int(cand_id) == excl_int:
+                                continue
+                            cand_text = " ".join(str(ev.get("evolucion") or ev.get("texto") or "").split()).lower()
+                            if probe and cand_text and probe in cand_text:
+                                assigned_hc_id = cand_id
+                                break
                 except Exception as ex_rec:
                     logger.warning(f"No se pudo recuperar hcId de evoluciones recientes: {ex_rec}")
 
@@ -1727,7 +1894,7 @@ class GeclisaClient:
                 modulo="GECLISA",
                 accion="GRABAR_TEXTO_LIBRE_HC",
                 mensaje=f"Evolución grabada en Geclisa para ficha #{ficha_id} (hcId asignado: {assigned_hc_id})",
-                detalles={"hc_id": assigned_hc_id, "tev_cod": tev_cod},
+                detalles={"hc_id": assigned_hc_id, "tev_cod": tev_cod, "used_physician_token": used_physician_token},
                 duracion_ms=duracion,
                 http_status=resp.status_code
             )
@@ -1735,6 +1902,7 @@ class GeclisaClient:
             return {
                 "success": True,
                 "hc_id": assigned_hc_id,
+                "used_physician_token": used_physician_token,
                 "data": res_data
             }
 
@@ -1746,14 +1914,26 @@ class GeclisaClient:
                 "error": str(e)
             }
 
-    def eliminar_hc(self, hc_id: int) -> Dict[str, Any]:
+    def eliminar_hc(
+        self,
+        hc_id: int,
+        token_override: Optional[str] = None,
+        allow_technical_fallback: bool = True,
+    ) -> Dict[str, Any]:
         """
         Elimina una evolución en Geclisa.
         Ruta: DELETE /api/HistoriaClinica/eliminar-hc/{hcId}
         """
         if not hc_id or int(hc_id) <= 0:
             return {"success": False, "error": "hcId inválido"}
-        token = self._obtener_token()
+        clean_override = (token_override or "").strip()
+        used_physician_token = bool(clean_override)
+        if clean_override:
+            token = clean_override
+        elif allow_technical_fallback:
+            token = self._obtener_token()
+        else:
+            return {"success": False, "error": "Se requiere sesión médica activa en Geclisa para eliminar la evolución previa."}
         url = f"{self.base_url}/api/HistoriaClinica/eliminar-hc/{hc_id}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -1761,10 +1941,15 @@ class GeclisaClient:
         }
         t_start = time.time()
         try:
-            resp = self._do_request("DELETE", url, headers=headers, timeout=15)
+            resp = self._do_request("DELETE", url, headers=headers, timeout=15, allow_retry=False)
             duracion = int((time.time() - t_start) * 1000)
             if resp.status_code >= 400:
-                return {"success": False, "status_code": resp.status_code, "error": resp.text}
+                return {
+                    "success": False,
+                    "status_code": resp.status_code,
+                    "used_physician_token": used_physician_token,
+                    "error": resp.text,
+                }
 
             res_data = None
             try:
@@ -1772,18 +1957,19 @@ class GeclisaClient:
             except Exception:
                 res_data = resp.text
 
-            return {"success": True, "hc_id": hc_id, "data": res_data}
+            return {"success": True, "hc_id": hc_id, "used_physician_token": used_physician_token, "data": res_data}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "used_physician_token": used_physician_token, "error": str(e)}
 
-    def validar_editar_eliminar_hc(self, hc_id: int) -> Dict[str, Any]:
+    def validar_editar_eliminar_hc(self, hc_id: int, token_override: Optional[str] = None) -> Dict[str, Any]:
         """
         Consulta si una evolución en Geclisa puede ser editada o eliminada según las reglas de negocio.
         Ruta: GET /api/HistoriaClinica/validar-editar-eliminar-hc/{hcId}
         """
         if not hc_id or int(hc_id) <= 0:
             return {"permitido": True, "mensaje": "Registro nuevo sin sincronizar previo"}
-        token = self._obtener_token()
+        clean_override = (token_override or "").strip()
+        token = clean_override or self._obtener_token()
         url = f"{self.base_url}/api/HistoriaClinica/validar-editar-eliminar-hc/{hc_id}"
         headers = {
             "Authorization": f"Bearer {token}",
@@ -3120,6 +3306,15 @@ class GeclisaClient:
             "GET", "/api/mis-pacientes/prestadores-cronogramas-vigentes", token_override
         )
 
+    def get_cronogramas_turnos(self, vigencia_al: str, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "POST",
+            "/api/Cronogramas/cronogramas-turnos",
+            token_override,
+            json_body={"vigenciaAl": vigencia_al, "servicios": []},
+            allow_retry=False,
+        )
+
     def get_niveles_privacidad(self, token_override: str) -> Any:
         return self._request_with_physician_token("GET", "/api/Taxonomy/niveles-privacidad", token_override)
 
@@ -3259,6 +3454,21 @@ class GeclisaClient:
             f"/api/Atenciones/validar-carga/{me_id}",
             token_override,
             params=params,
+        )
+
+    def get_turno_detalle(self, turno_id: int, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            f"/api/Turnos/{int(turno_id)}",
+            token_override,
+            allow_404_none=True,
+        )
+
+    def get_obras_sociales_all(self, token_override: str) -> Any:
+        return self._request_with_physician_token(
+            "GET",
+            "/api/ObrasSociales/all",
+            token_override,
         )
 
 # Instancia global reutilizable

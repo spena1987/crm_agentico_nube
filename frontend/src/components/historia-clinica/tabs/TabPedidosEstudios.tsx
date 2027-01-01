@@ -4,10 +4,14 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { ConsultaOftalmo, EstudiosConfigEfectiva, HceConfigMap, PedidoEstudios, PacienteData } from '../types'
 import { PRESETS, ESTUDIOS, formatOjoLabel } from '../catalogos'
 import { Printer, Trash2, ClipboardList, Send, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react'
+import { apiFetch } from '@/lib/api'
+import { usePermissions } from '@/context/PermissionsContext'
+import { prescripcionesApi, PrescripcionElectronica, newIdempotencyKey } from '@/lib/prescripcionesApi'
 
 interface TabPedidosEstudiosProps {
   paciente: PacienteData
   pedidos: PedidoEstudios[]
+  prescripciones?: PrescripcionElectronica[]
   consultas?: ConsultaOftalmo[]
   hceConfig?: HceConfigMap
   estudiosConfig?: EstudiosConfigEfectiva | null
@@ -21,6 +25,7 @@ interface TabPedidosEstudiosProps {
   onImprimirLotePdf?: (loteId: string) => Promise<void>
   onReenviarLoteWhatsapp?: (loteId: string, telefono: string) => Promise<void>
   onSincronizarLoteGeclisa?: (loteId: string) => Promise<void>
+  onRefreshPedidos?: () => Promise<void> | void
 }
 
 function getUltimaRxManifiesta(consultas: ConsultaOftalmo[]): { texto: string; fecha: string } | null {
@@ -51,6 +56,7 @@ function isCvcStudy(name: string): boolean {
 export default function TabPedidosEstudios({
   paciente,
   pedidos,
+  prescripciones = [],
   consultas = [],
   estudiosConfig,
   onAddPedido,
@@ -59,8 +65,14 @@ export default function TabPedidosEstudios({
   onImprimirPedido,
   onImprimirLotePdf,
   onReenviarLoteWhatsapp,
-  onSincronizarLoteGeclisa
+  onSincronizarLoteGeclisa,
+  onRefreshPedidos,
 }: TabPedidosEstudiosProps) {
+  const { can, profile } = usePermissions()
+  const canFirmarEmitir = can('prescripciones', 'firmar_emitir') && Boolean(profile?.geclisa_pre_id)
+  const [prestadoresLista, setPrestadoresLista] = useState<Array<{ id: string; nombre_apellido: string }>>([])
+  const [prestadorAsignadoId, setPrestadorAsignadoId] = useState('')
+  const [borradorMsg, setBorradorMsg] = useState<string | null>(null)
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10))
   const [diagnostico, setDiagnostico] = useState('')
   const [ojo, setOjo] = useState<'OD' | 'OI' | 'AO'>('AO')
@@ -189,6 +201,61 @@ export default function TabPedidosEstudios({
           observaciones: obsFinal
         }
       })
+      if (!canFirmarEmitir) {
+        if (!prestadorAsignadoId) {
+          alert('Seleccioná el médico firmante para enviar el borrador a la Bandeja de Firma.')
+          return
+        }
+        setBorradorMsg(null)
+        await prescripcionesApi.crearBorrador({
+          tipo: 'pedido_estudios',
+          origen: 'historia_clinica',
+          paciente_id: paciente.id,
+          prestador_asignado_id: prestadorAsignadoId,
+          idempotency_key: newIdempotencyKey(),
+          diagnostico: diagnostico || undefined,
+          datos_estudios_json: { pedidos: batch },
+        })
+        setBorradorMsg('Borrador de pedido de estudios enviado a la Bandeja de Firma Médica.')
+        setEstudiosSeleccionados([])
+        setObservaciones('')
+        setActivePreset('')
+        await onRefreshPedidos?.()
+        return
+      }
+      // Flujo unificado: médicos emiten electrónicamente en Geclisa/QBI2 (1 firma/QR por lote, pimId=55)
+      if (canFirmarEmitir) {
+        setBorradorMsg(null)
+        try {
+          const emitRes = await prescripcionesApi.emitirDirecto({
+            tipo: 'pedido_estudios',
+            origen: 'historia_clinica',
+            paciente_id: paciente.id,
+            idempotency_key: newIdempotencyKey(),
+            diagnostico: diagnostico || undefined,
+            datos_estudios_json: { pedidos: batch },
+            enviar_whatsapp: enviarWhatsapp,
+            telefono_confirmado: telefonoConfirmado.trim() || undefined,
+          })
+          const p = emitRes.prescripcion
+          setBorradorMsg(
+            p.estado === 'emitida_electronica'
+              ? 'Orden de estudios emitida y firmada electrónicamente en QBI2.'
+              : `Orden de estudios emitida en contingencia local: ${p.fallback_motivo || 'sin validación QBI2'}.`
+          )
+          setEstudiosSeleccionados([])
+          setObservaciones('')
+          setActivePreset('')
+          await onRefreshPedidos?.()
+          if (p.id) {
+            await prescripcionesApi.abrirPdf(p.id).catch(() => {})
+          }
+          return
+        } catch (err: any) {
+          alert(err?.message || 'Error al emitir la orden de estudios electrónicamente.')
+          return
+        }
+      }
       if (onAddPedidos) {
         await onAddPedidos(batch, {
           enviarWhatsapp,
@@ -204,7 +271,7 @@ export default function TabPedidosEstudios({
     }
   }
 
-  // Agrupar historial por lote_id (manteniendo orden cronológico descendente)
+  // Agrupar historial por lote_id (orden cronológico descendente: primero lo más reciente)
   const lotesAgrupados = useMemo(() => {
     const groups = new Map<string, PedidoEstudios[]>()
     for (const p of pedidos) {
@@ -213,11 +280,21 @@ export default function TabPedidosEstudios({
       arr.push(p)
       groups.set(key, arr)
     }
-    return Array.from(groups.entries()).map(([loteId, items]) => ({
-      loteId,
-      items,
-      first: items[0]
-    }))
+    return Array.from(groups.entries())
+      .map(([loteId, items]) => ({
+        loteId,
+        items,
+        first: items[0]
+      }))
+      .sort((a, b) => {
+        const fechaA = (a.first.fecha || '').slice(0, 10)
+        const fechaB = (b.first.fecha || '').slice(0, 10)
+        if (fechaB !== fechaA) return fechaB.localeCompare(fechaA)
+        const createdA = a.first.created_at || ''
+        const createdB = b.first.created_at || ''
+        if (createdB !== createdA) return createdB.localeCompare(createdA)
+        return (b.loteId || '').localeCompare(a.loteId || '')
+      })
   }, [pedidos])
 
   return (
@@ -376,25 +453,57 @@ export default function TabPedidosEstudios({
         </div>
 
         {/* Patrón WhatsApp al emitir + botón Generar */}
+        {borradorMsg && (
+          <div className="rounded-md px-3 py-2 text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-800">
+            {borradorMsg}
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#eef3f6]">
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#16323f] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={enviarWhatsapp}
-                onChange={e => setEnviarWhatsapp(e.target.checked)}
-                className="accent-[#0e7c86]"
-              />
-              Enviar por WhatsApp al emitir
-            </label>
-            {enviarWhatsapp && (
-              <input
-                type="text"
-                value={telefonoConfirmado}
-                onChange={e => setTelefonoConfirmado(e.target.value)}
-                placeholder="Teléfono WhatsApp destino"
-                className="rounded-lg border border-[#dde6ec] px-2.5 py-1 text-xs w-48 focus:border-[#0e7c86] outline-none"
-              />
+            {!canFirmarEmitir && (
+              <select
+                value={prestadorAsignadoId}
+                onChange={e => setPrestadorAsignadoId(e.target.value)}
+                onFocus={() => {
+                  if (prestadoresLista.length === 0) {
+                    apiFetch('/api/prestadores?activo=true')
+                      .then(r => (r.ok ? r.json() : []))
+                      .then(data => {
+                        const list = Array.isArray(data) ? data : data?.prestadores || []
+                        setPrestadoresLista(list)
+                      })
+                      .catch(() => {})
+                  }
+                }}
+                className="border border-amber-300 bg-amber-50 rounded px-2 py-1 text-xs font-semibold text-amber-900"
+              >
+                <option value="">Seleccionar médico firmante...</option>
+                {prestadoresLista.map(pr => (
+                  <option key={pr.id} value={pr.id}>{pr.nombre_apellido}</option>
+                ))}
+              </select>
+            )}
+            {canFirmarEmitir && (
+              <>
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#16323f] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enviarWhatsapp}
+                    onChange={e => setEnviarWhatsapp(e.target.checked)}
+                    className="accent-[#0e7c86]"
+                  />
+                  Enviar por WhatsApp al emitir
+                </label>
+                {enviarWhatsapp && (
+                  <input
+                    type="text"
+                    value={telefonoConfirmado}
+                    onChange={e => setTelefonoConfirmado(e.target.value)}
+                    placeholder="Teléfono WhatsApp destino"
+                    className="rounded-lg border border-[#dde6ec] px-2.5 py-1 text-xs w-48 focus:border-[#0e7c86] outline-none"
+                  />
+                )}
+              </>
             )}
           </div>
 
@@ -406,8 +515,10 @@ export default function TabPedidosEstudios({
           >
             <Send className="w-3.5 h-3.5" />
             {guardando
-              ? 'Emitiendo...'
-              : `Emitir ${estudiosSeleccionados.length || ''} ${estudiosSeleccionados.length === 1 ? 'Orden' : 'Órdenes'}`}
+              ? (canFirmarEmitir ? 'Emitiendo...' : 'Enviando a bandeja...')
+              : canFirmarEmitir
+              ? `Emitir ${estudiosSeleccionados.length || ''} ${estudiosSeleccionados.length === 1 ? 'Orden' : 'Órdenes'}`
+              : 'Enviar a Bandeja de Firma'}
           </button>
         </div>
       </div>
@@ -425,13 +536,16 @@ export default function TabPedidosEstudios({
         ) : (
           <div className="space-y-2.5">
             {lotesAgrupados.map(({ loteId, items, first }) => {
-              const waStatus = first.whatsapp_status
+              const prescId = first.prescripcion_id || items.find(it => it.prescripcion_id)?.prescripcion_id || null
+              const presc = prescId ? prescripciones.find(pr => pr.id === prescId) : undefined
+              const esAnulada = presc?.estado === 'anulada' || first.whatsapp_status === 'anulado'
+              const waStatus = presc?.whatsapp_status || first.whatsapp_status
               const todosEnGeclisa = items.every(it => Boolean(it.geclisa_im_id))
               const geclisaErrorMsg = items.find(it => it.geclisa_error)?.geclisa_error
               return (
                 <div
                   key={loteId}
-                  className="p-3 rounded-lg border border-[#dde6ec] bg-[#f7fafb] space-y-2"
+                  className={`p-3 rounded-lg border space-y-2 ${esAnulada ? 'border-slate-300 bg-slate-50 opacity-75' : 'border-[#dde6ec] bg-[#f7fafb]'}`}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
@@ -444,7 +558,16 @@ export default function TabPedidosEstudios({
                       {first.diagnostico && (
                         <span className="text-[#0e7c86] font-semibold">({first.diagnostico})</span>
                       )}
-                      {todosEnGeclisa ? (
+                      {esAnulada ? (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-200 text-slate-700 border border-slate-300">
+                          Anulada
+                        </span>
+                      ) : prescId ? (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" />
+                          {presc?.estado === 'emitida_fallback_local' ? 'Contingencia local' : `Firmada QBI2 (#${first.geclisa_im_id || ''})`}
+                        </span>
+                      ) : todosEnGeclisa ? (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#e6f5ec] text-[#1a7f4b] border border-[#b8e5cb] inline-flex items-center gap-1">
                           <CheckCircle2 className="w-3 h-3" />
                           Geclisa ({items.length === 1 ? `#${first.geclisa_im_id}` : `${items.length}/${items.length}`})
@@ -458,16 +581,16 @@ export default function TabPedidosEstudios({
                           Geclisa pendiente
                         </span>
                       ) : null}
-                      {waStatus === 'enviado' && (
+                      {!esAnulada && waStatus === 'enviado' && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1">
                           <CheckCircle2 className="w-3 h-3" />
                           WhatsApp enviado
                         </span>
                       )}
-                      {waStatus === 'error' && (
+                      {!esAnulada && (waStatus === 'error' || waStatus === 'fallido') && (
                         <span
                           className="text-[10px] font-bold px-2 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 inline-flex items-center gap-1"
-                          title={first.whatsapp_error || undefined}
+                          title={presc?.whatsapp_error || first.whatsapp_error || undefined}
                         >
                           <AlertTriangle className="w-3 h-3" />
                           WhatsApp error
@@ -476,7 +599,16 @@ export default function TabPedidosEstudios({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {onImprimirLotePdf ? (
+                      {prescId ? (
+                        <button
+                          type="button"
+                          onClick={() => void prescripcionesApi.abrirPdf(prescId).catch(err => alert(err?.message || 'No se pudo abrir el PDF firmado.'))}
+                          className="px-2.5 py-1 bg-white border border-[#dde6ec] hover:bg-[#e4f3f4] text-[#0e7c86] rounded text-xs font-bold flex items-center gap-1"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          PDF QBI2 ({items.length} {items.length === 1 ? 'hoja' : 'hojas'})
+                        </button>
+                      ) : onImprimirLotePdf ? (
                         <button
                           type="button"
                           onClick={() => onImprimirLotePdf(loteId)}
@@ -496,7 +628,7 @@ export default function TabPedidosEstudios({
                         </button>
                       )}
 
-                      {!todosEnGeclisa && onSincronizarLoteGeclisa && (
+                      {!prescId && !todosEnGeclisa && onSincronizarLoteGeclisa && (
                         <button
                           type="button"
                           disabled={sincronizandoGeclisaLote === loteId}
@@ -515,7 +647,7 @@ export default function TabPedidosEstudios({
                         </button>
                       )}
 
-                      {onReenviarLoteWhatsapp && (
+                      {!esAnulada && (prescId || onReenviarLoteWhatsapp) && (
                         <button
                           type="button"
                           disabled={reenviandoLote === loteId}
@@ -524,7 +656,15 @@ export default function TabPedidosEstudios({
                             if (tel === null) return
                             setReenviandoLote(loteId)
                             try {
-                              await onReenviarLoteWhatsapp(loteId, tel)
+                              if (prescId) {
+                                await prescripcionesApi.enviarWhatsapp(prescId, tel)
+                                await onRefreshPedidos?.()
+                                alert('Orden electrónica enviada por WhatsApp con éxito.')
+                              } else if (onReenviarLoteWhatsapp) {
+                                await onReenviarLoteWhatsapp(loteId, tel)
+                              }
+                            } catch (err: any) {
+                              alert(err?.message || 'Error al reenviar por WhatsApp.')
                             } finally {
                               setReenviandoLote(null)
                             }
@@ -536,18 +676,33 @@ export default function TabPedidosEstudios({
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (confirm(`¿Eliminar este lote de ${items.length} orden(es)?`)) {
-                            onDeletePedido(loteId)
-                          }
-                        }}
-                        className="p-1 text-[#9db0bc] hover:text-red-600 rounded"
-                        title="Eliminar lote"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!esAnulada && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (prescId) {
+                              const motivo = window.prompt('Motivo de anulación de la orden electrónica en Geclisa/QBI2:', '')
+                              if (!motivo || !motivo.trim()) return
+                              try {
+                                await prescripcionesApi.anular(prescId, {
+                                  expected_version: presc?.version ?? 1,
+                                  motivo: motivo.trim(),
+                                  notificar_whatsapp: waStatus === 'enviado',
+                                })
+                                await onRefreshPedidos?.()
+                              } catch (err: any) {
+                                alert(err?.message || 'No se pudo anular la orden electrónica.')
+                              }
+                            } else if (confirm(`¿Eliminar este lote de ${items.length} orden(es)?`)) {
+                              await onDeletePedido(loteId)
+                            }
+                          }}
+                          className="p-1 text-[#9db0bc] hover:text-red-600 rounded"
+                          title={prescId ? 'Anular orden electrónica' : 'Eliminar lote'}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -555,7 +710,7 @@ export default function TabPedidosEstudios({
                     {items.map(it => (
                       <li key={it.id} className="text-[11px] flex items-center justify-between gap-2">
                         <div>
-                          <span className="font-bold text-[#16323f]">
+                          <span className={`font-bold ${esAnulada ? 'line-through text-slate-500' : 'text-[#16323f]'}`}>
                             {it.estudio_nombre || (it.estudios || it.items)?.join(' · ') || it.titulo}
                           </span>
                           {(it.texto_estudio || it.observaciones) && (
@@ -564,7 +719,7 @@ export default function TabPedidosEstudios({
                             </span>
                           )}
                         </div>
-                        {items.length > 1 && (
+                        {!prescId && items.length > 1 && (
                           <button
                             type="button"
                             onClick={() => {

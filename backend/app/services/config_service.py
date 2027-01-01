@@ -188,6 +188,8 @@ def apply_inheritance(settings: Dict[str, Any]) -> Dict[str, Any]:
         lienzo["logo_url"] = logo_c
     if nombre_c and (not lienzo.get("nombre_institucion") or lienzo.get("nombre_institucion") == "CLÍNICA MÉDICA NUBE"):
         lienzo["nombre_institucion"] = nombre_c
+    # Firma médica obligatoria (neutraliza valores `false` históricos en DB)
+    lienzo["mostrar_firma"] = True
 
     settings["clinica"] = clinica
     settings["plantilla_presupuesto"] = plantilla
@@ -368,6 +370,8 @@ def save_settings(new_settings: Dict[str, Any], actualizado_por: str = "sistema_
         current = _deep_merge(current, new_settings)
 
         current = apply_inheritance(current)
+        if "lienzo_indicaciones" in current and isinstance(current["lienzo_indicaciones"], dict):
+            current["lienzo_indicaciones"]["mostrar_firma"] = True
 
         # 1. Persistir en Supabase (PostgreSQL)
         supabase = _get_supabase_client()
@@ -421,9 +425,16 @@ def get_prescripciones_config() -> Dict[str, Any]:
     except (TypeError, ValueError):
         pim_id_anteojos = 55
 
+    env_pim_est = (os.getenv("GECLISA_PIM_ID_ESTUDIOS") or "").strip()
+    try:
+        pim_id_estudios = int(env_pim_est) if env_pim_est else int(p_cfg.get("geclisa_pim_id_estudios", 55))
+    except (TypeError, ValueError):
+        pim_id_estudios = 55
+
     return {
         "electronicas_enabled": enabled,
         "geclisa_pim_id_anteojos": pim_id_anteojos,
+        "geclisa_pim_id_estudios": pim_id_estudios,
         "wa_template_valida": (os.getenv("WA_TEMPLATE_PRESCRIPCION_VALIDA") or p_cfg.get("wa_template_valida") or "prescripcion_electronica_entrega_v1").strip(),
         "wa_template_fallback": (os.getenv("WA_TEMPLATE_PRESCRIPCION_FALLBACK") or p_cfg.get("wa_template_fallback") or "prescripcion_fallback_local_v1").strip(),
         "wa_template_anulacion": (os.getenv("WA_TEMPLATE_PRESCRIPCION_ANULACION") or p_cfg.get("wa_template_anulacion") or "prescripcion_anulacion_aviso_v1").strip(),

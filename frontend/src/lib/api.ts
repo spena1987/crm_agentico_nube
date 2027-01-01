@@ -126,14 +126,25 @@ export async function apiFetch(endpoint: string, options: ApiFetchOptions = {}):
   }
 
   const executeFetch = async (headers: Record<string, string>) => {
-    let controller: AbortController | null = null
-    let signal = options.signal
-    if (!signal && typeof AbortController !== 'undefined') {
-      controller = new AbortController()
-      signal = controller.signal
+    const externalSignal = options.signal
+    let timeoutController: AbortController | null = null
+    let onExternalAbort: (() => void) | null = null
+    let signal = externalSignal
+
+    if (typeof AbortController !== 'undefined') {
+      timeoutController = new AbortController()
+      signal = timeoutController.signal
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          timeoutController.abort()
+        } else {
+          onExternalAbort = () => timeoutController?.abort()
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+        }
+      }
     }
 
-    const timeoutId = controller ? setTimeout(() => controller?.abort(), timeoutMs) : null
+    const timeoutId = timeoutController ? setTimeout(() => timeoutController?.abort(), timeoutMs) : null
 
     try {
       return await fetch(fullUrl, {
@@ -143,6 +154,9 @@ export async function apiFetch(endpoint: string, options: ApiFetchOptions = {}):
       })
     } finally {
       if (timeoutId) clearTimeout(timeoutId)
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener('abort', onExternalAbort)
+      }
     }
   }
 
@@ -150,6 +164,10 @@ export async function apiFetch(endpoint: string, options: ApiFetchOptions = {}):
   try {
     res = await executeFetch(authHeaders)
   } catch (err: any) {
+    const isExternalAbort = Boolean(options.signal?.aborted)
+    if (isExternalAbort) {
+      throw err
+    }
     const isAbort = err?.name === 'AbortError' || (typeof err?.message === 'string' && err.message.toLowerCase().includes('aborted'))
     // Nunca reintentar si el error fue un corte por timeout de AbortController ni en mutaciones
     if (retryOnNetworkError && !isAbort) {

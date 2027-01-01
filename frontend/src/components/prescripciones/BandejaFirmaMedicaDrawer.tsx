@@ -44,6 +44,7 @@ const TIPO_LABELS: Record<TipoPrescripcion, string> = {
   indicacion: 'Indicación',
   certificado: 'Certificado',
   receta_anteojos: 'Anteojos',
+  pedido_estudios: 'Estudios',
 }
 
 const ORIGEN_LABELS: Record<OrigenPrescripcion, string> = {
@@ -52,7 +53,7 @@ const ORIGEN_LABELS: Record<OrigenPrescripcion, string> = {
   historia_clinica: 'Historia Clínica',
 }
 
-export default function BandejaFirmaMedicaDrawer({
+export function BandejaFirmaMedicaContent({
   isOpen,
   onClose,
   onPendingCountChange,
@@ -379,6 +380,8 @@ export default function BandejaFirmaMedicaDrawer({
                 <option value="receta">Recetas</option>
                 <option value="indicacion">Indicaciones</option>
                 <option value="certificado">Certificados</option>
+                <option value="receta_anteojos">Anteojos</option>
+                <option value="pedido_estudios">Pedidos de Estudios</option>
               </select>
             </div>
           </div>
@@ -510,19 +513,31 @@ export default function BandejaFirmaMedicaDrawer({
                         </div>
                       </label>
 
-                      <button
-                        type="button"
-                        onClick={() => void handleSignSingle(item)}
-                        disabled={isSigningThis || batchProgress !== null}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 disabled:opacity-50 shrink-0"
-                      >
-                        {isSigningThis ? (
-                          <Loader2 size={13} className="animate-spin" />
-                        ) : (
-                          <FileCheck2 size={13} />
-                        )}
-                        Firmar y Emitir
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void prescripcionesApi.abrirPreviewBorrador(item.id)}
+                          disabled={batchProgress !== null}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-[var(--border)] text-[var(--foreground)] text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+                          title="Vista previa PDF marcada como BORRADOR"
+                        >
+                          <FileDown size={13} />
+                          Borrador
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleSignSingle(item)}
+                          disabled={isSigningThis || batchProgress !== null}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          {isSigningThis ? (
+                            <Loader2 size={13} className="animate-spin" />
+                          ) : (
+                            <FileCheck2 size={13} />
+                          )}
+                          Firmar y Emitir
+                        </button>
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--secondary)]">
@@ -623,4 +638,8 @@ export default function BandejaFirmaMedicaDrawer({
       />
     </>
   )
+}
+
+export default function BandejaFirmaMedicaDrawer(props: BandejaFirmaMedicaDrawerProps) {
+  return <BandejaFirmaMedicaContent {...props} />
 }

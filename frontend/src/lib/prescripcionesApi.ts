@@ -1,6 +1,6 @@
 import { apiFetch, getAuthHeaders, BACKEND_URL } from './api'
 
-export type TipoPrescripcion = 'receta' | 'indicacion' | 'certificado' | 'receta_anteojos'
+export type TipoPrescripcion = 'receta' | 'indicacion' | 'certificado' | 'receta_anteojos' | 'pedido_estudios'
 
 export interface OjoOptico {
   esf?: string
@@ -133,6 +133,7 @@ export interface PrescripcionElectronica {
   detalle_medicamentos_json: RecetaMedicamentoPayloadItem[]
   texto_indicacion?: string | null
   datos_opticos_json?: DatosOpticos | null
+  datos_estudios_json?: Record<string, any> | null
   link_electronico?: string | null
   links_electronicos_json?: string[]
   pdf_storage_path?: string | null
@@ -369,6 +370,20 @@ export const prescripcionesApi = {
       retryOnNetworkError: false,
     })
     return parseJsonOrThrow(res)
+  },
+
+  async abrirPreviewBorrador(id: string): Promise<void> {
+    const headers = await getAuthHeaders()
+    delete headers['Content-Type']
+    const url = `${BACKEND_URL}/api/prescripciones/${id}/preview-borrador`
+    const res = await fetch(url, { headers })
+    if (!res.ok) {
+      throw new Error(`No se pudo generar la vista previa del borrador (HTTP ${res.status}).`)
+    }
+    const blob = await res.blob()
+    const objUrl = URL.createObjectURL(blob)
+    window.open(objUrl, '_blank', 'noopener,noreferrer')
+    setTimeout(() => URL.revokeObjectURL(objUrl), 60000)
   },
 
   async abrirPdf(id: string): Promise<void> {

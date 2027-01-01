@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useMemo, useState, useRef, useEffect } from 'react'
-import { ConsultaOftalmo, RecetaAnteojos, HceConfigMap, CuadroKey } from '../types'
+import { ConsultaOftalmo, RecetaAnteojos, HceConfigMap, HceAjustesGlobales, CuadroKey, CirugiaCompletadaHce } from '../types'
 import TagSelectorPopover from '../TagSelectorPopover'
 import ComboBuscable from '../ComboBuscable'
 import AgudezaVisualCard from './AgudezaVisualCard'
@@ -14,9 +14,13 @@ import {
   CIRUGIAS,
   DX_COMUNES,
   CUADROS_CLINICOS_META,
-  MOTIVOS_REFRACTIVOS_SENSORIOMOTOR,
   cuadrosConDatosNoVacios
 } from '../catalogos'
+import {
+  resolveCuadrosForMotivos,
+  resolveSugerenciasDx,
+  resolveSugerenciasConducta
+} from '../hceResolver'
 import { parseQuickEntry, QeChip } from '../quickEntryParser'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import { 
@@ -47,11 +51,13 @@ interface FormConsultaProps {
   consulta: ConsultaOftalmo
   consultaPrevia?: ConsultaOftalmo | null
   hceConfig?: HceConfigMap
+  ajustesHce?: HceAjustesGlobales
   onChange: (fields: Partial<ConsultaOftalmo> | ((prev: ConsultaOftalmo) => Partial<ConsultaOftalmo>)) => void
   onOpenResumenWA: () => void
   onOpenVideosWA: (esp?: boolean) => void
   onGenerarRecetaAnteojos?: (receta: Omit<RecetaAnteojos, 'id' | 'paciente_id'>) => Promise<void>
   onOpenDrawer?: (tab: 'farmacos' | 'pedidos' | 'estudios') => void
+  cirugiasCompletadas?: CirugiaCompletadaHce[]
 }
 
 interface CompactClinicalInputProps {
@@ -128,11 +134,13 @@ export default function FormConsulta({
   consulta,
   consultaPrevia,
   hceConfig,
+  ajustesHce,
   onChange,
   onOpenResumenWA,
   onOpenVideosWA,
   onGenerarRecetaAnteojos,
-  onOpenDrawer
+  onOpenDrawer,
+  cirugiasCompletadas
 }: FormConsultaProps) {
   const { user } = useAuth()
   const { profile } = usePermissions()
@@ -181,7 +189,10 @@ export default function FormConsulta({
       // Si es una consulta previa sin motivos_consulta o con datos ya cargados, respetar motivo_consulta
       const conDatos = cuadrosConDatosNoVacios(consulta)
       if (isReadOnly || conDatos.length > 1 || (consulta.cuadros_activos && consulta.cuadros_activos.length > 1)) {
-        return [consulta.motivo_consulta]
+        return consulta.motivo_consulta
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean)
       }
     }
     return []
@@ -254,38 +265,35 @@ export default function FormConsulta({
 
   const handleMotivosChange = (nuevosMotivos: string[]) => {
     if (isReadOnly) return
-    const motivosItems = hceConfig?.motivos?.items || []
-    let ordered: CuadroKey[] = ['motivo_observaciones']
-    const seen = new Set<CuadroKey>(ordered)
-    nuevosMotivos.forEach(mLabel => {
-      const cfg = motivosItems.find(it => it.label.toLowerCase() === mLabel.toLowerCase())
-      if (cfg?.cuadros_default) {
-        cfg.cuadros_default.forEach(k => {
-          if (!seen.has(k)) {
-            seen.add(k)
-            ordered.push(k)
-          }
-        })
-      }
-    })
+    const resolved = resolveCuadrosForMotivos(nuevosMotivos, hceConfig, ajustesHce)
+    let ordered: CuadroKey[] = resolved.cuadros
     if (nuevosMotivos.length === 0 && consulta.cuadros_activos) {
       ordered = mergeCuadrosPreservingOrder(ordered, consulta.cuadros_activos)
     }
-    const requiereRefractivo = nuevosMotivos.some(m =>
-      MOTIVOS_REFRACTIVOS_SENSORIOMOTOR.some(r => r.toLowerCase() === m.toLowerCase())
-    )
-    if (requiereRefractivo) {
-      ordered = mergeCuadrosPreservingOrder(ordered, ['lentes_anteriores', 'examen_sensoriomotor'])
-    }
-    if (nuevosMotivos.length > 0) {
-      ordered = mergeCuadrosPreservingOrder(ordered, ['conducta'])
-    }
     ordered = mergeCuadrosPreservingOrder(ordered, cuadrosConDatosNoVacios(consulta))
-    onChange({
+    const incluyePostop = resolved.esPostop
+    const patch: Partial<ConsultaOftalmo> = {
       motivos_consulta: nuevosMotivos,
       motivo_consulta: nuevosMotivos.join(', '),
       cuadros_activos: ordered
-    })
+    }
+    if (incluyePostop && cirugiasCompletadas && cirugiasCompletadas.length > 0) {
+      const actual = consulta.datos_postop
+      const camposVacios = !actual?.fecha_cx && !actual?.cx_realizada
+      const esPlaceholder =
+        actual?.cx_realizada === 'Facoemulsificacion + LIO' &&
+        actual?.fecha_cx === new Date().toISOString().slice(0, 10)
+      if (camposVacios || esPlaceholder) {
+        const latest = cirugiasCompletadas[0]
+        patch.datos_postop = {
+          ...(actual || {}),
+          fecha_cx: latest.fecha_cx || '',
+          ojo: (latest.ojo as 'OD' | 'OI' | 'AO') || 'OD',
+          cx_realizada: latest.cx_realizada || ''
+        }
+      }
+    }
+    onChange(patch)
   }
 
   const handleAgregarCuadro = (key: CuadroKey) => {
@@ -933,7 +941,7 @@ export default function FormConsulta({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-1.5 text-xs items-end">
-          <div className={`${(consulta.tipo === 'postop' || motivosSeleccionados.some(m => m.toLowerCase().includes('postop'))) ? 'md:col-span-12' : 'md:col-span-9'} ${faltaMotivoObligatorio ? 'ring-2 ring-amber-400 rounded-md p-1 bg-amber-50/40' : ''}`}>
+          <div className={`${(consulta.tipo === 'postop' || cuadrosVisibles.has('datos_cirugia_postop')) ? 'md:col-span-12' : 'md:col-span-9'} ${faltaMotivoObligatorio ? 'ring-2 ring-amber-400 rounded-md p-1 bg-amber-50/40' : ''}`}>
             <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">
               Motivos de consulta <span className="text-red-600 font-black">* Obligatorio</span>
             </label>
@@ -947,7 +955,7 @@ export default function FormConsulta({
               disabled={isReadOnly}
             />
           </div>
-          {!(consulta.tipo === 'postop' || motivosSeleccionados.some(m => m.toLowerCase().includes('postop'))) && (
+          {!(consulta.tipo === 'postop' || cuadrosVisibles.has('datos_cirugia_postop')) && (
             <div className="md:col-span-3">
               <label className="text-[8.5px] uppercase font-bold text-[#8ba0ae] block mb-0.5">Derivado por</label>
               <input
@@ -998,9 +1006,47 @@ export default function FormConsulta({
                 return (
         <div key={cuadroKey} className="basis-full w-full bg-white border border-[#dde6ec] rounded-lg p-3 shadow-xs space-y-2 text-xs">
           <fieldset disabled={isReadOnly} className="contents">
-          <h2 className="text-xs font-black uppercase text-[#1a7f4b] tracking-wider border-b border-[#eef3f6] pb-1">
-            Datos de Cirugía (Postoperatorio)
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#eef3f6] pb-1">
+            <h2 className="text-xs font-black uppercase text-[#1a7f4b] tracking-wider">
+              Datos de Cirugía (Postoperatorio)
+            </h2>
+            {cirugiasCompletadas && cirugiasCompletadas.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-[10px] font-bold text-[#728a99] mr-0.5">Cirugías realizadas:</span>
+                {cirugiasCompletadas.map((cx) => {
+                  const activa =
+                    consulta.datos_postop?.fecha_cx === cx.fecha_cx &&
+                    consulta.datos_postop?.ojo === cx.ojo &&
+                    consulta.datos_postop?.cx_realizada === cx.cx_realizada
+                  return (
+                    <button
+                      key={cx.turno_id}
+                      type="button"
+                      disabled={isReadOnly}
+                      onClick={() =>
+                        onChange({
+                          datos_postop: {
+                            ...(consulta.datos_postop || {}),
+                            fecha_cx: cx.fecha_cx || '',
+                            ojo: (cx.ojo as 'OD' | 'OI' | 'AO') || 'OD',
+                            cx_realizada: cx.cx_realizada || ''
+                          }
+                        })
+                      }
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border transition-colors ${
+                        activa
+                          ? 'bg-[#1a7f4b] text-white border-[#1a7f4b]'
+                          : 'bg-[#f4fbf7] text-[#1a7f4b] border-[#b8e5cb] hover:bg-[#e6f5ec]'
+                      }`}
+                      title={`${cx.fecha_cx || ''} · ${cx.ojo || ''} · ${cx.cx_realizada || ''}`}
+                    >
+                      {cx.ojo || 'CX'} · {cx.fecha_cx ? cx.fecha_cx.slice(5).split('-').reverse().join('/') : 's/f'}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-12 gap-2">
             <div className="md:col-span-2">
               <label className="text-[9px] uppercase font-bold text-[#728a99] block mb-0.5">Fecha Cirugía</label>
@@ -1687,32 +1733,52 @@ export default function FormConsulta({
           )}
 
           <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[#eef3f6]">
-            <div>
-              <label className="text-[8.5px] uppercase font-bold text-[#728a99] block mb-0.5">Catarata OD</label>
-              <select
-                value={consulta.biomicroscopia?.cat_od || ''}
-                onChange={e => updateNested('biomicroscopia', 'cat_od', e.target.value)}
-                className="w-full border border-[#dde6ec] rounded px-1 py-0.5 bg-white text-xs"
-              >
-                <option value=""></option>
-                {CATARATA.map(c => (
-                  <option key={c}>{c}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="text-[8.5px] uppercase font-bold text-[#728a99] block mb-0.5">Catarata OI</label>
-              <select
-                value={consulta.biomicroscopia?.cat_oi || ''}
-                onChange={e => updateNested('biomicroscopia', 'cat_oi', e.target.value)}
-                className="w-full border border-[#dde6ec] rounded px-1 py-0.5 bg-white text-xs"
-              >
-                <option value=""></option>
-                {CATARATA.map(c => (
-                  <option key={c}>{c}</option>
-                ))}
-              </select>
-            </div>
+            {(() => {
+              const catItems = hceConfig?.catarata?.items
+              const baseOpts =
+                catItems && catItems.length > 0
+                  ? [...catItems]
+                      .filter(it => it.activo !== false)
+                      .sort((a, b) => (a.orden || 0) - (b.orden || 0))
+                      .map(it => it.label)
+                  : CATARATA
+              const odVal = consulta.biomicroscopia?.cat_od || ''
+              const oiVal = consulta.biomicroscopia?.cat_oi || ''
+              const odOpts = odVal && !baseOpts.includes(odVal) ? [odVal, ...baseOpts] : baseOpts
+              const oiOpts = oiVal && !baseOpts.includes(oiVal) ? [oiVal, ...baseOpts] : baseOpts
+              return (
+                <>
+                  <div>
+                    <label className="text-[8.5px] uppercase font-bold text-[#728a99] block mb-0.5">Catarata OD</label>
+                    <select
+                      disabled={isReadOnly}
+                      value={odVal}
+                      onChange={e => updateNested('biomicroscopia', 'cat_od', e.target.value)}
+                      className="w-full border border-[#dde6ec] rounded px-1 py-0.5 bg-white text-xs disabled:bg-slate-100 disabled:text-slate-500"
+                    >
+                      <option value=""></option>
+                      {odOpts.map(c => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[8.5px] uppercase font-bold text-[#728a99] block mb-0.5">Catarata OI</label>
+                    <select
+                      disabled={isReadOnly}
+                      value={oiVal}
+                      onChange={e => updateNested('biomicroscopia', 'cat_oi', e.target.value)}
+                      className="w-full border border-[#dde6ec] rounded px-1 py-0.5 bg-white text-xs disabled:bg-slate-100 disabled:text-slate-500"
+                    >
+                      <option value=""></option>
+                      {oiOpts.map(c => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </div>
+                </>
+              )
+            })()}
             <div>
               <label className="text-[8.5px] uppercase font-bold text-[#728a99] block mb-0.5">Dilatación</label>
               <select
@@ -2037,6 +2103,7 @@ export default function FormConsulta({
               onChange={val => updateNested('conducta', 'dx_presuntivo', val)}
               items={hceConfig?.diagnosticos_presuntivos?.items}
               fallbackOptions={DX_COMUNES}
+              suggestedGroups={resolveSugerenciasDx(motivosSeleccionados, hceConfig, ajustesHce)}
               disabled={isReadOnly}
               placeholder="elegí de la lista o escribí (si queda vacío usa antecedentes oculares)..."
             />
@@ -2053,6 +2120,7 @@ export default function FormConsulta({
                   onChange={val => updateNested('conducta', 'plan_cx', val)}
                   items={hceConfig?.conductas?.items}
                   fallbackOptions={CONDUCTAS}
+                  suggestedGroups={resolveSugerenciasConducta(consulta.conducta?.dx_presuntivo, motivosSeleccionados, hceConfig, ajustesHce)}
                   disabled={isReadOnly}
                   placeholder="Seleccione conducta..."
                 />
@@ -2070,6 +2138,7 @@ export default function FormConsulta({
                     onChange={val => updateNested('conducta', 'plan_cx', val)}
                     items={hceConfig?.conductas?.items}
                     fallbackOptions={CONDUCTAS}
+                    suggestedGroups={resolveSugerenciasConducta(consulta.conducta?.dx_presuntivo, motivosSeleccionados, hceConfig, ajustesHce)}
                     disabled={isReadOnly}
                     placeholder="Conducta Ojo Derecho..."
                   />
@@ -2085,6 +2154,7 @@ export default function FormConsulta({
                     onChange={val => updateNested('conducta', 'plan_cx2', val)}
                     items={hceConfig?.conductas?.items}
                     fallbackOptions={CONDUCTAS}
+                    suggestedGroups={resolveSugerenciasConducta(consulta.conducta?.dx_presuntivo, motivosSeleccionados, hceConfig, ajustesHce)}
                     disabled={isReadOnly}
                     placeholder="Conducta Ojo Izquierdo..."
                   />

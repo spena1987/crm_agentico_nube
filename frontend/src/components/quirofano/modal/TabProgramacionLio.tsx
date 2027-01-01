@@ -31,6 +31,7 @@ import {
   FileText
 } from 'lucide-react'
 import { BACKEND_URL } from '@/lib/api'
+import { normalizeDioptriaInput, formatDioptriaDisplay, dioptriasEqual, buildCalculoLioUrl } from '@/lib/lioUtils'
 import { formatearHoraDesdeIso } from '@/lib/dateUtils'
 import { useSmartScannerEngine } from '@/hooks/useSmartScannerEngine'
 import { reproducirBeepExito, reproducirBeepAlerta } from '@/lib/audioFeedback'
@@ -49,6 +50,8 @@ interface TabProgramacionLioProps {
   mensajeExitoNotasIntra?: string | null
   onCargarPlantillaDescripcion?: () => Promise<void>
   cargandoPlantillaDesc?: boolean
+  motivoOverrideQx?: string
+  setMotivoOverrideQx?: (val: string) => void
 }
 
 export default function TabProgramacionLio({
@@ -64,13 +67,48 @@ export default function TabProgramacionLio({
   guardandoNotasIntra = false,
   mensajeExitoNotasIntra = null,
   onCargarPlantillaDescripcion,
-  cargandoPlantillaDesc = false
+  cargandoPlantillaDesc = false,
+  motivoOverrideQx = '',
+  setMotivoOverrideQx
 }: TabProgramacionLioProps) {
   const paciente = turno.pacientes || {}
   const opcionesCalculadas = turno.lio_calculo_opciones || []
   const tieneOpciones = Array.isArray(opcionesCalculadas) && opcionesCalculadas.length > 0
   const esConfirmado = Boolean(turno.lio_calculado)
   const stockReservado = Boolean(turno.lio_stock_reservado)
+
+  const calculoLioHref = buildCalculoLioUrl({
+    busqueda: paciente?.dni || paciente?.nombre || '',
+    turno_id: turno?.id || '',
+    asesoria_id: turno?.asesoria_id || '',
+    ojo: formData?.ojo || turno?.ojo || '',
+  })
+
+  const origMed =
+    turno?.override_quirofano?.calculo_medico_original ||
+    (esConfirmado && turno?.origen_calculo !== 'quirofano' && opcionesCalculadas?.[0]
+      ? {
+          modelo: opcionesCalculadas[0].modelo,
+          dioptria: opcionesCalculadas[0].dioptria,
+          es_torico: Boolean(opcionesCalculadas[0].es_torico),
+          torico_valor: opcionesCalculadas[0].torico_valor ?? null,
+          torico_eje: opcionesCalculadas[0].torico_eje ?? null,
+          lente_incision_grados: opcionesCalculadas[0].lente_incision_grados ?? null,
+        }
+      : null)
+
+  const seModificoRespectoAMedico = Boolean(
+    esConfirmado &&
+      origMed &&
+      ((formData.lente_tipo || '') !== (origMed.modelo || '') ||
+        !dioptriasEqual(formData.lente_dioptria, origMed.dioptria) ||
+        Boolean(formData.es_torico) !== Boolean(origMed.es_torico) ||
+        (Boolean(formData.es_torico) &&
+          (String(formData.lente_torico_valor ?? '') !== String(origMed.torico_valor ?? '') ||
+            String(formData.lente_torico_eje ?? '') !== String(origMed.torico_eje ?? ''))) ||
+        String(formData.lente_incision_grados ?? '').trim() !==
+          String(origMed.lente_incision_grados ?? '').trim())
+  )
 
   // Control semántico del estado quirúrgico del LIO
   const estadoTurno = turno.estado || 'programado'
@@ -105,7 +143,8 @@ export default function TabProgramacionLio({
   React.useEffect(() => {
     const resolverSku = async () => {
       const mod = (formData.lente_tipo || '').replace(/\s*\([^)]*\)/g, '').trim()
-      const diop = parseFloat(formData.lente_dioptria)
+      const diopNorm = normalizeDioptriaInput(formData.lente_dioptria)
+      const diop = diopNorm ? parseFloat(diopNorm) : NaN
       if (!mod) {
         setSkuResuelto(null)
         return
@@ -327,7 +366,7 @@ export default function TabProgramacionLio({
 
           <div className="flex items-center gap-2">
             <Link
-              href="/calculo-lio"
+              href={calculoLioHref}
               target="_blank"
               className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800 rounded-lg text-[10px] font-bold flex items-center gap-1 shadow-xs transition-all"
             >
@@ -419,7 +458,7 @@ export default function TabProgramacionLio({
                 </div>
 
                 <Link
-                  href="/calculo-lio"
+                  href={calculoLioHref}
                   target="_blank"
                   className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-xs font-extrabold flex items-center gap-1 hover:bg-amber-700 transition"
                 >
@@ -445,7 +484,7 @@ export default function TabProgramacionLio({
                 </div>
 
                 <Link
-                  href="/calculo-lio"
+                  href={calculoLioHref}
                   target="_blank"
                   className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-sm transition"
                 >
@@ -476,7 +515,7 @@ export default function TabProgramacionLio({
                   {opcionesCalculadas.map((op: any, idx: number) => {
                     const esPlanSeleccionado =
                       formData.lente_tipo === op.modelo &&
-                      formData.lente_dioptria === op.dioptria &&
+                      dioptriasEqual(formData.lente_dioptria, op.dioptria) &&
                       Boolean(formData.es_torico) === Boolean(op.es_torico)
 
                     const estaImplantado = esPlanSeleccionado && esOperado
@@ -584,10 +623,14 @@ export default function TabProgramacionLio({
                               ...prev,
                               lleva_lente: true,
                               lente_tipo: op.modelo,
-                              lente_dioptria: op.dioptria,
+                              lente_dioptria: normalizeDioptriaInput(op.dioptria),
                               es_torico: Boolean(op.es_torico),
                               lente_torico_valor: op.torico_valor || 0,
-                              lente_torico_eje: op.torico_eje || 90
+                              lente_torico_eje: op.torico_eje || 90,
+                              lente_incision_grados:
+                                op.lente_incision_grados !== undefined && op.lente_incision_grados !== null
+                                  ? op.lente_incision_grados
+                                  : prev.lente_incision_grados
                             }))
                           }}
                           className={`w-full py-2 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
@@ -677,9 +720,64 @@ export default function TabProgramacionLio({
                 </div>
               )}
 
-              {/* FILA ÓPTICA UNIFICADA: MODELO + DIOPTRÍA (0.25) + TÓRICO + INCISIÓN */}
-              {!tieneOpciones && (
-                <div className="grid grid-cols-1 md:grid-cols-5 gap-3.5 items-start">
+              {/* Banner de coexistencia cuando ya existe un override auditado de quirófano */}
+              {turno?.override_quirofano?.activo && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/40 text-xs space-y-1.5">
+                  <div className="font-bold text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
+                    <span>Cambio Auditado desde Quirófano</span>
+                    {turno.override_quirofano.modificado_por && (
+                      <span className="text-[10.5px] font-normal opacity-80">
+                        por {turno.override_quirofano.modificado_por}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                    <div className="p-2 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+                      <span className="text-[10px] text-[var(--secondary)] block">Cálculo original del médico (preservado):</span>
+                      <b>
+                        {turno.override_quirofano.calculo_medico_original?.modelo || '—'}{' '}
+                        {turno.override_quirofano.calculo_medico_original?.dioptria
+                          ? `(${formatDioptriaDisplay(turno.override_quirofano.calculo_medico_original.dioptria)})`
+                          : ''}
+                      </b>
+                    </div>
+                    <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/30">
+                      <span className="text-[10px] text-amber-700 dark:text-amber-300 block">Modificado en quirófano:</span>
+                      <b>
+                        {turno.override_quirofano.lente_aplicado_quirofano?.modelo || '—'}{' '}
+                        {turno.override_quirofano.lente_aplicado_quirofano?.dioptria
+                          ? `(${formatDioptriaDisplay(turno.override_quirofano.lente_aplicado_quirofano.dioptria)})`
+                          : ''}
+                      </b>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Alerta en vivo cuando el usuario edita alguno de los 6 campos respecto al plan del médico */}
+              {seModificoRespectoAMedico && (
+                <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/50 text-amber-900 dark:text-amber-100 text-xs space-y-2">
+                  <div className="flex items-start gap-2 font-bold">
+                    <AlertTriangle size={15} className="text-amber-500 shrink-0 mt-0.5" />
+                    <span>
+                      Modificaste el lente respecto al cálculo original del médico ({origMed?.modelo}{' '}
+                      {origMed?.dioptria ? formatDioptriaDisplay(origMed.dioptria) : ''}). El cálculo original se preservará y este cambio quedará auditado.
+                    </span>
+                  </div>
+                  {setMotivoOverrideQx && (
+                    <input
+                      type="text"
+                      value={motivoOverrideQx}
+                      onChange={(e) => setMotivoOverrideQx(e.target.value)}
+                      placeholder="Motivo del cambio en Quirófano (opcional, ej: indicación del cirujano, falta stock...)"
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--card)] border border-amber-500/40 text-xs outline-none focus:border-amber-500"
+                    />
+                  )}
+                </div>
+              )}
+
+              {/* FILA ÓPTICA UNIFICADA (siempre editable): MODELO + DIOPTRÍA (0.25) + TÓRICO + INCISIÓN */}
+              <div className="grid grid-cols-1 md:grid-cols-5 gap-3.5 items-start">
                   {/* 1. Selector de Modelo de LIO */}
                   <div className="md:col-span-2">
                     <label className="text-[11px] font-semibold text-[var(--secondary)] flex items-center justify-between">
@@ -738,7 +836,7 @@ export default function TabProgramacionLio({
                       step="0.25"
                       min="-15.00"
                       max="45.00"
-                      value={formData.lente_dioptria}
+                      value={normalizeDioptriaInput(formData.lente_dioptria)}
                       onChange={(e) => setFormData({ ...formData, lente_dioptria: e.target.value })}
                       placeholder="+21.50"
                       className="w-full mt-1 px-3 py-2 rounded-xl bg-[var(--card)] border border-[var(--border)] text-xs text-blue-600 dark:text-blue-400 font-mono font-extrabold text-center outline-none focus:border-blue-500"
@@ -832,7 +930,6 @@ export default function TabProgramacionLio({
                     </div>
                   </div>
                 </div>
-              )}
 
               {/* Banner de Sincronización con Geclisa (GTIN & Stock en Vivo) */}
               {resolviendoSku ? (

@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useState } from 'react'
-import { ConsultaOftalmo, PacienteData, RecetaAnteojos, HceConfigMap } from '../types'
+import { ConsultaOftalmo, PacienteData, RecetaAnteojos, HceConfigMap, HceAjustesGlobales, CirugiaCompletadaHce } from '../types'
 import FormConsulta from './FormConsulta'
 import TablaEvolucionClinica, { TipoEvolucion } from './TablaEvolucionClinica'
 import { 
@@ -28,6 +28,7 @@ interface TabEvolucionProps {
   consultas: ConsultaOftalmo[]
   consultaActivaId: string | null
   hceConfig?: HceConfigMap
+  ajustesHce?: HceAjustesGlobales
   onSelectConsulta: (id: string) => void
   onNuevaConsulta: (tipo: 'consulta' | 'postop') => void
   onEliminarConsulta: (id: string) => void
@@ -47,6 +48,7 @@ interface TabEvolucionProps {
   actualizandoGracia?: boolean
   creandoConsulta?: boolean
   onAgregarEnmienda?: (consultaId: string, motivo: string, texto: string) => Promise<boolean>
+  cirugiasCompletadas?: CirugiaCompletadaHce[]
 }
 
 export default function TabEvolucion({
@@ -54,6 +56,7 @@ export default function TabEvolucion({
   consultas,
   consultaActivaId,
   hceConfig,
+  ajustesHce,
   onSelectConsulta,
   onNuevaConsulta,
   onEliminarConsulta,
@@ -72,7 +75,8 @@ export default function TabEvolucion({
   onActualizarGracia,
   actualizandoGracia,
   creandoConsulta,
-  onAgregarEnmienda
+  onAgregarEnmienda,
+  cirugiasCompletadas
 }: TabEvolucionProps) {
   const [modoEvolucion, setModoEvolucion] = useState<TipoEvolucion | null>(null)
   const [modalEnmiendaOpen, setModalEnmiendaOpen] = useState(false)
@@ -442,11 +446,13 @@ export default function TabEvolucion({
               consulta={consultaActiva}
               consultaPrevia={consultaPrevia}
               hceConfig={hceConfig}
+              ajustesHce={ajustesHce}
               onChange={onUpdateConsultaActiva}
               onOpenResumenWA={onOpenResumenWA}
               onOpenVideosWA={onOpenVideosWA}
               onGenerarRecetaAnteojos={onGenerarRecetaAnteojos}
               onOpenDrawer={onOpenDrawer}
+              cirugiasCompletadas={cirugiasCompletadas}
             />
 
             {/* Registro de Adendas y Modificaciones Foliadas (Art. 15 Ley 26.529) */}

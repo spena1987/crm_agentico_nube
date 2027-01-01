@@ -63,6 +63,15 @@ function HistoriasClinicasContent() {
   const [hasSearched, setHasSearched] = useState<boolean>(false)
   const [searchFilter, setSearchFilter] = useState<'todos' | 'crm' | 'geclisa'>('todos')
   const [errorBusqueda, setErrorBusqueda] = useState<string | null>(null)
+  const [validationHint, setValidationHint] = useState<string | null>(null)
+  const [geclisaStatus, setGeclisaStatus] = useState<string>('ok')
+  const [geclisaWarning, setGeclisaWarning] = useState<string | null>(null)
+  const [hayMasGeclisa, setHayMasGeclisa] = useState<boolean>(false)
+  const [totalGeclisa, setTotalGeclisa] = useState<number | null>(null)
+  const [importWarning, setImportWarning] = useState<string | null>(null)
+
+  const searchAbortRef = useRef<AbortController | null>(null)
+  const searchSeqRef = useRef<number>(0)
 
   // Pacientes Recientes
   const [recentPatients, setRecentPatients] = useState<PacienteItem[]>([])
@@ -151,97 +160,46 @@ function HistoriasClinicasContent() {
     setMostrarModalHC(true)
   }, [saveToRecent])
 
-  // 5. Importar paciente desde Geclisa y abrir de inmediato su Historia Clínica
+  // 5. Importar paciente desde Geclisa (con enriquecimiento JIT en backend) y abrir su Historia Clínica
   const handleImportarAndOpen = useCallback(async (geclisaItem: PacienteItem) => {
+    if (importingFichaId !== null) return
     if (!geclisaItem.raw_geclisa && !geclisaItem.geclisa_ficha_id) return
     const fichaId = geclisaItem.geclisa_ficha_id || geclisaItem.raw_geclisa?.ficha_id
     if (fichaId) setImportingFichaId(fichaId)
+    setErrorBusqueda(null)
+    setImportWarning(null)
 
     try {
-      const telFinal = geclisaItem.telefono || geclisaItem.raw_geclisa?.celular || `temp_${fichaId || Date.now()}`
+      const telefonoRaw = geclisaItem.telefono || geclisaItem.raw_geclisa?.celular || null
       const payload = {
         ...(geclisaItem.raw_geclisa || {}),
         ficha_id: fichaId,
+        geclisa_ficha_id: fichaId,
         nombre: geclisaItem.nombre,
         dni: geclisaItem.dni,
-        telefono: telFinal,
-        obra_social: geclisaItem.obra_social,
-        plan_cobertura: geclisaItem.plan_cobertura,
-        nro_hc: geclisaItem.nro_hc
+        telefono: telefonoRaw,
+        obra_social: geclisaItem.obra_social || null,
+        plan_cobertura: geclisaItem.plan_cobertura || null,
+        nro_hc: geclisaItem.nro_hc || null,
+        enriquecer_desde_geclisa: true,
       }
 
-      let pacienteGuardado: any = null
-
-      // A) Intentar vía backend
-      try {
-        const res = await apiFetch('/api/geclisa/pacientes/importar', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-          body: JSON.stringify(payload)
-        })
-        const data = await res.json()
-        if (res.ok && data.success && data.paciente) {
-          pacienteGuardado = data.paciente
-        }
-      } catch (backendErr) {
-        console.warn('Backend import fallback directo a Supabase:', backendErr)
+      const res = await apiFetch('/api/geclisa/pacientes/importar', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify(payload)
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success || !data.paciente) {
+        throw new Error(data.detail || data.mensaje || 'No se pudo completar la importación de la ficha.')
       }
 
-      // B) Fallback directo a Supabase
-      if (!pacienteGuardado) {
-        const fichaNum = fichaId ? Number(fichaId) : null
-        const dniStr = geclisaItem.dni ? String(geclisaItem.dni) : null
-
-        let existingId: string | null = null
-        if (fichaNum) {
-          const { data: pFicha } = await supabase.from('pacientes').select('id').eq('geclisa_ficha_id', fichaNum).maybeSingle()
-          if (pFicha?.id) existingId = pFicha.id
-        }
-        if (!existingId && dniStr) {
-          const { data: pDni } = await supabase.from('pacientes').select('id').eq('dni', dniStr).maybeSingle()
-          if (pDni?.id) existingId = pDni.id
-        }
-
-        const datosLimpios: any = {
-          nombre: geclisaItem.nombre || 'Paciente Geclisa',
-          telefono: telFinal,
-          dni: dniStr,
-          geclisa_ficha_id: fichaNum,
-          nro_hc: geclisaItem.nro_hc || null,
-          obra_social: geclisaItem.obra_social || null,
-          plan_cobertura: geclisaItem.plan_cobertura || null,
-          fecha_nacimiento: geclisaItem.fecha_nacimiento || null,
-          sexo: geclisaItem.sexo || null,
-          direccion: geclisaItem.direccion || null,
-          email: geclisaItem.email || null,
-        }
-
-        if (existingId) {
-          const { data: updData } = await supabase
-            .from('pacientes')
-            .update(datosLimpios as any)
-            .eq('id', existingId)
-            .select()
-          pacienteGuardado = (updData && updData[0]) ? updData[0] : { id: existingId, ...datosLimpios }
-        } else {
-          const { data: insData, error: insErr } = await supabase
-            .from('pacientes')
-            .insert({ ...datosLimpios, historial_notas: '' } as any)
-            .select()
-          if (insErr) throw insErr
-          pacienteGuardado = insData && insData[0] ? insData[0] : null
-          if (pacienteGuardado?.id) {
-            await supabase.from('conversaciones').insert({ paciente_id: pacienteGuardado.id, bot_disabled: false })
-          }
-        }
-      }
-
-      if (!pacienteGuardado) {
-        throw new Error('No se pudo completar la importación de la ficha.')
+      if (data.enriquecimiento_warning) {
+        setImportWarning(data.enriquecimiento_warning)
       }
 
       const crmItem: PacienteItem = {
-        ...pacienteGuardado,
+        ...data.paciente,
         origen: 'crm'
       }
 
@@ -253,183 +211,104 @@ function HistoriasClinicasContent() {
       handleOpenHC(crmItem)
     } catch (err: any) {
       console.error('Error importando paciente de Geclisa:', err)
-      setErrorBusqueda(err.message || 'Error al importar ficha de Geclisa.')
+      setErrorBusqueda(err.message || 'Error al importar paciente de Geclisa. Reintente nuevamente.')
     } finally {
       setImportingFichaId(null)
     }
-  }, [handleOpenHC])
+  }, [handleOpenHC, importingFichaId])
 
-  // 6. Función Principal de Búsqueda (CRM + Geclisa)
-  const ejecutarBusqueda = useCallback(async (terminoParam?: string) => {
+  // 6. Función Principal de Búsqueda (CRM + Geclisa unificados en backend)
+  const ejecutarBusqueda = useCallback(async (terminoParam?: string): Promise<PacienteItem[]> => {
     const rawTerm = (terminoParam !== undefined ? terminoParam : searchTerm).trim()
-    if (!rawTerm) return
+    if (!rawTerm) return []
+
+    const normalizedText = rawTerm.replace(/,/g, ' ').replace(/\s+/g, ' ').trim()
+    const digitsOnly = rawTerm.replace(/\D/g, '')
+    const isNumericInput = digitsOnly.length > 0 && /^[\d.\-\s]+$/.test(rawTerm)
+
+    if (!isNumericInput && normalizedText.length < 4) {
+      setValidationHint('Ingrese al menos 4 caracteres para buscar por apellido, nombre o HC parcial. Para apellidos cortos, agregue el nombre o busque por DNI/HC.')
+      setErrorBusqueda(null)
+      setGeclisaWarning(null)
+      setHayMasGeclisa(false)
+      setTotalGeclisa(null)
+      setSearchResults([])
+      setHasSearched(false)
+      return []
+    }
+
+    if (searchAbortRef.current) {
+      searchAbortRef.current.abort()
+    }
+    const controller = new AbortController()
+    searchAbortRef.current = controller
+    const seq = ++searchSeqRef.current
 
     setIsSearching(true)
     setErrorBusqueda(null)
+    setValidationHint(null)
+    setImportWarning(null)
+    setGeclisaWarning(null)
     setHasSearched(true)
 
     try {
-      // 1. Intentar primero con el endpoint clínico unificado del backend
-      try {
-        const resClinico = await apiFetch(`/api/pacientes/buscar-clinico?q=${encodeURIComponent(rawTerm)}`, {
-          headers: { Accept: 'application/json' }
-        })
-        if (resClinico.ok) {
-          const dataClinico = await resClinico.json()
-          if (dataClinico && Array.isArray(dataClinico.resultados) && dataClinico.resultados.length > 0) {
-            const mapped: PacienteItem[] = dataClinico.resultados.map((r: any) => ({
-              id: r.id || (r.geclisa_ficha_id ? `geclisa_${r.geclisa_ficha_id}` : `temp_${Date.now()}`),
-              nombre: r.nombre || 'Paciente',
-              dni: r.dni || null,
-              geclisa_ficha_id: r.geclisa_ficha_id || null,
-              nro_hc: r.nro_hc || null,
-              telefono: r.telefono || r.celular || '',
-              email: r.email || null,
-              obra_social: r.obra_social || null,
-              plan_cobertura: r.plan_cobertura || null,
-              nro_afiliado: r.nro_afiliado || null,
-              fecha_nacimiento: r.fecha_nacimiento || null,
-              sexo: r.sexo || null,
-              direccion: r.direccion || null,
-              origen: r.origen === 'geclisa' ? 'geclisa' : 'crm',
-              raw_geclisa: r.datos_geclisa || null
-            }))
-            setSearchResults(mapped)
-            return mapped
-          }
-        }
-      } catch (endpointErr) {
-        console.warn('Endpoint /api/pacientes/buscar-clinico no disponible, usando fallback:', endpointErr)
+      const resClinico = await apiFetch(`/api/pacientes/buscar-clinico?q=${encodeURIComponent(rawTerm)}`, {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      })
+
+      if (seq !== searchSeqRef.current) return []
+
+      if (!resClinico.ok) {
+        const errData = await resClinico.json().catch(() => ({}))
+        throw new Error(errData.detail || 'Ocurrió un error al consultar pacientes.')
       }
 
-      // 2. Fallback: Búsqueda directa con Supabase y Geclisa client
-      const isDigitsOnly = /^\d+$/.test(rawTerm)
-      const cleanDigits = rawTerm.replace(/\D/g, '')
-      const crmEncontrados: PacienteItem[] = []
+      const dataClinico = await resClinico.json()
+      if (seq !== searchSeqRef.current) return []
 
-      // A) Búsqueda en CRM Local (Supabase)
-      if (isDigitsOnly) {
-        const numVal = parseInt(cleanDigits, 10)
-        const dniSinCero = cleanDigits.replace(/^0+/, '')
+      setGeclisaStatus(dataClinico.geclisa_status || 'ok')
+      setGeclisaWarning(dataClinico.geclisa_warning || null)
+      setHayMasGeclisa(Boolean(dataClinico.hay_mas_geclisa))
+      setTotalGeclisa(typeof dataClinico.total_geclisa === 'number' ? dataClinico.total_geclisa : null)
 
-        const { data: pData, error: pErr } = await supabase
-          .from('pacientes')
-          .select('id, nombre, dni, geclisa_ficha_id, nro_hc, telefono, email, obra_social, plan_cobertura, nro_afiliado, fecha_nacimiento, sexo, direccion')
-          .or(`dni.eq.${cleanDigits},dni.eq.${dniSinCero},geclisa_ficha_id.eq.${numVal},telefono.ilike.%${cleanDigits}%`)
-          .limit(10)
-
-        if (!pErr && pData) {
-          pData.forEach((p: any) => {
-            crmEncontrados.push({ ...p, origen: 'crm' })
-          })
-        }
-      } else {
-        const { data: pData, error: pErr } = await supabase
-          .from('pacientes')
-          .select('id, nombre, dni, geclisa_ficha_id, nro_hc, telefono, email, obra_social, plan_cobertura, nro_afiliado, fecha_nacimiento, sexo, direccion')
-          .ilike('nombre', `%${rawTerm}%`)
-          .limit(15)
-
-        if (!pErr && pData) {
-          pData.forEach((p: any) => {
-            crmEncontrados.push({ ...p, origen: 'crm' })
-          })
-        }
+      if (dataClinico.modo === 'muy_corto' && dataClinico.mensaje) {
+        setValidationHint(dataClinico.mensaje)
+        setSearchResults([])
+        return []
       }
 
-      // B) Búsqueda en Geclisa (si tiene dígitos potenciales de DNI o Ficha)
-      const geclisaEncontrados: PacienteItem[] = []
-
-      if (cleanDigits.length >= 1) {
-        // 1. Intentar por DNI en Geclisa si tiene longitud típica de DNI (6-9 dígitos)
-        if (cleanDigits.length >= 6 && cleanDigits.length <= 9) {
-          try {
-            const resDni = await apiFetch(`/api/geclisa/pacientes/buscar-por-dni?dni=${encodeURIComponent(cleanDigits)}`, {
-              headers: { Accept: 'application/json' }
-            })
-            if (resDni.ok) {
-              const dataDni = await resDni.json()
-              if (dataDni && dataDni.encontrado) {
-                // Verificar si ya está en crmEncontrados
-                const yaEstaEnCrm = crmEncontrados.some(
-                  (c) => (dataDni.ficha_id && c.geclisa_ficha_id === dataDni.ficha_id) || (dataDni.dni && c.dni === dataDni.dni)
-                )
-
-                if (!yaEstaEnCrm) {
-                  geclisaEncontrados.push({
-                    id: dataDni.crm_paciente_id || `geclisa_${dataDni.ficha_id || cleanDigits}`,
-                    nombre: dataDni.nombre_completo || `${dataDni.apellido || ''} ${dataDni.nombre || ''}`.trim() || 'Paciente Geclisa',
-                    dni: dataDni.dni || cleanDigits,
-                    geclisa_ficha_id: dataDni.ficha_id,
-                    nro_hc: dataDni.nro_hc || null,
-                    telefono: dataDni.telefono || dataDni.celular || '',
-                    obra_social: dataDni.obra_social || null,
-                    plan_cobertura: dataDni.plan_cobertura || null,
-                    fecha_nacimiento: dataDni.fecha_nacimiento || null,
-                    sexo: dataDni.sexo || null,
-                    direccion: dataDni.direccion || null,
-                    email: dataDni.email || null,
-                    origen: dataDni.ya_en_crm && dataDni.crm_paciente_id ? 'crm' : 'geclisa',
-                    raw_geclisa: dataDni
-                  })
-                }
-              }
-            }
-          } catch (e) {
-            console.warn('Geclisa search by DNI error:', e)
-          }
-        }
-
-        // 2. Intentar por Ficha en Geclisa si tiene entre 1 y 7 dígitos y no se halló por DNI
-        if (geclisaEncontrados.length === 0 && cleanDigits.length <= 8) {
-          try {
-            const resFicha = await apiFetch(`/api/geclisa/pacientes/buscar-por-ficha?ficha_id=${encodeURIComponent(cleanDigits)}`, {
-              headers: { Accept: 'application/json' }
-            })
-            if (resFicha.ok) {
-              const dataFicha = await resFicha.json()
-              if (dataFicha && dataFicha.encontrado) {
-                const yaEstaEnCrm = crmEncontrados.some(
-                  (c) => (dataFicha.ficha_id && c.geclisa_ficha_id === dataFicha.ficha_id) || (dataFicha.dni && c.dni === dataFicha.dni)
-                )
-
-                if (!yaEstaEnCrm) {
-                  geclisaEncontrados.push({
-                    id: dataFicha.crm_paciente_id || `geclisa_${dataFicha.ficha_id || cleanDigits}`,
-                    nombre: dataFicha.nombre_completo || `${dataFicha.apellido || ''} ${dataFicha.nombre || ''}`.trim() || 'Paciente Geclisa',
-                    dni: dataFicha.dni || null,
-                    geclisa_ficha_id: dataFicha.ficha_id,
-                    nro_hc: dataFicha.nro_hc || null,
-                    telefono: dataFicha.telefono || dataFicha.celular || '',
-                    obra_social: dataFicha.obra_social || null,
-                    plan_cobertura: dataFicha.plan_cobertura || null,
-                    fecha_nacimiento: dataFicha.fecha_nacimiento || null,
-                    sexo: dataFicha.sexo || null,
-                    direccion: dataFicha.direccion || null,
-                    email: dataFicha.email || null,
-                    origen: dataFicha.ya_en_crm && dataFicha.crm_paciente_id ? 'crm' : 'geclisa',
-                    raw_geclisa: dataFicha
-                  })
-                }
-              }
-            }
-          } catch (e) {
-            console.warn('Geclisa search by Ficha error:', e)
-          }
-        }
-      }
-
-      // Combinar resultados (primero CRM, luego Geclisa)
-      const unificados = [...crmEncontrados, ...geclisaEncontrados]
-      setSearchResults(unificados)
-
-      return unificados
+      const rawResultados = Array.isArray(dataClinico.resultados) ? dataClinico.resultados : []
+      const mapped: PacienteItem[] = rawResultados.map((r: any) => ({
+        id: r.id || (r.geclisa_ficha_id ? `geclisa_${r.geclisa_ficha_id}` : `temp_${Date.now()}_${Math.random()}`),
+        nombre: r.nombre || 'Paciente',
+        dni: r.dni || null,
+        geclisa_ficha_id: r.geclisa_ficha_id || null,
+        nro_hc: r.nro_hc || null,
+        telefono: r.telefono || r.celular || '',
+        email: r.email || null,
+        obra_social: r.obra_social || null,
+        plan_cobertura: r.plan_cobertura || null,
+        nro_afiliado: r.nro_afiliado || null,
+        fecha_nacimiento: r.fecha_nacimiento || null,
+        sexo: r.sexo || null,
+        direccion: r.direccion || null,
+        origen: r.origen === 'geclisa' ? 'geclisa' : 'crm',
+        raw_geclisa: r.origen === 'geclisa' ? r : (r.datos_geclisa || null),
+      }))
+      setSearchResults(mapped)
+      return mapped
     } catch (err: any) {
+      if (seq !== searchSeqRef.current || controller.signal.aborted) {
+        return []
+      }
       console.error('Error ejecutando búsqueda:', err)
-      setErrorBusqueda('Ocurrió un error al buscar pacientes. Por favor intente nuevamente.')
+      setErrorBusqueda(err.message || 'Ocurrió un error al buscar pacientes. Por favor intente nuevamente.')
       return []
     } finally {
-      setIsSearching(false)
+      if (seq === searchSeqRef.current) {
+        setIsSearching(false)
+      }
     }
   }, [searchTerm])
 
@@ -483,7 +362,7 @@ function HistoriasClinicasContent() {
         }
       })
     }
-  }, [paramDni, paramId, loadRecentFromStorage, fetchFallbackPatients, handleOpenHC, ejecutarBusqueda])
+  }, [paramDni, paramId, loadRecentFromStorage, fetchFallbackPatients, handleOpenHC, handleImportarAndOpen, ejecutarBusqueda])
 
   // Manejador tecla Enter
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -523,7 +402,7 @@ function HistoriasClinicasContent() {
               </span>
             </div>
             <p className="text-xs sm:text-sm text-[var(--secondary)] mt-0.5">
-              Búsqueda unificada por DNI, N° de Ficha Geclisa o Apellido. Consulta de antecedentes, evoluciones y prescripción.
+              Búsqueda unificada por DNI, N° de Historia Clínica (HC) o Apellido. Consulta de antecedentes, evoluciones y prescripción.
             </p>
           </div>
         </div>
@@ -563,7 +442,7 @@ function HistoriasClinicasContent() {
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Buscar paciente por DNI (ej: 3316799), N° de Ficha Geclisa o Apellido..."
+              placeholder="Buscar paciente por DNI (ej: 33516799), N° de Historia Clínica (HC) o Apellido..."
               autoFocus
               className="w-full pl-12 pr-28 py-3.5 sm:py-4 text-sm sm:text-base bg-[var(--card)] border-2 border-blue-500/30 focus:border-blue-500 rounded-2xl text-[var(--foreground)] placeholder-slate-400 shadow-md focus:outline-none focus:ring-4 focus:ring-blue-500/10 transition-all font-medium"
             />
@@ -643,6 +522,45 @@ function HistoriasClinicasContent() {
         </div>
       </div>
 
+      {/* Aviso de Validación de Longitud Mínima */}
+      {validationHint && (
+        <div className="p-4 rounded-2xl text-xs font-semibold flex items-center justify-between gap-3 bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={18} className="shrink-0" />
+            <span>{validationHint}</span>
+          </div>
+          <button onClick={() => setValidationHint(null)} className="text-slate-400 hover:text-slate-600">
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {/* Aviso de Importación sin Cobertura */}
+      {importWarning && (
+        <div className="p-4 rounded-2xl text-xs font-semibold flex items-center justify-between gap-3 bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={18} className="shrink-0" />
+            <span>{importWarning}</span>
+          </div>
+          <button onClick={() => setImportWarning(null)} className="text-slate-400 hover:text-slate-600">
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {/* Aviso de Degradación de Geclisa */}
+      {hasSearched && geclisaWarning && geclisaStatus !== 'ok' && geclisaStatus !== 'skipped' && (
+        <div className="p-4 rounded-2xl text-xs font-semibold flex items-center justify-between gap-3 bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20">
+          <div className="flex items-center gap-2">
+            <AlertCircle size={18} className="shrink-0" />
+            <span>{geclisaWarning}</span>
+          </div>
+          <button onClick={() => setGeclisaWarning(null)} className="text-slate-400 hover:text-slate-600">
+            <X size={16} />
+          </button>
+        </div>
+      )}
+
       {/* Alerta de Error en Búsqueda */}
       {errorBusqueda && (
         <div className="p-4 rounded-2xl text-xs font-semibold flex items-center justify-between gap-3 bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20">
@@ -682,7 +600,7 @@ function HistoriasClinicasContent() {
                 No se encontraron pacientes para &quot;{searchTerm}&quot;
               </h3>
               <p className="text-xs text-[var(--secondary)] max-w-md mx-auto">
-                Verifique que el número de DNI o Ficha sea correcto, o intente buscar ingresando únicamente el apellido del paciente.
+                Verifique que el número de DNI o Historia Clínica (HC) sea correcto, o intente buscar ingresando el apellido del paciente (mínimo 4 caracteres).
               </p>
               <button
                 type="button"
@@ -697,10 +615,20 @@ function HistoriasClinicasContent() {
               </button>
             </div>
           ) : (
+            <>
+            {hayMasGeclisa && (
+              <div className="px-4 py-2.5 rounded-2xl text-[11px] font-medium flex items-center gap-2 bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20">
+                <Database size={14} className="shrink-0" />
+                <span>
+                  Mostrando los primeros resultados de Geclisa
+                  {typeof totalGeclisa === 'number' ? ` (${totalGeclisa} totales)` : ''}; agregue más dígitos o apellido para acotar.
+                </span>
+              </div>
+            )}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {resultadosFiltrados.map((paciente) => {
                 const isGeclisa = paciente.origen === 'geclisa'
-                const isImporting = importingFichaId === paciente.geclisa_ficha_id
+                const isImporting = importingFichaId !== null && importingFichaId === paciente.geclisa_ficha_id
 
                 return (
                   <div
@@ -712,12 +640,12 @@ function HistoriasClinicasContent() {
                     }`}
                   >
                     <div className="space-y-3">
-                      {/* Cabecera Tarjeta: Origen y Ficha */}
+                      {/* Cabecera Tarjeta: Origen y N° de Historia Clínica */}
                       <div className="flex items-center justify-between gap-2">
                         {isGeclisa ? (
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[10px] font-extrabold bg-purple-500/10 text-purple-600 dark:text-purple-400 border border-purple-500/30 uppercase tracking-wide">
                             <Database size={11} />
-                            Ficha Geclisa Detectada
+                            Geclisa
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[10px] font-extrabold bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/30 uppercase tracking-wide">
@@ -726,11 +654,9 @@ function HistoriasClinicasContent() {
                           </span>
                         )}
 
-                        {paciente.geclisa_ficha_id && (
-                          <span className="text-[11px] font-mono font-bold text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-lg border border-[var(--border)]">
-                            Ficha #{paciente.geclisa_ficha_id}
-                          </span>
-                        )}
+                        <span className="text-[11px] font-mono font-bold text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-lg border border-[var(--border)]">
+                          {paciente.nro_hc ? `HC #${paciente.nro_hc}` : 'Sin HC'}
+                        </span>
                       </div>
 
                       {/* Nombre y DNI */}
@@ -746,12 +672,6 @@ function HistoriasClinicasContent() {
                           ) : (
                             <span className="text-[11px] italic text-slate-400">Sin DNI registrado</span>
                           )}
-
-                          {paciente.nro_hc && (
-                            <span className="text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded">
-                              HC: {paciente.nro_hc}
-                            </span>
-                          )}
                         </div>
                       </div>
 
@@ -760,8 +680,14 @@ function HistoriasClinicasContent() {
                         <div className="flex items-center gap-1.5">
                           <ShieldCheck size={14} className="text-emerald-500 shrink-0" />
                           <span className="truncate">
-                            {paciente.obra_social || 'Particular / Sin Cobertura'}
-                            {paciente.plan_cobertura ? ` (${paciente.plan_cobertura})` : ''}
+                            {isGeclisa && !paciente.obra_social
+                              ? 'Cobertura disponible al importar'
+                              : (
+                                <>
+                                  {paciente.obra_social || 'Particular / Sin Cobertura'}
+                                  {paciente.plan_cobertura ? ` (${paciente.plan_cobertura})` : ''}
+                                </>
+                              )}
                           </span>
                         </div>
 
@@ -780,13 +706,13 @@ function HistoriasClinicasContent() {
                         <button
                           type="button"
                           onClick={() => handleImportarAndOpen(paciente)}
-                          disabled={isImporting}
+                          disabled={isImporting || importingFichaId !== null}
                           className="w-full py-2.5 px-3 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 disabled:opacity-60 text-white rounded-2xl text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-sm"
                         >
                           {isImporting ? (
                             <>
                               <Loader2 size={15} className="animate-spin" />
-                              <span>Importando Ficha...</span>
+                              <span>Importando HC...</span>
                             </>
                           ) : (
                             <>
@@ -811,6 +737,7 @@ function HistoriasClinicasContent() {
                 )
               })}
             </div>
+            </>
           )}
         </div>
       )}
@@ -875,7 +802,7 @@ function HistoriasClinicasContent() {
                       </p>
                       <div className="flex items-center gap-2 text-[10px] text-[var(--secondary)] mt-0.5 truncate font-mono">
                         {paciente.dni && <span>DNI: {paciente.dni}</span>}
-                        {paciente.geclisa_ficha_id && <span>• Ficha #{paciente.geclisa_ficha_id}</span>}
+                        {paciente.nro_hc && <span>• HC #{paciente.nro_hc}</span>}
                       </div>
                       <p className="text-[10px] text-emerald-600 dark:text-emerald-400 truncate mt-0.5">
                         {paciente.obra_social || 'Particular'}

@@ -167,6 +167,7 @@ from app.db import (
     _evaluar_discrepancia_comercial_clinica,
     _caso_requiere_lente,
     _hidratar_lio_metadata_turno,
+    resolve_effective_lio,
     crear_modelo_lio_item,
     eliminar_modelo_lio_item,
     resolver_sku_lio,
@@ -607,6 +608,12 @@ try:
 except Exception as e:
     logger.warning(f"Aviso al cargar router de Clinical AI: {e}")
 
+# Módulo de Pendientes Administrativos Médicos y Notificaciones
+try:
+    from app.routers.pendientes_medicos_router import router as pendientes_medicos_router
+    app.include_router(pendientes_medicos_router)
+except Exception as e:
+    logger.warning(f"Aviso al cargar router de Pendientes Médicos: {e}")
 # ====================================================================
 # SERVIDOR INTELIGENTE DE ESTÁTICOS Y PDFs ON-DEMAND (CON AUTO-REGENERACIÓN)
 # ====================================================================
@@ -3258,24 +3265,72 @@ def obtener_turnos_pendientes_geclisa(ficha_id: int):
         logger.error(f"Error al obtener turnos pendientes de Geclisa para ficha {ficha_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+def _es_valor_vacio_o_temporal(valor: Any, campo: str = "") -> bool:
+    if valor is None:
+        return True
+    s = str(valor).strip()
+    if not s:
+        return True
+    if campo == "telefono" and s.startswith("temp_"):
+        return True
+    return False
+
+
 @app.post("/api/geclisa/pacientes/importar")
 def importar_paciente_geclisa(payload: Dict[str, Any] = Body(...)):
     """
     Importa o actualiza un paciente desde Geclisa hacia la base de datos del CRM (Supabase).
+    Si el cliente envía enriquecer_desde_geclisa=True (flujo /historias-clinicas), realiza
+    una única consulta a obtener_ficha_completa(ficha_id) para completar cobertura y contacto.
     """
     if not payload:
         raise HTTPException(status_code=400, detail="El payload con los datos del paciente está vacío.")
-        
+
+    datos_importar = dict(payload)
+    enriquecimiento_warning: Optional[str] = None
+
+    ficha_id_raw = datos_importar.get("geclisa_ficha_id") or datos_importar.get("ficha_id")
+    if datos_importar.get("enriquecer_desde_geclisa") is True and es_ficha_geclisa_valida(ficha_id_raw):
+        try:
+            ficha_completa = geclisa_client.obtener_ficha_completa(int(ficha_id_raw))
+            if ficha_completa and ficha_completa.get("encontrado"):
+                campos_merge = (
+                    "obra_social",
+                    "plan_cobertura",
+                    "nro_afiliado",
+                    "telefono",
+                    "celular",
+                    "telefono_fijo",
+                    "email",
+                    "direccion",
+                    "fecha_nacimiento",
+                    "sexo",
+                    "nro_hc",
+                    "dni",
+                )
+                for campo in campos_merge:
+                    val_nuevo = ficha_completa.get(campo)
+                    if not _es_valor_vacio_o_temporal(val_nuevo, campo) and _es_valor_vacio_o_temporal(datos_importar.get(campo), campo):
+                        datos_importar[campo] = val_nuevo
+                if ficha_completa.get("nombre_completo"):
+                    datos_importar["nombre_completo"] = ficha_completa["nombre_completo"]
+            else:
+                enriquecimiento_warning = "Paciente importado sin cobertura porque Geclisa no devolvió la ficha completa."
+        except Exception as enrich_err:
+            logger.warning(f"No se pudo enriquecer ficha Geclisa #{ficha_id_raw} al importar: {enrich_err}")
+            enriquecimiento_warning = "Paciente importado sin cobertura porque Geclisa no respondió."
+
     try:
-        paciente = crear_o_actualizar_paciente_geclisa(payload)
+        paciente = crear_o_actualizar_paciente_geclisa(datos_importar)
         if not paciente or not isinstance(paciente, dict):
             raise HTTPException(status_code=500, detail="No se pudo registrar el paciente en la base de datos Supabase.")
-            
+
         nombre = paciente.get("nombre", "importado")
         return {
             "success": True,
             "mensaje": f"Paciente {nombre} importado correctamente.",
-            "paciente": paciente
+            "paciente": paciente,
+            "enriquecimiento_warning": enriquecimiento_warning,
         }
     except HTTPException:
         raise
@@ -3599,182 +3654,19 @@ def obtener_indicaciones_paciente(paciente_id: str):
 
 @app.get("/api/pacientes/buscar-clinico")
 def buscar_paciente_clinico(
-    q: str = Query(..., description="Término de búsqueda: DNI, nombre o ficha Geclisa"),
+    q: str = Query(..., description="Término de búsqueda: N° de Historia Clínica (nro_hc), DNI o Apellido/Nombre"),
     current_user: Optional[Dict[str, Any]] = Depends(get_optional_user)
 ):
     """
-    Búsqueda clínica inteligente y unificada de pacientes para el módulo de Historias Clínicas.
-    Busca por DNI (exacto, con/sin ceros, zfill o ilike), por geclisa_ficha_id o por Nombre en el CRM (Supabase).
-    Si no encuentra resultados en el CRM y el término contiene dígitos (>= 5), consulta en vivo a Geclisa.
+    Búsqueda clínica unificada de pacientes para el módulo de Historias Clínicas.
+    Delega a app.services.busqueda_clinica_service (CRM Supabase + Geclisa paginado en paralelo).
     """
-    termino = (q or "").strip()
-    if not termino:
-        return {"query": "", "total": 0, "resultados": []}
-
     if not supabase:
         raise HTTPException(status_code=500, detail="Base de datos Supabase no conectada.")
 
-    dni_limpio = "".join(filter(str.isdigit, termino))
-    resultados = []
-    ids_encontrados = set()
-
-    def formatear_paciente_crm(p: Dict[str, Any]) -> Dict[str, Any]:
-        return {
-            "id": p.get("id"),
-            "nombre": p.get("nombre") or "Sin Nombre",
-            "dni": p.get("dni"),
-            "telefono": p.get("telefono"),
-            "telefono_fijo": p.get("telefono_fijo"),
-            "email": p.get("email"),
-            "obra_social": p.get("obra_social"),
-            "plan_cobertura": p.get("plan_cobertura"),
-            "nro_afiliado": p.get("nro_afiliado"),
-            "nro_hc": p.get("nro_hc"),
-            "geclisa_ficha_id": p.get("geclisa_ficha_id"),
-            "fecha_nacimiento": p.get("fecha_nacimiento"),
-            "sexo": p.get("sexo"),
-            "direccion": p.get("direccion"),
-            "medico_cabecera": p.get("medico_cabecera") or p.get("medico_cabecera_nombre"),
-            "origen": "crm",
-            "ya_en_crm": True,
-            "created_at": p.get("created_at")
-        }
-
     try:
-        # 1. Búsqueda por dígitos (DNI, Ficha Geclisa o Teléfono)
-        if dni_limpio:
-            # A. Coincidencia exacta de DNI
-            res_dni = supabase.table("pacientes").select("*").eq("dni", dni_limpio).execute()
-            if res_dni.data:
-                for row in res_dni.data:
-                    if row.get("id") not in ids_encontrados:
-                        ids_encontrados.add(row["id"])
-                        resultados.append(formatear_paciente_crm(row))
-
-            # B. Variantes de ceros a la izquierda (ej: 033516799 vs 33516799 o zfill(8) / zfill(9))
-            dni_sin_ceros = dni_limpio.lstrip("0")
-            variantes = set()
-            if dni_sin_ceros and dni_sin_ceros != dni_limpio:
-                variantes.add(dni_sin_ceros)
-            if dni_sin_ceros:
-                variantes.add(dni_sin_ceros.zfill(8))
-                variantes.add(dni_sin_ceros.zfill(9))
-            variantes.discard(dni_limpio)
-
-            for v in variantes:
-                res_v = supabase.table("pacientes").select("*").eq("dni", v).execute()
-                if res_v.data:
-                    for row in res_v.data:
-                        if row.get("id") not in ids_encontrados:
-                            ids_encontrados.add(row["id"])
-                            resultados.append(formatear_paciente_crm(row))
-
-            # C. Búsqueda por geclisa_ficha_id si el término es un entero válido
-            try:
-                ficha_num = int(dni_limpio)
-                res_ficha = supabase.table("pacientes").select("*").eq("geclisa_ficha_id", ficha_num).execute()
-                if res_ficha.data:
-                    for row in res_ficha.data:
-                        if row.get("id") not in ids_encontrados:
-                            ids_encontrados.add(row["id"])
-                            resultados.append(formatear_paciente_crm(row))
-            except (ValueError, OverflowError):
-                pass
-
-            # D. Búsqueda parcial por ilike en DNI si no encontramos nada y tiene al menos 5 dígitos
-            if not resultados and len(dni_limpio) >= 5:
-                res_ilike_dni = supabase.table("pacientes").select("*").ilike("dni", f"%{dni_limpio}%").limit(10).execute()
-                if res_ilike_dni.data:
-                    for row in res_ilike_dni.data:
-                        if row.get("id") not in ids_encontrados:
-                            ids_encontrados.add(row["id"])
-                            resultados.append(formatear_paciente_crm(row))
-
-        # 2. Si no hay resultados por DNI/ficha, o si el término de búsqueda incluye letras, buscar por nombre
-        if not resultados or not dni_limpio or any(c.isalpha() for c in termino):
-            termino_nombre = termino.strip()
-            if len(termino_nombre) >= 2:
-                res_nombre = (
-                    supabase.table("pacientes")
-                    .select("*")
-                    .ilike("nombre", f"%{termino_nombre}%")
-                    .order("created_at", desc=True)
-                    .limit(20)
-                    .execute()
-                )
-                if res_nombre.data:
-                    for row in res_nombre.data:
-                        if row.get("id") not in ids_encontrados:
-                            ids_encontrados.add(row["id"])
-                            resultados.append(formatear_paciente_crm(row))
-
-        # 3. Si NO se encontró en Supabase y dni_limpio tiene al menos 5 dígitos:
-        #    Consultar en vivo al cliente de Geclisa
-        if not resultados and len(dni_limpio) >= 5:
-            try:
-                # Intento 1: DNI directo
-                res_geclisa = geclisa_client.buscar_paciente_por_dni(dni_limpio)
-                
-                # Intento 2: si no encuentra y tenía ceros a la izquierda, probar sin ceros
-                if not res_geclisa.get("encontrado") and dni_limpio.startswith("0"):
-                    res_geclisa = geclisa_client.buscar_paciente_por_dni(dni_limpio.lstrip("0"))
-                
-                # Intento 3: si no encuentra y longitud es típica de ficha (4-7 dígitos), probar por fichaId
-                if not res_geclisa.get("encontrado") and 4 <= len(dni_limpio) <= 7:
-                    try:
-                        res_geclisa = geclisa_client.buscar_paciente_por_ficha(int(dni_limpio))
-                    except Exception:
-                        pass
-
-                if res_geclisa and res_geclisa.get("encontrado"):
-                    ficha_id = res_geclisa.get("ficha_id")
-                    dni_geclisa = res_geclisa.get("dni") or dni_limpio
-                    
-                    # Verificar si por casualidad ya está en el CRM por ficha o DNI
-                    paciente_crm = None
-                    if ficha_id:
-                        paciente_crm = get_paciente_by_geclisa_id(ficha_id)
-                    if not paciente_crm and dni_geclisa:
-                        paciente_crm = get_paciente_by_dni(dni_geclisa)
-
-                    if paciente_crm:
-                        resultados.append(formatear_paciente_crm(paciente_crm))
-                    else:
-                        # Paciente existe en Geclisa pero aún no en CRM
-                        nombre_geclisa = (
-                            res_geclisa.get("nombre_completo")
-                            or f"{res_geclisa.get('apellido', '')}, {res_geclisa.get('nombre', '')}".strip(" ,")
-                            or "Paciente Geclisa"
-                        )
-                        resultados.append({
-                            "id": None,
-                            "nombre": nombre_geclisa,
-                            "dni": dni_geclisa,
-                            "telefono": res_geclisa.get("celular") or res_geclisa.get("telefono") or "",
-                            "telefono_fijo": res_geclisa.get("telefono_fijo") or res_geclisa.get("telefono") or "",
-                            "email": res_geclisa.get("email") or "",
-                            "obra_social": res_geclisa.get("obra_social") or "",
-                            "plan_cobertura": res_geclisa.get("plan_cobertura") or "",
-                            "nro_afiliado": res_geclisa.get("nro_afiliado") or "",
-                            "nro_hc": res_geclisa.get("nro_hc") or "",
-                            "geclisa_ficha_id": ficha_id,
-                            "fecha_nacimiento": res_geclisa.get("fecha_nacimiento"),
-                            "sexo": res_geclisa.get("sexo"),
-                            "direccion": res_geclisa.get("direccion") or "",
-                            "medico_cabecera": res_geclisa.get("medico_cabecera") or "",
-                            "origen": "geclisa",
-                            "ya_en_crm": False,
-                            "datos_geclisa": res_geclisa
-                        })
-            except Exception as geclisa_err:
-                logger.warning(f"Error consultando Geclisa en búsqueda clínica para '{termino}': {geclisa_err}")
-
-        return {
-            "query": termino,
-            "total": len(resultados),
-            "resultados": resultados
-        }
-
+        from app.services.busqueda_clinica_service import buscar_pacientes_clinico
+        return buscar_pacientes_clinico(q, supabase, geclisa_client)
     except HTTPException:
         raise
     except Exception as e:
@@ -4545,15 +4437,29 @@ def resolver_sugerencia_indicacion_api(payload: Dict[str, Any] = Body(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/indicaciones/preview-pdf")
-def preview_pdf_indicacion_api(payload: Dict[str, Any] = Body(...)):
+def preview_pdf_indicacion_api(request: Request, payload: Dict[str, Any] = Body(...)):
     """
     Genera en memoria el PDF de indicación médica con ReportLab y retorna los bytes para previsualización inmediata.
     """
     try:
         from app.services.indicaciones_pdf_service import generar_pdf_indicacion_medica
+        from app.auth import resolve_authenticated_physician
         from app.db import supabase
         datos_emision = dict(payload.get("datos_emision") or payload)
         config_diseno = payload.get("config_diseno") or {}
+
+        es_borrador = bool(payload.get("es_borrador"))
+        has_real_patient = bool(
+            datos_emision.get("paciente_id")
+            or payload.get("paciente_id")
+            or datos_emision.get("asesoria_id")
+            or payload.get("asesoria_id")
+        )
+        if not es_borrador and has_real_patient:
+            try:
+                resolve_authenticated_physician(request)
+            except HTTPException:
+                es_borrador = True
 
         # Si faltan datos demográficos clave del paciente, consultar en Supabase
         afiliado = datos_emision.get("paciente_afiliado")
@@ -4603,11 +4509,19 @@ def preview_pdf_indicacion_api(payload: Dict[str, Any] = Body(...)):
             except Exception as e_as:
                 logger.warning(f"Aviso obteniendo cirujano de asesoría en preview: {e_as}")
 
-        resultado = generar_pdf_indicacion_medica(datos_emision, config_diseno=config_diseno, guardar_en_disco=False)
+        resultado = generar_pdf_indicacion_medica(
+            datos_emision,
+            config_diseno=config_diseno,
+            guardar_en_disco=False,
+            es_borrador=es_borrador,
+        )
         return Response(
             content=resultado["pdf_bytes"],
             media_type="application/pdf",
-            headers={"Content-Disposition": "inline; filename=preview_indicacion.pdf"}
+            headers={
+                "Content-Disposition": "inline; filename=preview_indicacion.pdf",
+                "Cache-Control": "no-store",
+            }
         )
     except Exception as e:
         logger.error(f"Error generando preview de PDF de indicación: {e}")
@@ -4640,51 +4554,59 @@ def _resolver_operador_autenticado(request: Request) -> Tuple[str, str]:
 @app.post("/api/expediente-quirurgico/{asesoria_id}/emitir-indicaciones")
 def emitir_indicaciones_expediente_api(asesoria_id: str, request: Request, payload: Dict[str, Any] = Body(default={})):
     """
-    Emite la indicación médica oficial en Geclisa (POST /api/IndicacionesMedicas) bajo el médico seleccionado
-    por la asesora, genera el PDF institucional y opcionalmente envía el mensaje por WhatsApp al paciente.
+    Emite la indicación médica oficial a través de `prescripciones_service.emitir_directo()`
+    cuando la invoca un médico habilitado. Bloquea con HTTP 403 a usuarios no médicos.
     """
     try:
+        from app.auth import resolve_authenticated_physician
+        from app.services import prescripciones_service as rx_svc
+        try:
+            physician = resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir indicaciones directamente. Creá un borrador vía POST /api/prescripciones/borradores para la Bandeja de Firma Médica.",
+                )
+            raise
+
         _verificar_conflicto_prescripcion_legacy("asesoria_id", asesoria_id)
-        from app.services.indicaciones_service import emitir_indicaciones_expediente
-        operador_id, operador_nombre = _resolver_operador_autenticado(request)
-        enviar_wa = payload.get("enviar_whatsapp", True)
-        texto_override = payload.get("texto_indicaciones")
-        meds_override = payload.get("medicamentos")
-        cuidados_override = payload.get("cuidados_generales")
-        alarmas_override = payload.get("pautas_alarma")
-        usu_alta = payload.get("usu_alta") or operador_nombre
+        paciente_id = payload.get("paciente_id")
+        if not paciente_id and supabase and is_valid_uuid(asesoria_id):
+            as_res = supabase.table("asesorias_quirurgicas").select("paciente_id").eq("id", asesoria_id).limit(1).execute()
+            if as_res.data:
+                paciente_id = as_res.data[0].get("paciente_id")
+        if not paciente_id:
+            raise HTTPException(status_code=404, detail="No se pudo resolver el paciente del expediente quirúrgico.")
 
-        modulos = payload.get("modulos")
-        tipo_documento = payload.get("tipo_documento")
-        titulo_documento = payload.get("titulo_documento")
-        fecha_emision = payload.get("fecha_emision")
-        medico_id = payload.get("medico_id")
-        medico_nombre = payload.get("medico_nombre")
-        practica_nombre = payload.get("practica_nombre")
-        practica_codigo = payload.get("practica_codigo")
-        resultado = emitir_indicaciones_expediente(
-            asesoria_id=asesoria_id,
-            enviar_whatsapp=enviar_wa,
-            texto_override=texto_override,
-            medicamentos_override=meds_override,
-            cuidados_override=cuidados_override,
-            pautas_alarma_override=alarmas_override,
-            usu_alta=usu_alta,
-            modulos=modulos,
-            tipo_documento=tipo_documento,
-            titulo_documento=titulo_documento,
-            fecha_emision=fecha_emision,
-            medico_id_override=medico_id,
-            medico_nombre_override=medico_nombre,
-            practica_nombre_override=practica_nombre,
-            practica_codigo_override=practica_codigo,
-            operador_id=operador_id,
-            operador_nombre=operador_nombre
+        modulos = payload.get("modulos") or []
+        texto_ind = payload.get("texto_indicaciones") or rx_svc.consolidar_texto_indicacion(modulos=modulos)
+        if not (texto_ind and str(texto_ind).strip()):
+            raise HTTPException(status_code=422, detail="Debe incluir texto o módulos de indicaciones médicas.")
+
+        emit_res = rx_svc.emitir_directo(
+            {
+                "tipo": "certificado" if payload.get("tipo_documento") == "certificado" else "indicacion",
+                "origen": "asesoramiento",
+                "paciente_id": paciente_id,
+                "asesoria_id": asesoria_id,
+                "idempotency_key": payload.get("idempotency_key") or str(uuid.uuid4()),
+                "titulo_documento": payload.get("titulo_documento") or "INDICACIONES MÉDICAS",
+                "diagnostico": payload.get("practica_nombre") or "Cirugía oftalmológica",
+                "texto_indicacion": texto_ind,
+                "enviar_whatsapp": bool(payload.get("enviar_whatsapp", True)),
+                "telefono_confirmado": payload.get("telefono_override"),
+            },
+            physician=physician,
         )
-        if not resultado.get("success"):
-            raise HTTPException(status_code=400, detail=resultado.get("error", "Error al emitir indicación."))
-
-        return resultado
+        p = emit_res.get("prescripcion") or {}
+        return {
+            "success": True,
+            "prescripcion": p,
+            "geclisa_im_id": p.get("geclisa_im_id"),
+            "whatsapp_status": p.get("whatsapp_status"),
+            "pdf_url": f"/api/prescripciones/{p['id']}/pdf" if p.get("id") else None,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -4760,9 +4682,19 @@ def get_versiones_emision_indicacion_api(emision_id: str):
 @app.put("/api/indicaciones/emisiones/{emision_id}/reeditar")
 def reeditar_indicacion_api(emision_id: str, request: Request, payload: Dict[str, Any] = Body(...)):
     """
-    Permite reeditar una indicación médica emitida: modifica fármacos/texto/módulos, crea una nueva versión auditada, genera PDF versionado y opcionalmente reenvía por WhatsApp.
+    Permite reeditar una indicación médica emitida únicamente a médicos habilitados (HTTP 403 a no médicos).
     """
     try:
+        from app.auth import resolve_authenticated_physician
+        try:
+            resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir o reeditar indicaciones directamente. Creá un borrador vía POST /api/prescripciones/borradores para la Bandeja de Firma Médica.",
+                )
+            raise
         from app.services.indicaciones_service import reeditar_emision_indicaciones
         operador_id, operador_nombre = _resolver_operador_autenticado(request)
         texto = payload.get("texto_indicaciones") or payload.get("cuerpo_indicaciones")
@@ -8439,29 +8371,62 @@ def preparar_indicaciones_postqx_api(turno_id: str):
 @app.post("/api/turnos-quirofano/{turno_id}/enviar-indicaciones-postqx")
 def enviar_indicaciones_postqx_api(turno_id: str, request: Request, payload: Dict[str, Any] = Body(default={})):
     """
-    Emite formalmente las indicaciones postquirúrgicas oficiales con firma digital del cirujano,
-    las envía por WhatsApp al paciente y actualiza la tarjeta de la Pizarra de Quirófano en tiempo real.
+    Emite formalmente las indicaciones postquirúrgicas oficiales mediante `prescripciones_service.emitir_directo()`
+    cuando la invoca un médico habilitado. Bloquea con HTTP 403 a usuarios no médicos.
     """
     try:
+        from app.auth import resolve_authenticated_physician
+        from app.services import prescripciones_service as rx_svc
+        try:
+            physician = resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir indicaciones directamente. Creá un borrador vía POST /api/prescripciones/borradores para la Bandeja de Firma Médica.",
+                )
+            raise
+
         _verificar_conflicto_prescripcion_legacy("turno_quirofano_id", turno_id)
-        from app.services.indicaciones_service import emitir_indicaciones_turno_quirofano
-        operador_id, operador_nombre = _resolver_operador_autenticado(request)
-        res = emitir_indicaciones_turno_quirofano(
-            turno_id=turno_id,
-            telefono_override=payload.get("telefono_override"),
-            texto_override=payload.get("texto_indicaciones"),
-            medicamentos_override=payload.get("medicamentos"),
-            cuidados_override=payload.get("cuidados_generales"),
-            pautas_alarma_override=payload.get("pautas_alarma"),
-            modulos=payload.get("modulos"),
-            operador_id=operador_id,
-            operador_nombre=operador_nombre,
-            expected_version=payload.get("expected_version")
+        paciente_id = payload.get("paciente_id")
+        asesoria_id = None
+        if not paciente_id and supabase and is_valid_uuid(turno_id):
+            t_res = supabase.table("turnos_quirofano").select("paciente_id, asesoria_id").eq("id", turno_id).limit(1).execute()
+            if t_res.data:
+                paciente_id = t_res.data[0].get("paciente_id")
+                asesoria_id = t_res.data[0].get("asesoria_id")
+        if not paciente_id:
+            raise HTTPException(status_code=404, detail="No se pudo resolver el paciente del turno quirúrgico.")
+
+        modulos = payload.get("modulos") or []
+        texto_ind = payload.get("texto_indicaciones") or rx_svc.consolidar_texto_indicacion(modulos=modulos)
+        if not (texto_ind and str(texto_ind).strip()):
+            raise HTTPException(status_code=422, detail="Debe incluir texto o módulos de indicaciones postquirúrgicas.")
+
+        emit_res = rx_svc.emitir_directo(
+            {
+                "tipo": "indicacion",
+                "origen": "quirofano",
+                "paciente_id": paciente_id,
+                "asesoria_id": asesoria_id,
+                "turno_quirofano_id": turno_id,
+                "idempotency_key": payload.get("idempotency_key") or str(uuid.uuid4()),
+                "titulo_documento": "INDICACIONES MÉDICAS POSTQUIRÚRGICAS",
+                "diagnostico": "Postquirúrgico oftalmológico",
+                "texto_indicacion": texto_ind,
+                "enviar_whatsapp": True,
+                "telefono_confirmado": payload.get("telefono_override"),
+            },
+            physician=physician,
         )
-        if not res.get("success"):
-            status_err = res.get("status_code") or (409 if res.get("conflict") else 400)
-            raise HTTPException(status_code=status_err, detail=res.get("error", "Error enviando indicaciones"))
-        return res
+        p = emit_res.get("prescripcion") or {}
+        return {
+            "success": True,
+            "prescripcion": p,
+            "geclisa_im_id": p.get("geclisa_im_id"),
+            "whatsapp_status": p.get("whatsapp_status"),
+            "pdf_url": f"/api/prescripciones/{p['id']}/pdf" if p.get("id") else None,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -10352,6 +10317,7 @@ class OpcionLioItemPayload(BaseModel):
     es_torico: Optional[bool] = False
     torico_valor: Optional[Union[str, int, float]] = None
     torico_eje: Optional[Union[str, int, float]] = None
+    lente_incision_grados: Optional[Union[str, int, float]] = None
     target_refractivo: Optional[str] = None
     formula: Optional[str] = None
     observaciones: Optional[str] = None
@@ -10467,11 +10433,21 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
             diop_norm = validar_y_normalizar_dioptria(op.dioptria, opcional=es_no_biometrico)
             t_val = normalizar_torico_valor(op.torico_valor) if op.es_torico else None
             t_eje = normalizar_torico_eje(op.torico_eje) if op.es_torico else None
+            inc_raw = getattr(op, "lente_incision_grados", None)
+            inc_norm = None
+            if inc_raw not in (None, ""):
+                try:
+                    inc_num = int(round(float(str(inc_raw).replace("°", "").strip())))
+                    if 0 <= inc_num <= 360:
+                        inc_norm = inc_num
+                except Exception:
+                    inc_norm = None
 
             op_item = op.model_dump() if hasattr(op, "model_dump") else op.dict()
             op_item["dioptria"] = diop_norm
             op_item["torico_valor"] = t_val
             op_item["torico_eje"] = t_eje
+            op_item["lente_incision_grados"] = inc_norm
             opciones_dict.append(op_item)
 
         modelo_ppal = None
@@ -10479,6 +10455,7 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
         es_torico_ppal = False
         torico_valor_ppal = None
         torico_eje_ppal = None
+        incision_ppal = None
 
         # Determinar valores principales del primer lente / plan A
         ppal = next((op for op in opciones_dict if op.get("tipo_opcion") == "principal"), opciones_dict[0])
@@ -10487,6 +10464,7 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
         es_torico_ppal = bool(ppal.get("es_torico"))
         torico_valor_ppal = ppal.get("torico_valor")
         torico_eje_ppal = ppal.get("torico_eje")
+        incision_ppal = ppal.get("lente_incision_grados")
 
         es_confirmado = bool(payload.confirmar)
         lios_cache = obtener_lios_comerciales()
@@ -10579,6 +10557,8 @@ def guardar_calculo_lio_endpoint(payload: GuardarCalculoLioPayload, request: Req
                     t_upd["lente_torico_valor"] = torico_valor_ppal
                 if torico_eje_ppal is not None:
                     t_upd["lente_torico_eje"] = torico_eje_ppal
+                if incision_ppal is not None:
+                    t_upd["lente_incision_grados"] = incision_ppal
             return t_upd
 
         # 1. Si hay turno_id, actualizar turnos_quirofano (sin pisar un override activo de Quirófano)
@@ -10810,10 +10790,16 @@ def get_historia_oftalmo_endpoint(paciente_id: str):
 
 @app.put("/api/oftalmo/historia/{paciente_id}/antecedentes")
 @app.put("/api/oftalmo/{paciente_id}/antecedentes")
-def save_antecedentes_oftalmo_endpoint(paciente_id: str, payload: Dict[str, Any] = Body(...)):
-    """Guarda los antecedentes oculares, generales, medicación y alergias fijos."""
+def save_antecedentes_oftalmo_endpoint(
+    paciente_id: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Optional[Dict[str, Any]] = Depends(get_optional_user),
+):
+    """Guarda los antecedentes oculares, generales, medicación y alergias fijos (y filiación solo con pacientes:editar)."""
     try:
-        return HistoriaOftalmoService.save_antecedentes(paciente_id, payload)
+        return HistoriaOftalmoService.save_antecedentes(paciente_id, payload, user_payload=current_user)
+    except PermissionError as pe:
+        raise HTTPException(status_code=403, detail=str(pe))
     except Exception as e:
         logger.error(f"Error guardando antecedentes oftalmológicos para {paciente_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -11209,7 +11195,7 @@ def sincronizar_consulta_geclisa_endpoint(
         res = HistoriaOftalmoService.sincronizar_con_geclisa(consulta_id, usuario_actual=current_user)
         if not res.get("success"):
             err_msg = res.get("error") or res.get("motivo") or "Error al sincronizar con Geclisa"
-            raise HTTPException(status_code=400, detail=err_msg)
+            raise HTTPException(status_code=int(res.get("status_code") or 400), detail=err_msg)
         return res
     except HTTPException:
         raise
@@ -11232,6 +11218,92 @@ def validar_consulta_geclisa_endpoint(consulta_id: str):
     except Exception as e:
         logger.error(f"Error validando consulta {consulta_id} en Geclisa: {e}")
         return {"permitido": True, "error": str(e)}
+
+@app.get("/api/oftalmo/pacientes/{paciente_id}/quirofano")
+def obtener_quirofano_paciente_hce(
+    paciente_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Retorna turnos quirúrgicos y asesorías sin turno del paciente ordenados de más reciente a más antiguo."""
+    try:
+        turnos_raw = get_turnos_quirofano(paciente_id=paciente_id, incluir_cancelados=True) or []
+        asesorias_raw = get_asesorias_by_paciente(paciente_id) or []
+
+        turnos = sorted(
+            turnos_raw,
+            key=lambda t: (str(t.get("fecha_cirugia") or ""), str(t.get("hora_inicio") or "")),
+            reverse=True,
+        )
+        for t in turnos:
+            as_rel = t.get("asesorias_quirurgicas") or {}
+            ck = as_rel.get("checklist_prequirurgico") if isinstance(as_rel.get("checklist_prequirurgico"), dict) else {}
+            ojo_t = str(t.get("ojo") or "OD").strip().upper()
+            nodo_t = ck.get(f"_lio_calculo_{ojo_t}") if ojo_t in ("OD", "OI") else None
+            resolved_t = resolve_effective_lio(nodo_t, fallback=t)
+            t.update(resolved_t["effective_lens"])
+            t["lio_calculado"] = resolved_t["lio_calculado"]
+            t["estado_lio"] = resolved_t["estado_lio"]
+            t["lio_calculado_por"] = resolved_t["lio_calculado_por"]
+            t["lio_calculado_at"] = resolved_t["lio_calculado_at"]
+            t["lio_formula"] = resolved_t["lio_formula"]
+            t["lio_target_refractivo"] = resolved_t["lio_target_refractivo"]
+            t["override_quirofano"] = resolved_t["override_quirofano"]
+
+        asesoria_ids_con_turno = {str(t.get("asesoria_id")) for t in turnos if t.get("asesoria_id")}
+        asesorias_sin_turno = [
+            a for a in asesorias_raw
+            if str(a.get("id") or "") not in asesoria_ids_con_turno
+        ]
+        asesorias_sin_turno.sort(
+            key=lambda a: str(a.get("fecha_definitiva_cirugia") or a.get("created_at") or ""),
+            reverse=True,
+        )
+        for a in asesorias_sin_turno:
+            ck = a.get("checklist_prequirurgico") if isinstance(a.get("checklist_prequirurgico"), dict) else {}
+            ojo_a = str(a.get("ojo") or "OD").strip().upper()
+            ojos_a = ["OD", "OI"] if ojo_a == "AO" else ([ojo_a] if ojo_a in ("OD", "OI") else ["OD"])
+            resumen_ojos = {}
+            for oj in ojos_a:
+                res_oj = resolve_effective_lio(ck.get(f"_lio_calculo_{oj}"), fallback=a if ojo_a != "AO" else None)
+                resumen_ojos[oj] = {
+                    **res_oj["effective_lens"],
+                    "lio_calculado": res_oj["lio_calculado"],
+                    "estado_lio": res_oj["estado_lio"],
+                    "lio_calculado_por": res_oj["lio_calculado_por"],
+                    "lio_calculado_at": res_oj["lio_calculado_at"],
+                    "lio_formula": res_oj["lio_formula"],
+                    "lio_target_refractivo": res_oj["lio_target_refractivo"],
+                    "override_quirofano": res_oj["override_quirofano"],
+                }
+            a["lio_por_ojo"] = resumen_ojos
+            first_oj = resumen_ojos.get(ojos_a[0]) or {}
+            a["estado_lio"] = first_oj.get("estado_lio", "pendiente")
+            a["lio_calculado"] = all(v.get("lio_calculado") for v in resumen_ojos.values())
+            a["override_quirofano"] = first_oj.get("override_quirofano") or {"activo": False}
+
+        cirugias_completadas = [
+            {
+                "turno_id": t.get("id"),
+                "fecha_cx": t.get("fecha_cirugia") or "",
+                "ojo": t.get("ojo") or "OD",
+                "cx_realizada": t.get("practica_nombre") or (t.get("asesorias_quirurgicas") or {}).get("practica_nombre") or "",
+                "cirujano_nombre": t.get("cirujano_nombre") or "",
+                "estado": t.get("estado") or "",
+            }
+            for t in turnos
+            if str(t.get("estado") or "").lower() == "operado" or bool(t.get("parte_quirurgico_pdf_url"))
+        ]
+
+        return {
+            "success": True,
+            "paciente_id": paciente_id,
+            "turnos": turnos,
+            "asesorias_sin_turno": asesorias_sin_turno,
+            "cirugias_completadas": cirugias_completadas,
+        }
+    except Exception as e:
+        logger.error(f"Error obteniendo datos quirúrgicos HCE para paciente {paciente_id}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/oftalmo/ocr-ticket")
 async def ocr_ticket_endpoint(request: Request):
@@ -11344,12 +11416,25 @@ def delete_receta_farmacos_endpoint(receta_id: str):
 @app.post("/api/oftalmo/pedidos-estudios/{paciente_id}")
 def save_pedidos_estudios_endpoint(
     paciente_id: str,
+    request: Request,
     payload: Union[List[Dict[str, Any]], Dict[str, Any]] = Body(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """Guarda una o varias solicitudes de estudios complementarios y opcionalmente envía PDF A5 por WhatsApp."""
+    """Guarda una o varias solicitudes de estudios complementarios (solo médicos habilitados; no médicos -> Bandeja de Firma)."""
     try:
+        from app.auth import resolve_authenticated_physician
+        try:
+            resolve_authenticated_physician(request)
+        except HTTPException as auth_exc:
+            if auth_exc.status_code == 403:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Solo médicos habilitados pueden emitir pedidos de estudios directamente. Creá un borrador vía POST /api/prescripciones/borradores (tipo='pedido_estudios') para la Bandeja de Firma Médica.",
+                )
+            raise
         return HistoriaOftalmoService.save_pedidos_estudios(paciente_id, payload, user_payload=current_user)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error guardando pedidos de estudios para {paciente_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -11366,6 +11451,119 @@ def delete_pedidos_estudios_endpoint(
     except Exception as e:
         logger.error(f"Error eliminando pedidos de estudios {lote_o_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class PdfResumenHcRequest(BaseModel):
+    secciones_resumen: Optional[List[str]] = None
+
+
+_TRACK_B_READ_PERMS = [
+    ("historias_clinicas", "ver"),
+    ("mis-pacientes", "ver"),
+    ("pacientes", "ver"),
+]
+
+
+@app.post("/api/oftalmo/{paciente_id}/pdf-evolucion/{consulta_id}")
+def exportar_evolucion_hc_pdf_endpoint(
+    paciente_id: str,
+    consulta_id: str,
+    request: Request,
+):
+    """Genera PDF Track B de una evolución oftalmológica con marco visual compartido y foliado (Ley 26.529)."""
+    from app.auth import resolve_authenticated_rbac_actor
+    from app.services.indicaciones_pdf_service import generar_pdf_evolucion_hc
+
+    actor = resolve_authenticated_rbac_actor(request, allowed_permissions=_TRACK_B_READ_PERMS, allow_admin_bypass=True)
+    if not is_valid_uuid(paciente_id) or not is_valid_uuid(consulta_id):
+        raise HTTPException(status_code=422, detail="paciente_id y consulta_id deben ser UUID válidos.")
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    pac_res = supabase.table("pacientes").select("*").eq("id", paciente_id).limit(1).execute()
+    if not pac_res.data:
+        raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+
+    con_res = (
+        supabase.table("consultas_oftalmo")
+        .select("*")
+        .eq("id", consulta_id)
+        .eq("paciente_id", paciente_id)
+        .limit(1)
+        .execute()
+    )
+    if not con_res.data:
+        raise HTTPException(status_code=404, detail="Evolución no encontrada para este paciente.")
+
+    HistoriaOftalmoService.registrar_audit_log(
+        paciente_id=paciente_id,
+        entidad="consulta_oftalmo",
+        entidad_id=consulta_id,
+        accion="EXPORTAR_HC_PDF",
+        usuario_id=actor.usuario_perfil_id,
+        usuario_nombre=actor.nombre_completo,
+        detalles={"tipo": "evolucion"},
+    )
+
+    pdf_bytes = generar_pdf_evolucion_hc(pac_res.data[0], con_res.data[0])
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="evolucion_hc_{consulta_id[:8]}.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/oftalmo/{paciente_id}/pdf-resumen-hc")
+def exportar_resumen_hc_pdf_endpoint(
+    paciente_id: str,
+    request: Request,
+    payload: PdfResumenHcRequest = Body(default=PdfResumenHcRequest()),
+):
+    """Genera PDF Track B de Resumen Cronológico de HC filtrado por `secciones_resumen` (Ley 26.529)."""
+    from app.auth import resolve_authenticated_rbac_actor
+    from app.services.indicaciones_pdf_service import generar_pdf_resumen_hc
+
+    actor = resolve_authenticated_rbac_actor(request, allowed_permissions=_TRACK_B_READ_PERMS, allow_admin_bypass=True)
+    if not is_valid_uuid(paciente_id):
+        raise HTTPException(status_code=422, detail="paciente_id debe ser un UUID válido.")
+    if not supabase:
+        raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    pac_res = supabase.table("pacientes").select("*").eq("id", paciente_id).limit(1).execute()
+    if not pac_res.data:
+        raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+
+    con_res = (
+        supabase.table("consultas_oftalmo")
+        .select("*")
+        .eq("paciente_id", paciente_id)
+        .order("fecha")
+        .execute()
+    )
+    secciones = payload.secciones_resumen if payload else None
+
+    HistoriaOftalmoService.registrar_audit_log(
+        paciente_id=paciente_id,
+        entidad="historia_clinica",
+        entidad_id=paciente_id,
+        accion="EXPORTAR_HC_PDF",
+        usuario_id=actor.usuario_perfil_id,
+        usuario_nombre=actor.nombre_completo,
+        detalles={"tipo": "resumen_hc", "secciones_resumen": secciones},
+    )
+
+    pdf_bytes = generar_pdf_resumen_hc(pac_res.data[0], con_res.data or [], secciones_resumen=secciones)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="resumen_hc_{paciente_id[:8]}.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.get("/api/oftalmo/pedidos-estudios/lote/{lote_id}/pdf")
@@ -11528,12 +11726,40 @@ def set_hce_edit_window_endpoint(
     try:
         if "hours" not in payload:
             raise ValueError("El campo 'hours' es requerido")
-        user_id = current_user.get("sub") or current_user.get("id")
+        user_id = current_user if isinstance(current_user, str) else (current_user.get("sub") or current_user.get("id"))
         return HistoriaOftalmoService.set_edit_window_hours(payload["hours"], user_id=user_id)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
         logger.error(f"Error actualizando ventana de edición HCE: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/oftalmo/config/ajustes/{clave}")
+def save_hce_ajuste_global_endpoint(
+    clave: str,
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_any_module_permission([("ajustes", "editar_config_hce")])),
+):
+    """Guarda una regla global estructural HCE con control de concurrencia optimista."""
+    try:
+        valor = payload.get("valor")
+        if not isinstance(valor, dict):
+            raise ValueError("El campo 'valor' debe ser un objeto")
+        expected_updated_at = payload.get("expected_updated_at")
+        user_id = current_user if isinstance(current_user, str) else (current_user.get("sub") or current_user.get("id"))
+        return HistoriaOftalmoService.save_hce_ajuste_global(
+            clave=clave,
+            valor=valor,
+            expected_updated_at=expected_updated_at,
+            user_id=user_id,
+        )
+    except ConflictError as ce:
+        raise HTTPException(status_code=409, detail=str(ce))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+    except Exception as e:
+        logger.error(f"Error guardando ajuste global HCE ({clave}): {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -11549,7 +11775,7 @@ def save_hce_config_endpoint(
         if not isinstance(items, list):
             raise ValueError("El campo 'items' debe ser una lista")
         expected_updated_at = payload.get("expected_updated_at")
-        user_id = current_user.get("sub") or current_user.get("id")
+        user_id = current_user if isinstance(current_user, str) else (current_user.get("sub") or current_user.get("id"))
         return HistoriaOftalmoService.save_hce_config(
             clave=clave,
             items=items,

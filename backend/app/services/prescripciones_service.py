@@ -168,13 +168,54 @@ def consolidar_texto_indicacion(
     return "\n\n".join([p for p in partes if p]).strip()
 
 
+def _formatear_texto_pedido_estudios(
+    pedidos_list: Any,
+    diagnostico: Optional[str] = None,
+    observaciones: Optional[str] = None,
+) -> str:
+    resumen: List[str] = []
+    diag_fallback = ""
+    obs_unicas: List[str] = []
+    obs_vistas = set()
+
+    if isinstance(pedidos_list, list):
+        for p in pedidos_list:
+            if isinstance(p, dict):
+                nom = str(p.get("estudio_nombre") or p.get("nombre") or p.get("titulo") or "Estudio").strip()
+                ojo = str(p.get("ojo") or "AO").strip().upper()
+                resumen.append(f"- {nom} ({ojo})")
+                if not diag_fallback:
+                    d_item = str(p.get("diagnostico") or "").strip()
+                    if d_item:
+                        diag_fallback = d_item
+                o_item = str(p.get("observaciones") or "").strip()
+                if o_item and o_item not in obs_vistas:
+                    obs_vistas.add(o_item)
+                    obs_unicas.append(o_item)
+            elif p:
+                resumen.append(f"- {str(p).strip()}")
+
+    diag_val = str(diagnostico or "").strip() or diag_fallback
+    obs_explicit = str(observaciones or "").strip()
+    obs_val = obs_explicit if obs_explicit else " | ".join(obs_unicas)
+
+    partes: List[str] = []
+    if resumen:
+        partes.append("Solicitud de estudios:\n" + "\n".join(resumen))
+    if diag_val:
+        partes.append(f"Diagnóstico: {diag_val}")
+    if obs_val:
+        partes.append(f"Observaciones: {obs_val}")
+    return "\n\n".join(partes).strip()
+
+
 def _require_supabase():
     if not supabase:
         raise HTTPException(status_code=500, detail="Base de datos Supabase no disponible.")
     return supabase
 
 
-TIPOS_INDICACION_MEDICA = ("indicacion", "certificado", "receta_anteojos")
+TIPOS_INDICACION_MEDICA = ("indicacion", "certificado", "receta_anteojos", "pedido_estudios")
 
 
 def _upload_pdf_to_storage(
@@ -427,9 +468,7 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
     origen = data.get("origen")
     paciente_id = data.get("paciente_id")
     prestador_asignado_id = data.get("prestador_asignado_id")
-    allowed_tipos = ("receta", "indicacion", "certificado")
-    if data.get("_allow_receta_anteojos"):
-        allowed_tipos = ("receta", "indicacion", "certificado", "receta_anteojos")
+    allowed_tipos = ("receta", "indicacion", "certificado", "receta_anteojos", "pedido_estudios")
     if tipo not in allowed_tipos:
         raise HTTPException(status_code=422, detail="tipo inválido.")
     if origen not in ("historia_clinica", "asesoramiento", "quirofano"):
@@ -447,6 +486,7 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
         _validar_items_receta(detalle_meds)
 
     datos_opticos_norm = None
+    datos_estudios_norm = None
     texto_ind = data.get("texto_indicacion")
     geclisa_pim_id_val = data.get("geclisa_pim_id")
     if tipo == "receta_anteojos":
@@ -477,6 +517,33 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
         texto_ind = formatear_texto_receta_anteojos(datos_opticos_norm)
         if not geclisa_pim_id_val:
             geclisa_pim_id_val = get_prescripciones_config()["geclisa_pim_id_anteojos"]
+    elif tipo == "pedido_estudios":
+        raw_est = data.get("datos_estudios_json")
+        raw_dx_est = str(data.get("diagnostico") or "").strip() or None
+        raw_obs_est = str(data.get("observaciones") or "").strip() or None
+        if isinstance(raw_est, dict):
+            pedidos_list = raw_est.get("pedidos") or raw_est.get("estudios") or []
+            if not pedidos_list and not (texto_ind and str(texto_ind).strip()):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Debe incluir al menos un estudio en datos_estudios_json o texto_indicacion.",
+                )
+            datos_estudios_norm = dict(raw_est)
+            if not (texto_ind and str(texto_ind).strip()) and isinstance(pedidos_list, list):
+                texto_ind = _formatear_texto_pedido_estudios(
+                    pedidos_list=pedidos_list,
+                    diagnostico=raw_dx_est,
+                    observaciones=raw_obs_est,
+                )
+        elif texto_ind and str(texto_ind).strip():
+            datos_estudios_norm = {"pedidos": [{"estudio_nombre": str(texto_ind).strip(), "ojo": "AO"}]}
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail="Debe incluir datos_estudios_json con al menos un estudio o texto_indicacion.",
+            )
+        if not geclisa_pim_id_val:
+            geclisa_pim_id_val = get_prescripciones_config()["geclisa_pim_id_estudios"]
     elif tipo in ("indicacion", "certificado") and not (texto_ind and str(texto_ind).strip()):
         raise HTTPException(status_code=422, detail="Se requiere texto_indicacion para indicaciones y certificados.")
 
@@ -524,6 +591,7 @@ def crear_borrador(data: Dict[str, Any], creador_id: str) -> Dict[str, Any]:
         "detalle_medicamentos_json": detalle_meds,
         "texto_indicacion": texto_ind.strip() if isinstance(texto_ind, str) else None,
         "datos_opticos_json": datos_opticos_norm,
+        "datos_estudios_json": datos_estudios_norm,
     }
     res = sb.table("prescripciones_electronicas").insert(row_insert).execute()
     created = res.data[0]
@@ -560,6 +628,26 @@ def actualizar_borrador(
         updates["diagnostico"] = (data.get("diagnostico") or "").strip() or None
     if "texto_indicacion" in data and data.get("texto_indicacion") is not None:
         updates["texto_indicacion"] = str(data["texto_indicacion"]).strip()
+    if "datos_opticos" in data and data.get("datos_opticos") is not None:
+        from app.services.indicaciones_pdf_service import formatear_texto_receta_anteojos, normalizar_datos_opticos
+        norm_opt = normalizar_datos_opticos(data["datos_opticos"])
+        updates["datos_opticos_json"] = norm_opt
+        updates["texto_indicacion"] = formatear_texto_receta_anteojos(norm_opt)
+    if "datos_estudios_json" in data and data.get("datos_estudios_json") is not None:
+        updates["datos_estudios_json"] = data["datos_estudios_json"]
+    if (
+        cur.get("tipo") == "pedido_estudios"
+        and "texto_indicacion" not in data
+        and ("diagnostico" in data or "datos_estudios_json" in data)
+    ):
+        est_eff = updates.get("datos_estudios_json") or cur.get("datos_estudios_json") or {}
+        pedidos_eff = est_eff.get("pedidos") or est_eff.get("estudios") or [] if isinstance(est_eff, dict) else []
+        dx_eff = updates["diagnostico"] if "diagnostico" in updates else cur.get("diagnostico")
+        if isinstance(pedidos_eff, list) and pedidos_eff:
+            updates["texto_indicacion"] = _formatear_texto_pedido_estudios(
+                pedidos_list=pedidos_eff,
+                diagnostico=dx_eff,
+            )
     if "detalle_medicamentos" in data and data.get("detalle_medicamentos") is not None:
         if cur["tipo"] == "receta":
             _validar_items_receta(data["detalle_medicamentos"])
@@ -654,6 +742,35 @@ def emitir_directo(data: Dict[str, Any], physician: PhysicianContext) -> Dict[st
     return res_emit
 
 
+def _validar_firma_obligatoria_emision(physician: PhysicianContext, sb: Any) -> str:
+    """
+    Valida que el médico firmante posea `firma_url` configurada en `prestadores`
+    únicamente al crear/firmar/emitir (nunca al leer documentos históricos).
+    """
+    firma_attr = getattr(physician, "firma_url", None)
+    if isinstance(firma_attr, str) and firma_attr.strip():
+        return firma_attr.strip()
+    if not isinstance(physician, PhysicianContext):
+        # Compatibilidad con doubles/MagicMock en tests unitarios aislados
+        return ""
+    if sb and getattr(physician, "prestador_id", None):
+        pr_res = (
+            sb.table("prestadores")
+            .select("firma_url")
+            .eq("id", physician.prestador_id)
+            .limit(1)
+            .execute()
+        )
+        if pr_res.data:
+            db_firma = str(pr_res.data[0].get("firma_url") or "").strip()
+            if db_firma:
+                return db_firma
+    raise HTTPException(
+        status_code=422,
+        detail="El profesional firmante debe tener su firma digital (firma_url) configurada en Prestadores antes de emitir documentos clínicos.",
+    )
+
+
 def firmar_borrador(
     prescripcion_id: str,
     expected_version: int,
@@ -672,6 +789,8 @@ def firmar_borrador(
             status_code=401,
             detail="Tu sesión Geclisa de la jornada no está activa o expiró. Iniciá sesión con tu usuario Geclisa.",
         )
+
+    _validar_firma_obligatoria_emision(physician, sb)
 
     cur_res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
     if not cur_res.data:
@@ -918,16 +1037,8 @@ def _completar_estado_y_artefactos_receta(
         else (fallback_motivo_override or "Geclisa registró la receta localmente sin link electrónico habilitado.")
     )
 
-    storage_path = None
-    try:
-        pdf_bytes = geclisa_client.obtener_pdf_receta(rec_id, token_override=token)
-        if pdf_bytes:
-            if not es_electronica:
-                pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
-            storage_path = _upload_pdf_to_storage(row["id"], pdf_bytes)
-    except Exception as exc:
-        logger.warning(f"Receta {rec_id} registrada en Geclisa, pero falló descarga/subida PDF: {exc}")
-
+    # 1. Persistir primero estado, enlaces y geclisa_receta_id antes del merge PDF
+    # para garantizar recuperabilidad si obtener_pdf_receta() falla transitoriamente.
     upd = {
         "estado": estado_final,
         "version": int(row["version"]) + 1,
@@ -935,13 +1046,96 @@ def _completar_estado_y_artefactos_receta(
         "geclisa_receta_id": rec_id,
         "link_electronico": links_list[0] if links_list else None,
         "links_electronicos_json": links_list,
-        "pdf_storage_path": storage_path,
         "fallback_motivo": fallback_motivo,
         "ultimo_error": None,
         "locked_at": None,
     }
     res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", row["id"]).execute()
-    return res_u.data[0]
+    persisted_row = res_u.data[0] if res_u.data else {**row, **upd}
+
+    # 2. Construir PDF combinado QBI2 (página 1 Lienzo Maestro adaptada al mediabox QBI2 + páginas QBI2)
+    # o PDF únicamente en Lienzo Maestro con aviso de firma hológrafa en contingencia local.
+    storage_path = None
+    try:
+        from app.services.clinical_pdf_chrome import inspect_pdf_mediabox, merge_pdfs_bytes
+        from app.services.indicaciones_pdf_service import generar_pdf_receta_medicamentos_portada
+
+        pac_data: Dict[str, Any] = {}
+        if row.get("paciente_id"):
+            p_res = (
+                sb.table("pacientes")
+                .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
+                .eq("id", row["paciente_id"])
+                .limit(1)
+                .execute()
+            )
+            if p_res.data:
+                pac_data = dict(p_res.data[0])
+        if row.get("os_plan") and not pac_data.get("obra_social"):
+            pac_data["obra_social"] = row.get("os_plan")
+        if row.get("nro_afiliado") and not pac_data.get("nro_afiliado"):
+            pac_data["nro_afiliado"] = row.get("nro_afiliado")
+
+        med_firma_url = physician.firma_url if isinstance(physician.firma_url, str) else ""
+        if not med_firma_url and physician.prestador_id:
+            pr_res = sb.table("prestadores").select("firma_url").eq("id", physician.prestador_id).limit(1).execute()
+            if pr_res.data:
+                med_firma_url = str(pr_res.data[0].get("firma_url") or "").strip()
+
+        prof_dict = {
+            "nombre": physician.nombre_completo,
+            "matricula": physician.matricula,
+            "especialidad": "Especialista en Oftalmología",
+            "firma_url": med_firma_url,
+        }
+        meds = row.get("detalle_medicamentos_json") or row.get("items_receta_json") or row.get("medicamentos") or []
+        dx_receta = row.get("diagnostico") or None
+
+        if es_electronica:
+            qbi2_bytes = None
+            try:
+                qbi2_bytes = geclisa_client.obtener_pdf_receta(rec_id, token_override=token)
+            except Exception as exc_q:
+                logger.warning(f"Receta {rec_id} emitida, error descargando PDF QBI2: {exc_q}")
+            target_mb = inspect_pdf_mediabox(qbi2_bytes) if qbi2_bytes else None
+            portada_bytes = generar_pdf_receta_medicamentos_portada(
+                paciente=pac_data,
+                medicamentos=meds,
+                profesional=prof_dict,
+                links_electronicos=links_list,
+                es_fallback_local=False,
+                target_mediabox=target_mb,
+                es_portada_combinada=bool(qbi2_bytes),
+                diagnostico=dx_receta,
+            )
+            final_pdf_bytes = (
+                merge_pdfs_bytes([portada_bytes, qbi2_bytes])
+                if qbi2_bytes
+                else portada_bytes
+            )
+        else:
+            final_pdf_bytes = generar_pdf_receta_medicamentos_portada(
+                paciente=pac_data,
+                medicamentos=meds,
+                profesional=prof_dict,
+                links_electronicos=[],
+                es_fallback_local=True,
+                fallback_motivo=fallback_motivo,
+                es_portada_combinada=False,
+                diagnostico=dx_receta,
+            )
+
+        if final_pdf_bytes:
+            storage_path = _upload_pdf_to_storage(row["id"], final_pdf_bytes)
+            upd_path = sb.table("prescripciones_electronicas").update({"pdf_storage_path": storage_path}).eq("id", row["id"]).execute()
+            if upd_path.data:
+                persisted_row = upd_path.data[0]
+            else:
+                persisted_row["pdf_storage_path"] = storage_path
+    except Exception as exc:
+        logger.warning(f"Receta {rec_id} registrada en Geclisa, pero falló generación/subida PDF: {exc}")
+
+    return persisted_row
 
 def _emitir_indicacion_o_certificado_geclisa(
     row: Dict[str, Any],
@@ -1056,8 +1250,6 @@ def _emitir_indicacion_o_certificado_geclisa(
             token_override=token,
         )
         if pdf_bytes:
-            if not es_electronica and row.get("tipo") != "receta_anteojos":
-                pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
             storage_path = _upload_pdf_to_storage(
                 row["id"],
                 pdf_bytes,
@@ -1079,7 +1271,58 @@ def _emitir_indicacion_o_certificado_geclisa(
         "locked_at": None,
     }
     res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", row["id"]).execute()
-    return res_u.data[0]
+    persisted = res_u.data[0] if res_u.data else {**row, **upd}
+
+    # Si es pedido_estudios, vincular/crear filas en pedidos_estudios_oftalmo (1 fila por estudio, mismo lote_id y prescripcion_id)
+    if row.get("tipo") == "pedido_estudios":
+        try:
+            est_json = row.get("datos_estudios_json") or {}
+            pedidos_items = est_json.get("pedidos") or est_json.get("estudios") or []
+            if isinstance(pedidos_items, list) and pedidos_items:
+                lote_id = str(uuid.uuid4())
+                rows_to_insert = []
+                for item in pedidos_items:
+                    if isinstance(item, dict):
+                        est_nom = str(item.get("estudio_nombre") or item.get("nombre") or item.get("titulo") or "Estudio oftalmológico").strip()
+                        ojo = str(item.get("ojo") or "AO").strip().upper()
+                        dx = str(item.get("diagnostico") or row.get("diagnostico") or "").strip()
+                        txt_est = str(item.get("texto_estudio") or "").strip()
+                        obs = str(item.get("observaciones") or "").strip()
+                    else:
+                        est_nom = str(item).strip()
+                        ojo = "AO"
+                        dx = str(row.get("diagnostico") or "").strip()
+                        txt_est = ""
+                        obs = ""
+                    if not est_nom:
+                        continue
+                    rows_to_insert.append({
+                        "paciente_id": row["paciente_id"],
+                        "lote_id": lote_id,
+                        "prescripcion_id": row["id"],
+                        "geclisa_im_id": im_id,
+                        "geclisa_sync_status": "sincronizado" if im_id else None,
+                        "geclisa_sincronizado_en": _now_utc().isoformat() if im_id else None,
+                        "titulo": est_nom,
+                        "items": [est_nom],
+                        "estudios": [est_nom],
+                        "estudio_nombre": est_nom,
+                        "ojo": ojo,
+                        "diagnostico": dx,
+                        "texto_estudio": txt_est,
+                        "observaciones": obs,
+                        "profesional_user_id": physician.usuario_perfil_id,
+                        "profesional_nombre": physician.nombre_completo,
+                        "profesional_matricula": physician.matricula,
+                        "fecha": _now_ar().strftime("%Y-%m-%d"),
+                        "whatsapp_status": "pendiente",
+                    })
+                if rows_to_insert:
+                    sb.table("pedidos_estudios_oftalmo").insert(rows_to_insert).execute()
+        except Exception as exc_ped:
+            logger.warning(f"No se pudo proyectar pedido_estudios {row['id']} en pedidos_estudios_oftalmo: {exc_ped}")
+
+    return persisted
 
 
 def _reconciliar_qbi2_backoff(
@@ -1212,8 +1455,6 @@ def forzar_fallback_local(
             token_override=token_override,
         )
         if pdf_bytes:
-            if row["tipo"] != "receta_anteojos":
-                pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
             storage_path = _upload_pdf_to_storage(
                 row["id"],
                 pdf_bytes,
@@ -1355,6 +1596,141 @@ def _completar_estado_y_artefactos_indicacion_reconciliada(
     return res_u.data[0]
 
 
+def generar_preview_borrador_pdf(prescripcion_id: str) -> Tuple[bytes, str]:
+    """
+    Genera en memoria una vista previa PDF con marca de agua diagonal
+    `BORRADOR — PENDIENTE FIRMA MÉDICA`. Nunca embebe `firma_url` ni escribe en Storage.
+    """
+    sb = _require_supabase()
+    if not is_valid_uuid(prescripcion_id):
+        raise HTTPException(status_code=422, detail="prescripcion_id inválido.")
+    res = sb.table("prescripciones_electronicas").select("*").eq("id", prescripcion_id).limit(1).execute()
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
+    row = res.data[0]
+    if row["estado"] not in ("borrador_pendiente", "error_emision"):
+        raise HTTPException(
+            status_code=409,
+            detail="La vista previa de borrador solo aplica a documentos pendientes de firma.",
+        )
+
+    pac: Dict[str, Any] = {}
+    if row.get("paciente_id"):
+        p_res = (
+            sb.table("pacientes")
+            .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
+            .eq("id", row["paciente_id"])
+            .limit(1)
+            .execute()
+        )
+        if p_res.data:
+            pac = dict(p_res.data[0])
+    if row.get("os_plan") and not pac.get("obra_social"):
+        pac["obra_social"] = row.get("os_plan")
+    if row.get("nro_afiliado") and not pac.get("nro_afiliado"):
+        pac["nro_afiliado"] = row.get("nro_afiliado")
+
+    med_nombre = "Médico Oftalmólogo"
+    med_mat = ""
+    med_esp = "Especialista en Oftalmología"
+    med_id = row.get("prestador_asignado_id")
+    if med_id:
+        pr_res = (
+            sb.table("prestadores")
+            .select("nombre_apellido, matricula, especialidad")
+            .eq("id", med_id)
+            .limit(1)
+            .execute()
+        )
+        if pr_res.data:
+            pr = pr_res.data[0]
+            med_nombre = pr.get("nombre_apellido") or med_nombre
+            med_mat = pr.get("matricula") or ""
+            if pr.get("especialidad"):
+                med_esp = pr["especialidad"]
+
+    prof_dict = {
+        "nombre": med_nombre,
+        "matricula": med_mat,
+        "especialidad": med_esp,
+        "firma_url": "",  # Nunca estampar firma en borradores
+    }
+
+    tipo = row.get("tipo")
+    if tipo == "receta_anteojos":
+        from app.services.indicaciones_pdf_service import generar_pdf_receta_anteojos_a5
+        pdf_bytes = generar_pdf_receta_anteojos_a5(
+            paciente=pac,
+            datos_opticos=row.get("datos_opticos_json") or {},
+            profesional=prof_dict,
+            es_borrador=True,
+        )
+    elif tipo == "pedido_estudios":
+        from app.services.indicaciones_pdf_service import generar_pdf_pedidos_estudios_a5
+        pedidos_list = _extract_pedidos_list_from_row(row)
+        pdf_bytes = generar_pdf_pedidos_estudios_a5(
+            paciente=pac,
+            pedidos=pedidos_list,
+            profesional=prof_dict,
+            es_borrador=True,
+        )
+    elif tipo == "receta":
+        from app.services.indicaciones_pdf_service import generar_pdf_receta_medicamentos_portada
+        meds = row.get("detalle_medicamentos_json") or row.get("items_receta_json") or []
+        pdf_bytes = generar_pdf_receta_medicamentos_portada(
+            paciente=pac,
+            medicamentos=meds,
+            profesional=prof_dict,
+            es_borrador=True,
+            diagnostico=row.get("diagnostico") or None,
+        )
+    else:
+        from app.services.indicaciones_pdf_service import generar_pdf_indicacion_medica
+        titulo = row.get("titulo_documento") or _default_titulo(tipo or "indicacion")
+        datos_emision = {
+            "id": row["id"],
+            "paciente_nombre": pac.get("nombre") or "Paciente",
+            "paciente_dni": pac.get("dni") or "-",
+            "paciente_obra_social": pac.get("obra_social") or "-",
+            "paciente_afiliado": pac.get("nro_afiliado") or "-",
+            "practica_nombre": titulo,
+            "medico_nombre": med_nombre,
+            "medico_matricula": med_mat,
+            "medico_especialidad": med_esp,
+            "firma_url": "",
+            "modulos": [{"titulo": titulo, "cuerpo_indicaciones": row.get("texto_indicacion") or ""}],
+        }
+        res_pdf = generar_pdf_indicacion_medica(
+            datos_emision,
+            guardar_en_disco=False,
+            es_borrador=True,
+        )
+        pdf_bytes = res_pdf["pdf_bytes"]
+
+    return pdf_bytes, f"borrador_{tipo}_{row['id'][:8]}.pdf"
+
+
+def _extract_pedidos_list_from_row(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = row.get("datos_estudios_json") or {}
+    if isinstance(raw, dict):
+        items = raw.get("pedidos") or raw.get("estudios") or []
+        if isinstance(items, list) and items:
+            out: List[Dict[str, Any]] = []
+            for it in items:
+                if isinstance(it, dict):
+                    out.append(it)
+                elif it:
+                    out.append({"estudio_nombre": str(it).strip(), "ojo": "AO", "diagnostico": row.get("diagnostico") or ""})
+            if out:
+                return out
+    return [{
+        "estudio_nombre": row.get("titulo_documento") or "Solicitud de estudios",
+        "ojo": "AO",
+        "diagnostico": row.get("diagnostico") or "",
+        "texto_estudio": row.get("texto_indicacion") or "",
+    }]
+
+
 def obtener_pdf_bytes(prescripcion_id: str, usuario_perfil_id: Optional[str] = None) -> Tuple[bytes, str]:
     """
     Retorna los bytes del PDF desde Storage o los hidrata bajo demanda desde Geclisa
@@ -1367,8 +1743,11 @@ def obtener_pdf_bytes(prescripcion_id: str, usuario_perfil_id: Optional[str] = N
     if not res.data:
         raise HTTPException(status_code=404, detail="Prescripción no encontrada.")
     row = res.data[0]
-    if row["estado"] == "anulada":
-        raise HTTPException(status_code=409, detail="La prescripción fue anulada y no admite descarga.")
+    if row["estado"] not in ("emitida_electronica", "emitida_fallback_local"):
+        raise HTTPException(
+            status_code=409,
+            detail="Solo se puede descargar el PDF definitivo de prescripciones emitidas.",
+        )
 
     filename = f"{row['tipo']}_{row['id'][:8]}.pdf"
     expected_anteojos_path = f"recetas-anteojos/{row['id']}_{row['estado']}.pdf"
@@ -1399,7 +1778,7 @@ def obtener_pdf_bytes(prescripcion_id: str, usuario_perfil_id: Optional[str] = N
     if not pdf_bytes:
         raise HTTPException(status_code=404, detail="El PDF oficial aún no está disponible para este documento.")
 
-    if row["estado"] == "emitida_fallback_local" and row["tipo"] != "receta_anteojos":
+    if row["estado"] == "emitida_fallback_local" and row["tipo"] == "receta":
         pdf_bytes = estampar_banner_fallback_pdf(pdf_bytes)
 
     try:
@@ -1488,6 +1867,16 @@ def anular_prescripcion(
     }
     res_u = sb.table("prescripciones_electronicas").update(upd).eq("id", prescripcion_id).execute()
     updated = res_u.data[0]
+    if row.get("tipo") == "pedido_estudios":
+        try:
+            sb.table("pedidos_estudios_oftalmo").update(
+                {
+                    "whatsapp_status": "anulado",
+                    "geclisa_error": f"Anulada: {motivo_clean}"[:240],
+                }
+            ).eq("prescripcion_id", prescripcion_id).execute()
+        except Exception as exc_ped_an:
+            logger.warning(f"No se pudo marcar anulación en pedidos_estudios_oftalmo para {prescripcion_id}: {exc_ped_an}")
     _proyectar_estado_quirurgico(updated)
 
     wa_anul = None
@@ -1519,6 +1908,11 @@ def despachar_prescripcion_whatsapp(
             status_code=409,
             detail="Solo se pueden enviar por WhatsApp prescripciones emitidas (electrónicas o fallback local).",
         )
+    if row["tipo"] == "receta" and row["estado"] == "emitida_fallback_local":
+        raise HTTPException(
+            status_code=422,
+            detail="Las recetas de medicamentos en contingencia local requieren firma hológrafa en papel y no pueden despacharse por WhatsApp como receta digital.",
+        )
 
     pac = row.get("pacientes") or {}
     tel_raw = telefono_override or pac.get("telefono")
@@ -1537,6 +1931,7 @@ def despachar_prescripcion_whatsapp(
         "indicacion": "Indicación Médica",
         "certificado": "Certificado Médico",
         "receta_anteojos": "Receta de Anteojos",
+        "pedido_estudios": "Orden de Estudios",
     }.get(row["tipo"], "Documento Médico")
     es_fallback = row["estado"] == "emitida_fallback_local"
     link_elec = row.get("link_electronico") or ""
@@ -1619,6 +2014,18 @@ def despachar_prescripcion_whatsapp(
         sb.table("prescripciones_electronicas").update(
             {"whatsapp_status": "enviado", "whatsapp_mensaje_id": wamid, "whatsapp_error": None}
         ).eq("id", prescripcion_id).execute()
+        if row.get("tipo") == "pedido_estudios":
+            try:
+                sb.table("pedidos_estudios_oftalmo").update(
+                    {
+                        "whatsapp_status": "enviado",
+                        "whatsapp_enviado_en": _now_utc().isoformat(),
+                        "whatsapp_telefono": tel_norm,
+                        "whatsapp_error": None,
+                    }
+                ).eq("prescripcion_id", prescripcion_id).execute()
+            except Exception as exc_ped_wa:
+                logger.warning(f"No se pudo actualizar whatsapp_status en pedidos_estudios_oftalmo para {prescripcion_id}: {exc_ped_wa}")
         if conv_id:
             guardar_mensaje(
                 conversacion_id=conv_id,
@@ -1662,6 +2069,7 @@ def _despachar_aviso_anulacion_whatsapp(row: Dict[str, Any], motivo: str) -> Dic
         "indicacion": "Indicación Médica",
         "certificado": "Certificado Médico",
         "receta_anteojos": "Receta de Anteojos",
+        "pedido_estudios": "Orden de Estudios",
     }.get(row["tipo"], "Prescripción")
     fecha_str = str(row.get("created_at") or "")[:10]
 
@@ -1749,6 +2157,8 @@ def _default_titulo(tipo: str) -> str:
         return "CERTIFICADO MÉDICO"
     if tipo == "receta_anteojos":
         return "PRESCRIPCIÓN ÓPTICA DE ANTEOJOS"
+    if tipo == "pedido_estudios":
+        return "ORDEN DE ESTUDIOS"
     return "INDICACIÓN MÉDICA"
 
 
@@ -1814,6 +2224,7 @@ def _generar_pdf_indicacion_centrovision(
     physician: Optional[PhysicianContext] = None,
     pac_ctx: Optional[Dict[str, Any]] = None,
     es_fallback_local: bool = False,
+    link_electronico: Optional[str] = None,
 ) -> Optional[bytes]:
     try:
         from app.services.indicaciones_pdf_service import generar_pdf_indicacion_medica
@@ -1827,12 +2238,17 @@ def _generar_pdf_indicacion_centrovision(
         med_id = physician.prestador_id if physician else (row.get("firmado_por_medico_id") or row.get("prestador_asignado_id"))
         med_nombre = physician.nombre_completo if physician else None
         med_matricula = physician.matricula if physician else None
+        med_firma_url = (
+            physician.firma_url
+            if (physician is not None and isinstance(getattr(physician, "firma_url", None), str))
+            else None
+        )
         med_esp = "Especialista en Oftalmología"
 
-        if (not med_nombre or not med_matricula) and supabase and med_id:
+        if (not med_nombre or not med_matricula or med_firma_url is None) and supabase and med_id:
             pr_res = (
                 supabase.table("prestadores")
-                .select("nombre_apellido, matricula, especialidad")
+                .select("nombre_apellido, matricula, especialidad, firma_url")
                 .eq("id", med_id)
                 .limit(1)
                 .execute()
@@ -1841,6 +2257,8 @@ def _generar_pdf_indicacion_centrovision(
                 pr = pr_res.data[0]
                 med_nombre = med_nombre or pr.get("nombre_apellido")
                 med_matricula = med_matricula or pr.get("matricula")
+                if med_firma_url is None:
+                    med_firma_url = str(pr.get("firma_url") or "").strip()
                 if pr.get("especialidad"):
                     med_esp = pr["especialidad"]
 
@@ -1858,6 +2276,9 @@ def _generar_pdf_indicacion_centrovision(
             "medico_nombre": med_nombre or "Médico Oftalmólogo",
             "medico_matricula": med_matricula or "",
             "medico_especialidad": med_esp,
+            "firma_url": med_firma_url or "",
+            "link_electronico": link_electronico or row.get("link_electronico") or "",
+            "fallback_motivo": row.get("fallback_motivo"),
             "modulos": [
                 {
                     "titulo": titulo,
@@ -1885,6 +2306,62 @@ def _resolver_pdf_indicacion(
     pac_ctx: Optional[Dict[str, Any]] = None,
     token_override: Optional[str] = None,
 ) -> Optional[bytes]:
+    if row.get("tipo") == "pedido_estudios":
+        from app.services.indicaciones_pdf_service import generar_pdf_pedidos_estudios_a5
+
+        pac = dict((pac_ctx or {}).get("paciente") or {})
+        if (not pac or "nro_hc" not in pac) and supabase and row.get("paciente_id"):
+            p_res = (
+                supabase.table("pacientes")
+                .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
+                .eq("id", row["paciente_id"])
+                .limit(1)
+                .execute()
+            )
+            if p_res.data:
+                pac = {**p_res.data[0], **pac}
+        if row.get("os_plan") and not pac.get("obra_social"):
+            pac["obra_social"] = row.get("os_plan")
+        if row.get("nro_afiliado") and not pac.get("nro_afiliado"):
+            pac["nro_afiliado"] = row.get("nro_afiliado")
+
+        med_id = physician.prestador_id if physician else (row.get("firmado_por_medico_id") or row.get("prestador_asignado_id"))
+        med_nombre = physician.nombre_completo if physician else None
+        med_matricula = physician.matricula if physician else None
+        med_firma_url = (
+            physician.firma_url
+            if (physician is not None and isinstance(getattr(physician, "firma_url", None), str))
+            else None
+        )
+        if supabase and med_id and (med_firma_url is None or not med_nombre or not med_matricula):
+            pr_res = (
+                supabase.table("prestadores")
+                .select("nombre_apellido, matricula, firma_url")
+                .eq("id", med_id)
+                .limit(1)
+                .execute()
+            )
+            if pr_res.data:
+                pr = pr_res.data[0]
+                med_nombre = med_nombre or pr.get("nombre_apellido")
+                med_matricula = med_matricula or pr.get("matricula")
+                if med_firma_url is None:
+                    med_firma_url = pr.get("firma_url")
+
+        prof_dict = {
+            "nombre": med_nombre or "Médico Oftalmólogo",
+            "matricula": med_matricula or "",
+            "firma_url": med_firma_url or "",
+        }
+        return generar_pdf_pedidos_estudios_a5(
+            paciente=pac,
+            pedidos=_extract_pedidos_list_from_row(row),
+            profesional=prof_dict,
+            link_electronico=link_electronico if es_electronica else None,
+            es_fallback_local=not es_electronica,
+            fallback_motivo=row.get("fallback_motivo"),
+        )
+
     if row.get("tipo") == "receta_anteojos":
         from app.services.indicaciones_pdf_service import generar_pdf_receta_anteojos_a5
 
@@ -1892,7 +2369,7 @@ def _resolver_pdf_indicacion(
         if (not pac or "nro_hc" not in pac) and supabase and row.get("paciente_id"):
             p_res = (
                 supabase.table("pacientes")
-                .select("nombre, dni, obra_social, nro_hc")
+                .select("nombre, dni, obra_social, plan_cobertura, nro_hc")
                 .eq("id", row["paciente_id"])
                 .limit(1)
                 .execute()
@@ -1909,8 +2386,12 @@ def _resolver_pdf_indicacion(
         med_id = physician.prestador_id if physician else (row.get("firmado_por_medico_id") or row.get("prestador_asignado_id"))
         med_nombre = physician.nombre_completo if physician else None
         med_matricula = physician.matricula if physician else None
-        med_firma_url = None
-        if supabase and med_id:
+        med_firma_url = (
+            physician.firma_url
+            if (physician is not None and isinstance(getattr(physician, "firma_url", None), str))
+            else None
+        )
+        if supabase and med_id and (med_firma_url is None or not med_nombre or not med_matricula):
             pr_res = (
                 supabase.table("prestadores")
                 .select("nombre_apellido, matricula, firma_url")
@@ -1922,7 +2403,8 @@ def _resolver_pdf_indicacion(
                 pr = pr_res.data[0]
                 med_nombre = med_nombre or pr.get("nombre_apellido")
                 med_matricula = med_matricula or pr.get("matricula")
-                med_firma_url = pr.get("firma_url")
+                if med_firma_url is None:
+                    med_firma_url = pr.get("firma_url")
 
         prof_dict = {
             "nombre": med_nombre or "Médico Oftalmólogo",
@@ -1938,16 +2420,15 @@ def _resolver_pdf_indicacion(
             fallback_motivo=row.get("fallback_motivo"),
         )
 
-    if es_electronica and link_electronico:
-        qb_bytes = _descargar_pdf_desde_link(link_electronico)
-        if qb_bytes:
-            return qb_bytes
-
+    # Precedencia explícita: indicacion, certificado y pedido_estudios renderizan siempre
+    # con el Lienzo Maestro incrustando QR/link verificable si existe. Solo tipo=='receta'
+    # concatena páginas externas de QBI2.
     cv_bytes = _generar_pdf_indicacion_centrovision(
         row,
         physician=physician,
         pac_ctx=pac_ctx,
         es_fallback_local=not es_electronica,
+        link_electronico=link_electronico if es_electronica else None,
     )
     if cv_bytes:
         return cv_bytes

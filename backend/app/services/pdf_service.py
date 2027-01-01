@@ -1534,6 +1534,8 @@ def generar_pdf_parte_quirurgico(turno: dict, paciente: dict) -> str:
         lente_diop = turno.get("lente_dioptria") or "-"
         es_torico = turno.get("es_torico", False)
         torico_info = f"Tórico: T{turno.get('lente_torico_valor', 0)} (Eje: {turno.get('lente_torico_eje', 90)}°)" if es_torico else "No Tórico"
+        inc_val = turno.get("lente_incision_grados")
+        inc_str = f" • Incisión: {inc_val}°" if inc_val not in (None, "") else ""
         lente_lote = turno.get("lente_lote") or "N/D"
         lente_serie = turno.get("lente_serie") or "N/D"
         lente_venc = str(turno.get("lente_vencimiento") or "-")
@@ -1542,7 +1544,7 @@ def generar_pdf_parte_quirurgico(turno: dict, paciente: dict) -> str:
             [
                 Paragraph(f"<b>Modelo / Tipo LIO:</b> {lente_tipo}", style_val),
                 Paragraph(f"<b>Poder / Dioptría:</b> <b>{lente_diop} D</b>", style_val),
-                Paragraph(f"<b>Corrección Tórica:</b> {torico_info}", style_val),
+                Paragraph(f"<b>Corrección Tórica:</b> {torico_info}{inc_str}", style_val),
             ],
             [
                 Paragraph(f"<b>N° de Lote:</b> {lente_lote}", style_val),
@@ -1550,6 +1552,29 @@ def generar_pdf_parte_quirurgico(turno: dict, paciente: dict) -> str:
                 Paragraph(f"<b>Vencimiento LIO:</b> {lente_venc}", style_val),
             ]
         ]
+
+        ov = turno.get("override_quirofano")
+        if isinstance(ov, dict) and ov.get("activo") and isinstance(ov.get("calculo_medico_original"), dict):
+            orig = ov["calculo_medico_original"]
+            orig_mod = orig.get("modelo") or "N/D"
+            orig_diop = str(orig.get("dioptria") or "").strip().rstrip("dD").strip()
+            orig_diop_str = f"{orig_diop} D" if orig_diop else "N/D"
+            orig_tor = (
+                f"T{orig.get('torico_valor') or 0} @ {orig.get('torico_eje') or 90}°"
+                if orig.get("es_torico")
+                else "No Tórico"
+            )
+            mod_por = ov.get("modificado_por") or "Quirófano"
+            motivo_ov = str(ov.get("motivo") or "").strip()
+            motivo_txt = f" • Motivo: {formatear_texto_pdf(motivo_ov)}" if motivo_ov else ""
+            lio_data.append([
+                Paragraph(
+                    f"<b>Cálculo original del médico (preservado):</b> {orig_mod} ({orig_diop_str}, {orig_tor})",
+                    style_val,
+                ),
+                Paragraph(f"<b>Modificado en quirófano por:</b> {mod_por}{motivo_txt}", style_val),
+                Paragraph("<b>Estado:</b> Override auditado", style_val),
+            ])
     else:
         lio_data = [
             [

@@ -9,6 +9,7 @@ import secrets
 from datetime import datetime, date, timezone, timedelta, timedelta
 from typing import Dict, Any, List, Optional, Union
 from app.db import supabase
+from app.auth import verificar_permiso_usuario
 from app.services.logger_service import log_event
 from app.services.geclisa_client import GeclisaClient
 
@@ -30,6 +31,58 @@ CUADRO_KEYS_VALIDOS = {
     "arm_cicloplejia", "queratometria", "presion_intraocular", "lentes_contacto",
     "examen_sensoriomotor", "superficie_ocular", "biomicroscopia", "fondo_ojo", "conducta"
 }
+
+HCE_AJUSTES_GLOBALES_CLAVES = {
+    "hce_cuadros_base",
+    "hce_motivo_categorias",
+    "hce_cascada_clinica",
+}
+
+DEFAULT_ORDEN_MAESTRO_CUADROS = [
+    "motivo_observaciones",
+    "datos_cirugia_postop",
+    "agudeza_visual",
+    "refraccion",
+    "lentes_anteriores",
+    "arm_cicloplejia",
+    "queratometria",
+    "presion_intraocular",
+    "superficie_ocular",
+    "biomicroscopia",
+    "fondo_ojo",
+    "lentes_contacto",
+    "examen_sensoriomotor",
+    "complicaciones_postop",
+    "satisfaccion_postop",
+    "conducta",
+]
+
+DEFAULT_CUADROS_BASICOS = [
+    "agudeza_visual",
+    "refraccion",
+    "arm_cicloplejia",
+    "queratometria",
+    "presion_intraocular",
+    "biomicroscopia",
+    "fondo_ojo",
+    "conducta",
+]
+
+DEFAULT_HCE_AJUSTES_GLOBALES: Dict[str, Dict[str, Any]] = {
+    "hce_cuadros_base": {
+        "orden_maestro": list(DEFAULT_ORDEN_MAESTRO_CUADROS),
+        "cuadros_basicos": list(DEFAULT_CUADROS_BASICOS),
+    },
+    "hce_motivo_categorias": {
+        "categorias": {},
+    },
+    "hce_cascada_clinica": {
+        "motivo_a_dx": {},
+        "dx_a_conducta": {},
+    },
+}
+
+HERENCIA_MODOS_VALIDOS = {"inherit", "extend", "custom"}
 
 def _safe_float(val: Any) -> Optional[float]:
     if val is None:
@@ -416,7 +469,14 @@ class HistoriaOftalmoService:
             recetas_farm_res = supabase.table("recetas_farmacos_oftalmo").select("*").eq("paciente_id", paciente_id).order("fecha", desc=True).execute()
             recetas_farmacos = recetas_farm_res.data or []
 
-            pedidos_res = supabase.table("pedidos_estudios_oftalmo").select("*").eq("paciente_id", paciente_id).order("fecha", desc=True).execute()
+            pedidos_res = (
+                supabase.table("pedidos_estudios_oftalmo")
+                .select("*")
+                .eq("paciente_id", paciente_id)
+                .order("fecha", desc=True)
+                .order("created_at", desc=True)
+                .execute()
+            )
             pedidos_estudios = pedidos_res.data or []
 
             prescripciones_electronicas = []
@@ -468,7 +528,11 @@ class HistoriaOftalmoService:
             raise
 
     @staticmethod
-    def save_antecedentes(paciente_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    def save_antecedentes(
+        paciente_id: str,
+        data: Dict[str, Any],
+        user_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         try:
             historia_src = data.get("historia") if isinstance(data.get("historia"), dict) else data
             paciente_src = data.get("paciente") if isinstance(data.get("paciente"), dict) else data
@@ -486,25 +550,59 @@ class HistoriaOftalmoService:
             for hk in hc_keys:
                 if hk in historia_src and historia_src[hk] is not None:
                     hc_update[hk] = historia_src[hk]
-
-            res = supabase.table("historias_clinicas_oftalmo").update(hc_update).eq("paciente_id", paciente_id).execute()
+            tiene_campos_hc = len(hc_update) > 1
 
             paciente_fields: Dict[str, Any] = {}
             for k in ["nombre", "dni", "nro_hc", "fecha_nacimiento", "sexo", "telefono", "email", "obra_social", "plan_cobertura", "nro_afiliado", "direccion"]:
                 if k in paciente_src and paciente_src[k] is not None:
-                    paciente_fields[k] = paciente_src[k]
+                    if k == "fecha_nacimiento" and isinstance(paciente_src[k], str) and not paciente_src[k].strip():
+                        paciente_fields[k] = None
+                    else:
+                        paciente_fields[k] = paciente_src[k]
             if "nombre_completo" in paciente_src and paciente_src["nombre_completo"] and "nombre" not in paciente_fields:
                 paciente_fields["nombre"] = paciente_src["nombre_completo"]
 
+            # Lazy RBAC antes de cualquier escritura para no mutar updated_at en rechazos 403
+            if paciente_fields:
+                if not verificar_permiso_usuario(user_payload, "pacientes", "editar"):
+                    uid = (user_payload or {}).get("sub") or (user_payload or {}).get("id") or "anon"
+                    campos_intentados = list(paciente_fields.keys())
+                    logger.warning(
+                        f"Intento denegado de editar filiación (pacientes:editar) paciente={paciente_id} user={uid} campos={campos_intentados}"
+                    )
+                    log_event(
+                        nivel="WARNING",
+                        modulo="HISTORIA_CLINICA",
+                        accion="FILIACION_DENEGADA_RBAC",
+                        mensaje=f"Edición de filiación denegada por RBAC para paciente {paciente_id}",
+                        detalles={
+                            "paciente_id": paciente_id,
+                            "user_id": uid,
+                            "campos": campos_intentados,
+                        },
+                    )
+                    if not tiene_campos_hc:
+                        raise PermissionError(
+                            "No posee permiso 'pacientes:editar' para modificar datos filiatorios o cobertura."
+                        )
+                    paciente_fields = {}
+
+            res = None
+            if tiene_campos_hc:
+                res = supabase.table("historias_clinicas_oftalmo").update(hc_update).eq("paciente_id", paciente_id).execute()
+
+            paciente_actualizado = False
             if paciente_fields:
                 try:
                     supabase.table("pacientes").update(paciente_fields).eq("id", paciente_id).execute()
+                    paciente_actualizado = True
                 except Exception as pac_err:
                     logger.warning(f"Aviso actualizando paciente {paciente_id} (reintentando sin nro_afiliado): {pac_err}")
                     fallback_fields = {k: v for k, v in paciente_fields.items() if k != "nro_afiliado"}
                     if fallback_fields:
                         try:
                             supabase.table("pacientes").update(fallback_fields).eq("id", paciente_id).execute()
+                            paciente_actualizado = True
                         except Exception as pac_err2:
                             logger.warning(f"No se pudo actualizar paciente {paciente_id}: {pac_err2}")
 
@@ -513,9 +611,15 @@ class HistoriaOftalmoService:
                 modulo="HISTORIA_CLINICA",
                 accion="ACTUALIZAR_ANTECEDENTES",
                 mensaje=f"Antecedentes actualizados para paciente {paciente_id}",
-                detalles={"paciente_id": paciente_id}
+                detalles={"paciente_id": paciente_id, "paciente_actualizado": paciente_actualizado}
             )
-            return {"success": True, "historia": res.data[0] if res.data else hc_update}
+            return {
+                "success": True,
+                "historia": res.data[0] if (res and res.data) else hc_update,
+                "paciente_actualizado": paciente_actualizado,
+            }
+        except PermissionError:
+            raise
         except Exception as e:
             logger.error(f"Error en save_antecedentes para paciente {paciente_id}: {e}")
             raise
@@ -559,6 +663,7 @@ class HistoriaOftalmoService:
             "geclisa_pre_id": None,
             "medico_titular_id": None,
             "titular_geclisa_pre_id": None,
+            "firma_url": "",
         }
         if not user_id:
             return info
@@ -593,6 +698,27 @@ class HistoriaOftalmoService:
                     if nombre and t_nom:
                         nombre = f"{nombre} ({t_nom})"
             info["nombre"] = nombre
+
+            # Resolver prestador prioritariamente (evita imprimir username `smauro` en lugar de `MAURO, SUSANA`)
+            try:
+                p_res = (
+                    supabase.table("prestadores")
+                    .select("firma_url, matricula, nombre_apellido")
+                    .eq("usuario_perfil_id", user_id)
+                    .limit(1)
+                    .execute()
+                )
+                if p_res.data:
+                    pr = p_res.data[0]
+                    info["firma_url"] = str(pr.get("firma_url") or "").strip()
+                    if pr.get("matricula"):
+                        info["matricula"] = pr.get("matricula") or info["matricula"]
+                    if pr.get("nombre_apellido"):
+                        pr_nom = str(pr.get("nombre_apellido") or "").strip()
+                        if pr_nom:
+                            info["nombre"] = pr_nom
+            except Exception as p_err:
+                logger.debug(f"No se pudo resolver prestador/firma_url para {user_id}: {p_err}")
         except Exception as err:
             logger.debug(f"No se pudo resolver perfil profesional {user_id}: {err}")
         return info
@@ -675,10 +801,13 @@ class HistoriaOftalmoService:
             if datos_postop.get("fecha_cx"):
                 datos_postop["dias_postop"] = calc_dias_postop(datos_postop.get("fecha_cx"), fecha_visita)
 
-            motivos_consulta = consulta_data.get("motivos_consulta")
-            motivo_texto = consulta_data.get("motivo_consulta", "")
-            if isinstance(motivos_consulta, list) and motivos_consulta and not motivo_texto:
-                motivo_texto = ", ".join(str(m) for m in motivos_consulta if m)
+            motivos_consulta_raw = consulta_data.get("motivos_consulta")
+            motivos_consulta = None
+            motivo_texto = (consulta_data.get("motivo_consulta") or "").strip()
+            if isinstance(motivos_consulta_raw, list):
+                motivos_consulta = [str(m).strip() for m in motivos_consulta_raw if str(m or "").strip()]
+                if motivos_consulta:
+                    motivo_texto = ", ".join(motivos_consulta)
 
             registro = {
                 "historia_id": historia_id,
@@ -930,10 +1059,46 @@ class HistoriaOftalmoService:
 
             geclisa = GeclisaClient()
             existing_hc_id = c.get("geclisa_hc_id")
+            estado_legal = str(c.get("estado_legal") or "DRAFT").upper()
+            paciente_id = str(c.get("paciente_id") or paciente.get("id") or "")
 
-            # Coexistencia y validación previa si es una edición
-            if existing_hc_id and int(existing_hc_id) > 0:
-                val = geclisa.validar_editar_eliminar_hc(int(existing_hc_id))
+            # Resolver sesión médica personal en Geclisa (sub -> id)
+            lookup_uid = (
+                (usuario_actual.get("sub") or usuario_actual.get("id"))
+                if usuario_actual else None
+            ) or c.get("profesional_user_id")
+            physician_token = None
+            if lookup_uid:
+                try:
+                    from app.services.geclisa_auth_service import geclisa_physician_session_manager
+                    physician_token = geclisa_physician_session_manager.get_active_token(str(lookup_uid))
+                except Exception as tok_err:
+                    logger.debug(f"No se pudo obtener token médico Geclisa para {lookup_uid}: {tok_err}")
+
+            # Determinar si corresponde reemplazo seguro (insertar nueva -> actualizar Supabase -> intentar borrar vieja)
+            # Aplica únicamente a consultas SIGNED con geclisa_hc_id previo (no a AMENDED, preservando trazabilidad Ley 26.529).
+            is_signed_replacement = bool(existing_hc_id and int(existing_hc_id) > 0 and estado_legal == "SIGNED")
+
+            if is_signed_replacement:
+                grace_until_raw = c.get("grace_until")
+                if grace_until_raw:
+                    try:
+                        grace_dt = datetime.fromisoformat(str(grace_until_raw).replace("Z", "+00:00"))
+                        if grace_dt.tzinfo is None:
+                            grace_dt = grace_dt.replace(tzinfo=timezone.utc)
+                        if datetime.now(timezone.utc) > grace_dt:
+                            return {
+                                "success": False,
+                                "sincronizado": False,
+                                "status_code": 409,
+                                "motivo": "La ventana editable de esta evolución ya venció. Realice una enmienda/adenda.",
+                            }
+                    except Exception as g_err:
+                        logger.warning(f"No se pudo parsear grace_until '{grace_until_raw}': {g_err}")
+
+            # Coexistencia y validación previa SOLO cuando NO es reemplazo insert-first (ej. AMENDED o borrador legado)
+            if existing_hc_id and int(existing_hc_id) > 0 and not is_signed_replacement:
+                val = geclisa.validar_editar_eliminar_hc(int(existing_hc_id), token_override=physician_token)
                 if not val.get("permitido", True):
                     return {
                         "success": False,
@@ -951,6 +1116,8 @@ class HistoriaOftalmoService:
 
             # Compilar evolución en texto clínico estructurado y legible
             texto_evolucion = formatear_evolucion_texto_geclisa(consulta=c, paciente=paciente)
+            import hashlib
+            prev_text_sha256 = hashlib.sha256((texto_evolucion or "").encode("utf-8")).hexdigest()
 
             # Extraer fecha y hora
             fecha_str = c.get("fecha") or str(date.today())
@@ -967,16 +1134,175 @@ class HistoriaOftalmoService:
             if usuario_actual:
                 pre_id = usuario_actual.get("geclisa_pre_id") or usuario_actual.get("pre_id")
                 me_id = usuario_actual.get("geclisa_me_id") or usuario_actual.get("me_id")
-            if not pre_id:
-                lookup_uid = (
-                    (usuario_actual.get("sub") or usuario_actual.get("id"))
-                    if usuario_actual else None
-                ) or c.get("profesional_user_id")
-                if lookup_uid:
-                    prof_info = HistoriaOftalmoService._resolve_profesional_perfil(lookup_uid)
-                    pre_id = prof_info.get("geclisa_pre_id") or prof_info.get("titular_geclisa_pre_id")
+            if not pre_id and lookup_uid:
+                prof_info = HistoriaOftalmoService._resolve_profesional_perfil(lookup_uid)
+                pre_id = prof_info.get("geclisa_pre_id") or prof_info.get("titular_geclisa_pre_id")
 
-            # Inyectar evolución nativa de texto libre en Geclisa
+            if is_signed_replacement:
+                old_hc_id = int(existing_hc_id)
+                res_geclisa = geclisa.grabar_texto_libre_hc(
+                    ficha_id=int(ficha_id),
+                    evolucion=texto_evolucion,
+                    fecha_evolucion=fecha_str,
+                    hora_evolucion=hora_str,
+                    hc_id=None,
+                    pre_id=pre_id,
+                    me_id=me_id,
+                    tev_cod="HC",
+                    token_override=physician_token,
+                    exclude_hc_id=old_hc_id,
+                )
+                if not res_geclisa.get("success"):
+                    return {
+                        "success": False,
+                        "sincronizado": False,
+                        "error": res_geclisa.get("error", "Error desconocido de Geclisa al grabar nueva evolución."),
+                    }
+
+                new_hc_id = res_geclisa.get("hc_id")
+                insert_used_physician_token = bool(res_geclisa.get("used_physician_token", bool(physician_token)))
+                now_iso = datetime.now(timezone.utc).isoformat()
+
+                if not new_hc_id or int(new_hc_id) == old_hc_id:
+                    HistoriaOftalmoService.registrar_audit_log(
+                        paciente_id=paciente_id,
+                        entidad="CONSULTA",
+                        entidad_id=str(consulta_id),
+                        accion="REINYECTAR_GECLISA",
+                        usuario_id=str(lookup_uid) if lookup_uid else None,
+                        usuario_nombre=(usuario_actual or {}).get("nombre_completo") or c.get("profesional_nombre"),
+                        detalles={
+                            "old_hc_id": old_hc_id,
+                            "new_hc_id": new_hc_id,
+                            "delete_status": "skipped_unverified_new_id",
+                            "insert_used_physician_token": insert_used_physician_token,
+                            "delete_used_physician_token": False,
+                            "prev_text_sha256": prev_text_sha256,
+                        },
+                    )
+                    return {
+                        "success": True,
+                        "sincronizado": True,
+                        "geclisa_hc_id": old_hc_id,
+                        "old_geclisa_hc_id": old_hc_id,
+                        "duplicado_en_geclisa": True,
+                        "es_actualizacion": True,
+                        "warning": f"Se inyectó la nueva evolución en Geclisa, pero no se pudo verificar el nuevo hcId (se conservó #{old_hc_id} para evitar pérdida de datos). Revise posibles duplicados en Geclisa.",
+                        "mensaje": "Evolución re-inyectada en Geclisa con advertencia de verificación.",
+                    }
+
+                new_hc_id_int = int(new_hc_id)
+                update_data = {
+                    "sincronizado_geclisa_at": now_iso,
+                    "geclisa_hc_id": new_hc_id_int,
+                }
+                db_updated = False
+                try:
+                    upd_res = (
+                        supabase.table("consultas_oftalmo")
+                        .update(update_data)
+                        .eq("id", consulta_id)
+                        .eq("geclisa_hc_id", old_hc_id)
+                        .execute()
+                    )
+                    db_updated = bool(upd_res.data)
+                except Exception as up_err:
+                    logger.error(f"Error actualizando geclisa_hc_id condicional en Supabase ({consulta_id}): {up_err}")
+
+                if not db_updated:
+                    HistoriaOftalmoService.registrar_audit_log(
+                        paciente_id=paciente_id,
+                        entidad="CONSULTA",
+                        entidad_id=str(consulta_id),
+                        accion="REINYECTAR_GECLISA",
+                        usuario_id=str(lookup_uid) if lookup_uid else None,
+                        usuario_nombre=(usuario_actual or {}).get("nombre_completo") or c.get("profesional_nombre"),
+                        detalles={
+                            "old_hc_id": old_hc_id,
+                            "new_hc_id": new_hc_id_int,
+                            "delete_status": "skipped_db_update_conflict",
+                            "insert_used_physician_token": insert_used_physician_token,
+                            "delete_used_physician_token": False,
+                            "prev_text_sha256": prev_text_sha256,
+                        },
+                    )
+                    return {
+                        "success": True,
+                        "sincronizado": True,
+                        "geclisa_hc_id": new_hc_id_int,
+                        "old_geclisa_hc_id": old_hc_id,
+                        "duplicado_en_geclisa": True,
+                        "es_actualizacion": True,
+                        "warning": f"Se creó la evolución #{new_hc_id_int} en Geclisa, pero no se pudo actualizar la referencia previa (#{old_hc_id}) en el CRM. No se eliminó #{old_hc_id} para evitar pérdida de datos.",
+                        "mensaje": f"Evolución creada (#{new_hc_id_int}) en Geclisa con advertencia de sincronización local.",
+                    }
+
+                # Solo ahora validar y eliminar la evolución anterior (sin fallback técnico si el médico tenía sesión)
+                val_del = geclisa.validar_editar_eliminar_hc(old_hc_id, token_override=physician_token)
+                delete_status = "deleted"
+                delete_error = None
+                delete_used_physician_token = bool(physician_token)
+                duplicado = False
+                warning_msg = None
+
+                if not val_del.get("permitido", True):
+                    delete_status = "blocked_by_geclisa_validation"
+                    delete_error = val_del.get("motivo") or "Geclisa no permite eliminar la evolución previa."
+                    duplicado = True
+                else:
+                    del_res = geclisa.eliminar_hc(
+                        old_hc_id,
+                        token_override=physician_token,
+                        allow_technical_fallback=not bool(physician_token),
+                    )
+                    delete_used_physician_token = bool(del_res.get("used_physician_token", bool(physician_token)))
+                    if not del_res.get("success"):
+                        delete_status = "delete_failed"
+                        delete_error = del_res.get("error") or "Error al eliminar la evolución previa."
+                        duplicado = True
+
+                if duplicado:
+                    warning_msg = (
+                        f"Se creó la nueva evolución #{new_hc_id_int} en Geclisa, pero no se pudo eliminar la anterior "
+                        f"(#{old_hc_id}): {delete_error}. Si corresponde, elimine manualmente #{old_hc_id} en Geclisa."
+                    )
+
+                HistoriaOftalmoService.registrar_audit_log(
+                    paciente_id=paciente_id,
+                    entidad="CONSULTA",
+                    entidad_id=str(consulta_id),
+                    accion="REINYECTAR_GECLISA",
+                    usuario_id=str(lookup_uid) if lookup_uid else None,
+                    usuario_nombre=(usuario_actual or {}).get("nombre_completo") or c.get("profesional_nombre"),
+                    detalles={
+                        "old_hc_id": old_hc_id,
+                        "new_hc_id": new_hc_id_int,
+                        "delete_status": delete_status,
+                        "delete_error": delete_error,
+                        "insert_used_physician_token": insert_used_physician_token,
+                        "delete_used_physician_token": delete_used_physician_token,
+                        "prev_text_sha256": prev_text_sha256,
+                    },
+                )
+
+                resp_payload = {
+                    "success": True,
+                    "sincronizado": True,
+                    "geclisa_hc_id": new_hc_id_int,
+                    "old_geclisa_hc_id": old_hc_id,
+                    "es_actualizacion": True,
+                    "duplicado_en_geclisa": duplicado,
+                    "mensaje": (
+                        f"Evolución reemplazada en Geclisa (#{old_hc_id} → #{new_hc_id_int})."
+                        if not duplicado
+                        else f"Nueva evolución creada en Geclisa (#{new_hc_id_int}). Quedó pendiente eliminar #{old_hc_id}."
+                    ),
+                }
+                if warning_msg:
+                    resp_payload["warning"] = warning_msg
+                return resp_payload
+
+            # Flujo normal para registros nuevos o AMENDED (sin borrar evolución previa)
             res_geclisa = geclisa.grabar_texto_libre_hc(
                 ficha_id=int(ficha_id),
                 evolucion=texto_evolucion,
@@ -985,7 +1311,8 @@ class HistoriaOftalmoService:
                 hc_id=existing_hc_id,
                 pre_id=pre_id,
                 me_id=me_id,
-                tev_cod="HC"
+                tev_cod="HC",
+                token_override=physician_token,
             )
 
             if not res_geclisa.get("success"):
@@ -1474,6 +1801,7 @@ class HistoriaOftalmoService:
         prof_dict = {
             "nombre": lote_rows[0].get("profesional_nombre") or prof_info.get("nombre") or "",
             "matricula": lote_rows[0].get("profesional_matricula") or prof_info.get("matricula") or "",
+            "firma_url": prof_info.get("firma_url") or "",
         }
         pdf_bytes = generar_pdf_pedidos_estudios_a5(paciente=paciente, pedidos=lote_rows, profesional=prof_dict)
         filename = f"orden_estudios_{str(lote_id)[:8]}.pdf"
@@ -3262,6 +3590,88 @@ class HistoriaOftalmoService:
         return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest() == stored_sig
 
     @staticmethod
+    def _validate_cuadro_list(value: Any, field_name: str, forbid_motivo_obs: bool = False) -> List[str]:
+        if not isinstance(value, list):
+            raise ValueError(f"'{field_name}' debe ser una lista")
+        seen = set()
+        out: List[str] = []
+        for k in value:
+            if not isinstance(k, str) or k not in CUADRO_KEYS_VALIDOS:
+                raise ValueError(f"CuadroKey inválido en '{field_name}': {k}")
+            if forbid_motivo_obs and k == "motivo_observaciones":
+                raise ValueError(f"'motivo_observaciones' no está permitido en '{field_name}'")
+            if k in seen:
+                raise ValueError(f"CuadroKey duplicado en '{field_name}': {k}")
+            seen.add(k)
+            out.append(k)
+        return out
+
+    @staticmethod
+    def _validate_hce_ajuste_global(clave: str, valor: Any) -> Dict[str, Any]:
+        if clave not in HCE_AJUSTES_GLOBALES_CLAVES:
+            raise ValueError(f"Clave de ajuste global inválida: {clave}")
+        if not isinstance(valor, dict):
+            raise ValueError("El campo 'valor' debe ser un objeto")
+
+        if clave == "hce_cuadros_base":
+            orden_maestro = HistoriaOftalmoService._validate_cuadro_list(valor.get("orden_maestro"), "orden_maestro")
+            if len(orden_maestro) != len(CUADRO_KEYS_VALIDOS):
+                raise ValueError("'orden_maestro' debe contener las 16 claves de cuadros clínicos sin duplicados")
+            if orden_maestro[0] != "motivo_observaciones":
+                raise ValueError("'motivo_observaciones' debe ocupar la posición 0 en 'orden_maestro'")
+            cuadros_basicos = HistoriaOftalmoService._validate_cuadro_list(
+                valor.get("cuadros_basicos"), "cuadros_basicos", forbid_motivo_obs=True
+            )
+            return {
+                "orden_maestro": orden_maestro,
+                "cuadros_basicos": cuadros_basicos,
+            }
+
+        if clave == "hce_motivo_categorias":
+            categorias = valor.get("categorias")
+            if not isinstance(categorias, dict):
+                raise ValueError("'categorias' debe ser un objeto")
+            clean_cats: Dict[str, Any] = {}
+            for cat_name, rule in categorias.items():
+                if not isinstance(cat_name, str) or not cat_name.strip():
+                    raise ValueError("Cada categoría debe tener un nombre no vacío")
+                if not isinstance(rule, dict):
+                    raise ValueError(f"La regla de categoría '{cat_name}' debe ser un objeto")
+                extra = HistoriaOftalmoService._validate_cuadro_list(
+                    rule.get("cuadros_extra", []), f"categorias.{cat_name}.cuadros_extra"
+                )
+                excluir = HistoriaOftalmoService._validate_cuadro_list(
+                    rule.get("cuadros_excluir", []),
+                    f"categorias.{cat_name}.cuadros_excluir",
+                    forbid_motivo_obs=True,
+                )
+                es_postop = rule.get("es_postop", False)
+                if not isinstance(es_postop, bool):
+                    raise ValueError(f"'categorias.{cat_name}.es_postop' debe ser booleano")
+                clean_cats[cat_name.strip()] = {
+                    "cuadros_extra": extra,
+                    "cuadros_excluir": excluir,
+                    "es_postop": es_postop,
+                }
+            return {"categorias": clean_cats}
+
+        # clave == "hce_cascada_clinica"
+        clean_cascada: Dict[str, Dict[str, List[str]]] = {}
+        for map_key in ("motivo_a_dx", "dx_a_conducta"):
+            raw_map = valor.get(map_key, {})
+            if not isinstance(raw_map, dict):
+                raise ValueError(f"'{map_key}' debe ser un objeto")
+            clean_map: Dict[str, List[str]] = {}
+            for k, v in raw_map.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError(f"Clave inválida en '{map_key}'")
+                if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
+                    raise ValueError(f"'{map_key}.{k}' debe ser una lista de textos")
+                clean_map[k.strip()] = [s.strip() for s in v if s.strip()]
+            clean_cascada[map_key] = clean_map
+        return clean_cascada
+
+    @staticmethod
     def get_hce_config() -> Dict[str, Any]:
         res = supabase.table("hce_config_catalogos").select("clave, items, updated_at").execute()
         catalogos: Dict[str, Any] = {}
@@ -3270,7 +3680,85 @@ class HistoriaOftalmoService:
                 "items": row.get("items") or [],
                 "updated_at": row.get("updated_at")
             }
-        return {"catalogos": catalogos}
+
+        ajustes_hce: Dict[str, Any] = {
+            k: json.loads(json.dumps(v)) for k, v in DEFAULT_HCE_AJUSTES_GLOBALES.items()
+        }
+        ajustes_updated_at: Dict[str, Optional[str]] = {
+            k: None for k in HCE_AJUSTES_GLOBALES_CLAVES
+        }
+        edit_window_hours = 24
+        try:
+            aj_res = (
+                supabase.table("hce_ajustes_globales")
+                .select("clave, valor, updated_at")
+                .execute()
+            )
+            for row in (aj_res.data or []):
+                c = row.get("clave")
+                if c in HCE_AJUSTES_GLOBALES_CLAVES:
+                    val = row.get("valor")
+                    if isinstance(val, dict):
+                        ajustes_hce[c] = val
+                    ajustes_updated_at[c] = row.get("updated_at")
+                elif c == "edit_window_hours":
+                    val = row.get("valor") or {}
+                    try:
+                        hrs = int(val.get("hours", 24))
+                        edit_window_hours = max(0, min(72, hrs))
+                    except (TypeError, ValueError):
+                        edit_window_hours = 24
+        except Exception as err:
+            logger.warning(f"No se pudo leer hce_ajustes_globales en get_hce_config, usando defaults: {err}")
+
+        return {
+            "catalogos": catalogos,
+            "ajustes_hce": ajustes_hce,
+            "ajustes_updated_at": ajustes_updated_at,
+            "edit_window_hours": edit_window_hours,
+        }
+
+    @staticmethod
+    def save_hce_ajuste_global(
+        clave: str,
+        valor: Dict[str, Any],
+        expected_updated_at: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        clean_valor = HistoriaOftalmoService._validate_hce_ajuste_global(clave, valor)
+
+        curr_res = (
+            supabase.table("hce_ajustes_globales")
+            .select("valor, updated_at")
+            .eq("clave", clave)
+            .limit(1)
+            .execute()
+        )
+        if curr_res.data:
+            curr_row = curr_res.data[0]
+            curr_updated_at = curr_row.get("updated_at")
+            if expected_updated_at is None or str(curr_updated_at) != str(expected_updated_at):
+                raise ConflictError("La configuración fue modificada por otro usuario. Recargá antes de guardar.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "clave": clave,
+            "valor": clean_valor,
+            "updated_at": now_iso,
+            "updated_by": user_id,
+        }
+        if curr_res.data:
+            upd = supabase.table("hce_ajustes_globales").update(payload).eq("clave", clave).execute()
+            saved = upd.data[0] if upd.data else payload
+        else:
+            ins = supabase.table("hce_ajustes_globales").insert(payload).execute()
+            saved = ins.data[0] if ins.data else payload
+
+        return {
+            "clave": clave,
+            "valor": saved.get("valor", clean_valor),
+            "updated_at": saved.get("updated_at", now_iso),
+        }
 
     @staticmethod
     def save_hce_config(
@@ -3285,10 +3773,18 @@ class HistoriaOftalmoService:
         for item in items:
             if not isinstance(item, dict) or not str(item.get("label") or "").strip():
                 raise ValueError("Cada ítem debe incluir un label no vacío")
-            if clave == "motivos" and item.get("cuadros_default") is not None:
-                invalid_keys = [k for k in item["cuadros_default"] if k not in CUADRO_KEYS_VALIDOS]
-                if invalid_keys:
-                    raise ValueError(f"CuadroKey inválido: {', '.join(invalid_keys)}")
+            if clave == "motivos":
+                if item.get("cuadros_default") is not None:
+                    HistoriaOftalmoService._validate_cuadro_list(item["cuadros_default"], "cuadros_default")
+                herencia_modo = item.get("herencia_modo")
+                if herencia_modo is not None and herencia_modo not in HERENCIA_MODOS_VALIDOS:
+                    raise ValueError(f"herencia_modo inválido: {herencia_modo}")
+                if item.get("cuadros_extra") is not None:
+                    HistoriaOftalmoService._validate_cuadro_list(item["cuadros_extra"], "cuadros_extra")
+                if item.get("cuadros_excluir") is not None:
+                    HistoriaOftalmoService._validate_cuadro_list(
+                        item["cuadros_excluir"], "cuadros_excluir", forbid_motivo_obs=True
+                    )
 
         curr_res = supabase.table("hce_config_catalogos").select("items, updated_at").eq("clave", clave).limit(1).execute()
         existing_items: List[Dict[str, Any]] = []
