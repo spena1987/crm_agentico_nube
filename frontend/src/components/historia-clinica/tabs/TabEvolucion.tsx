@@ -19,9 +19,15 @@ import {
   Lock,
   PenTool,
   PlusCircle,
-  ShieldCheck
+  ShieldCheck,
+  Mic
 } from 'lucide-react'
 import ModalEnmienda from '../ModalEnmienda'
+import AmbientVoiceReviewPanel, {
+  ApplyVoiceDraftPayload,
+  ApplyVoiceDraftResult
+} from '../AmbientVoiceReviewPanel'
+import { useAmbientVoice } from '@/context/AmbientVoiceContext'
 
 interface TabEvolucionProps {
   paciente: PacienteData
@@ -49,6 +55,7 @@ interface TabEvolucionProps {
   creandoConsulta?: boolean
   onAgregarEnmienda?: (consultaId: string, motivo: string, texto: string) => Promise<boolean>
   cirugiasCompletadas?: CirugiaCompletadaHce[]
+  onApplyVoiceDraft?: (payload: ApplyVoiceDraftPayload) => Promise<ApplyVoiceDraftResult>
 }
 
 export default function TabEvolucion({
@@ -76,10 +83,12 @@ export default function TabEvolucion({
   actualizandoGracia,
   creandoConsulta,
   onAgregarEnmienda,
-  cirugiasCompletadas
+  cirugiasCompletadas,
+  onApplyVoiceDraft
 }: TabEvolucionProps) {
   const [modoEvolucion, setModoEvolucion] = useState<TipoEvolucion | null>(null)
   const [modalEnmiendaOpen, setModalEnmiendaOpen] = useState(false)
+  const ambientVoice = useAmbientVoice()
 
   const sortedConsultas = [...consultas].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
   const borradorActivo = sortedConsultas.find(
@@ -421,6 +430,44 @@ export default function TabEvolucion({
                   </button>
                 ) : null}
 
+                {ambientVoice.enabled && (
+                  <button
+                    type="button"
+                    disabled={
+                      !consultaActiva?.id ||
+                      isBloqueadaDefinitiva ||
+                      ambientVoice.state === 'recording' ||
+                      ambientVoice.state === 'paused' ||
+                      ambientVoice.state === 'uploading' ||
+                      ambientVoice.state === 'processing'
+                    }
+                    onClick={() => {
+                      if (!consultaActiva?.id) return
+                      void ambientVoice.startRecording({
+                        pacienteId: paciente.id,
+                        pacienteNombre: paciente.nombre,
+                        pacienteDni: paciente.dni || null,
+                        consultaId: consultaActiva.id,
+                      })
+                    }}
+                    title={
+                      !consultaActiva?.id
+                        ? 'Creá o seleccioná una consulta editable para grabar'
+                        : 'Iniciar grabación ambiental de la consulta'
+                    }
+                    className="px-2.5 py-1 bg-white border border-teal-300 hover:border-teal-600 hover:bg-teal-50 text-teal-800 font-bold rounded text-xs flex items-center gap-1.5 transition-colors disabled:opacity-40"
+                  >
+                    <Mic className="w-3.5 h-3.5" />
+                    {ambientVoice.state === 'recording'
+                      ? 'Grabando...'
+                      : ambientVoice.state === 'paused'
+                      ? 'En pausa'
+                      : ambientVoice.state === 'processing'
+                      ? 'Procesando audio...'
+                      : 'Grabar consulta'}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={isBloqueadaDefinitiva}
@@ -440,6 +487,17 @@ export default function TabEvolucion({
                 </button>
               </div>
             </div>
+
+            {ambientVoice.enabled && ambientVoice.completedDraft && onApplyVoiceDraft && (
+              <AmbientVoiceReviewPanel
+                payload={ambientVoice.completedDraft}
+                activePacienteId={paciente.id}
+                activeConsultaId={consultaActiva?.id || null}
+                isBloqueadaDefinitiva={isBloqueadaDefinitiva}
+                onApply={onApplyVoiceDraft}
+                onDismiss={ambientVoice.dismissCompletedDraft}
+              />
+            )}
 
             {/* Formulario Unificado Dinámico */}
             <FormConsulta

@@ -40,6 +40,10 @@ import ModalResumenWhatsApp from './historia-clinica/whatsapp/ModalResumenWhatsA
 import ModalVideosWhatsApp from './historia-clinica/whatsapp/ModalVideosWhatsApp'
 import ModalImpresionEditable from './historia-clinica/print/ModalImpresionEditable'
 import { printPdfBlob } from '@/lib/printPdfBlob'
+import type {
+  ApplyVoiceDraftPayload,
+  ApplyVoiceDraftResult,
+} from './historia-clinica/AmbientVoiceReviewPanel'
 import DrawerAccionesRapidas, { DrawerTab } from './historia-clinica/DrawerAccionesRapidas'
 import ModalSesionGeclisa from './prescripciones/ModalSesionGeclisa'
 import { prescripcionesApi, PrescripcionElectronica, SesionGeclisaEstado } from '@/lib/prescripcionesApi'
@@ -1371,6 +1375,133 @@ export default function ModalHistoriaClinica({
     }
   }
 
+  const handleApplyVoiceDraft = useCallback(
+    async (payload: ApplyVoiceDraftPayload): Promise<ApplyVoiceDraftResult> => {
+      if (!paciente?.id) return { ok: false, error: 'Paciente no disponible.' }
+      const target = consultas.find((c) => c.id === payload.consultaId)
+      if (!target) return { ok: false, error: 'Consulta no encontrada.' }
+
+      const authHeaders = await getAuthHeaders()
+
+      const buildUpdatedConsulta = (base: ConsultaOftalmo): ConsultaOftalmo => {
+        const nextObs =
+          payload.mode === 'append'
+            ? base.observaciones_consulta && base.observaciones_consulta.trim()
+              ? `${base.observaciones_consulta.trim()}\n\n${payload.evolution}`
+              : payload.evolution
+            : payload.evolution
+        const nextConducta =
+          payload.dxPresuntivo && payload.dxPresuntivo.trim()
+            ? { ...(base.conducta || {}), dx_presuntivo: payload.dxPresuntivo.trim() }
+            : base.conducta
+        return {
+          ...base,
+          observaciones_consulta: nextObs,
+          conducta: nextConducta,
+        }
+      }
+
+      const sendSave = async (base: ConsultaOftalmo, expectedUpdatedAt?: string) => {
+        const nextConsulta = buildUpdatedConsulta(base)
+        const body = expectedUpdatedAt
+          ? { ...nextConsulta, expected_updated_at: expectedUpdatedAt }
+          : nextConsulta
+        const res = await fetch(`${BACKEND_URL}/api/oftalmo/${paciente.id}/consultas`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify(body),
+        })
+        return { res, nextConsulta }
+      }
+
+      try {
+        const knownUpdatedAt = updatedAtByIdRef.current[target.id] || target.updated_at
+        const first = await sendSave(target, knownUpdatedAt)
+
+        if (first.res.ok) {
+          const raw = await first.res.json()
+          const saved = raw?.consulta || raw
+          if (saved?.updated_at) updatedAtByIdRef.current[saved.id || target.id] = saved.updated_at
+          setConsultas((prev) =>
+            prev.map((c) =>
+              c.id === target.id
+                ? {
+                    ...first.nextConsulta,
+                    id: saved?.id || target.id,
+                    ...(saved?.updated_at ? { updated_at: saved.updated_at } : {}),
+                  }
+                : c
+            )
+          )
+          return { ok: true }
+        }
+
+        if (first.res.status === 409) {
+          // Recargar la última versión de la historia desde backend
+          const histRes = await fetch(`${BACKEND_URL}/api/oftalmo/historia/${paciente.id}`, {
+            method: 'GET',
+            headers: authHeaders,
+          })
+          if (!histRes.ok) {
+            return { ok: false, error: 'Conflicto de versión (409) y no se pudo recargar la historia.' }
+          }
+          const histData = await histRes.json()
+          const latestList: ConsultaOftalmo[] = histData?.consultas || []
+          const latest = latestList.find((c) => c.id === payload.consultaId)
+          if (!latest) {
+            return { ok: false, error: 'La consulta ya no existe en el servidor.' }
+          }
+          if (latest.updated_at) {
+            updatedAtByIdRef.current[latest.id] = latest.updated_at
+          }
+          setConsultas(latestList)
+
+          if (payload.mode === 'replace') {
+            return {
+              ok: false,
+              needsReconfirm: true,
+              latestObservaciones: latest.observaciones_consulta || '',
+            }
+          }
+
+          // Modo append: concatenar sobre la última versión sin pisar AV/PIO y reintentar una vez
+          const retry = await sendSave(latest, latest.updated_at)
+          if (retry.res.ok) {
+            const raw = await retry.res.json()
+            const saved = raw?.consulta || raw
+            if (saved?.updated_at) updatedAtByIdRef.current[saved.id || latest.id] = saved.updated_at
+            setConsultas((prev) =>
+              prev.map((c) =>
+                c.id === latest.id
+                  ? {
+                      ...retry.nextConsulta,
+                      id: saved?.id || latest.id,
+                      ...(saved?.updated_at ? { updated_at: saved.updated_at } : {}),
+                    }
+                  : c
+              )
+            )
+            return { ok: true }
+          }
+          const errJson = await retry.res.json().catch(() => ({}))
+          return {
+            ok: false,
+            error: errJson?.detail || `No se pudo aplicar tras recargar (HTTP ${retry.res.status}).`,
+          }
+        }
+
+        const errJson = await first.res.json().catch(() => ({}))
+        return {
+          ok: false,
+          error: errJson?.detail || `Error guardando borrador (HTTP ${first.res.status}).`,
+        }
+      } catch (err: any) {
+        return { ok: false, error: err?.message || 'Error de red al aplicar el borrador.' }
+      }
+    },
+    [consultas, paciente?.id]
+  )
+
   const handleImprimirRecetaPdf = (receta: any) => {
     if (receta?.prescripcion_id) {
       void prescripcionesApi.abrirPdf(receta.prescripcion_id).catch(() => {
@@ -1615,6 +1746,7 @@ export default function ModalHistoriaClinica({
                   creandoConsulta={creandoConsulta}
                   onAgregarEnmienda={handleAgregarEnmienda}
                   cirugiasCompletadas={cirugiasCompletadas}
+                  onApplyVoiceDraft={handleApplyVoiceDraft}
                 />
               )}
 

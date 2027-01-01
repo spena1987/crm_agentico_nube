@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useEffect, useState } from 'react'
 import { User, Session } from '@supabase/supabase-js'
 import { supabase } from '@/lib/supabase'
+import { purgeAllAmbientVoiceData } from '@/lib/ambientVoiceDb'
 
 interface AuthContextType {
   user: User | null
@@ -52,6 +53,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             sessionStorage.removeItem('crm_pipeline_session_v1')
             localStorage.removeItem('crm_last_activity_at')
           } catch (_) {}
+          void purgeAllAmbientVoiceData()
         } else if (_event === 'SIGNED_IN') {
           try {
             localStorage.setItem('crm_last_activity_at', String(Date.now()))
@@ -114,6 +116,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         sessionStorage.removeItem('crm_pipeline_session_v1')
         localStorage.removeItem('crm_last_activity_at')
       } catch (_) {}
+      void purgeAllAmbientVoiceData()
       await supabase.auth.signOut()
     } catch (error) {
       console.error('Error al cerrar sesión:', error)

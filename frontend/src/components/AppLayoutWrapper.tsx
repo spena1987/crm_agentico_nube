@@ -9,6 +9,8 @@ import ModuleRouteGuard from '@/components/auth/ModuleRouteGuard'
 import { PermissionsProvider } from '@/context/PermissionsContext'
 import { ChatInboxProvider } from '@/context/ChatInboxContext'
 import { GlobalHceModalProvider } from '@/context/GlobalHceModalContext'
+import { AmbientVoiceProvider } from '@/context/AmbientVoiceContext'
+import AmbientRecordingBar from '@/components/AmbientRecordingBar'
 import UrgentSurgeryGlobalBanner from '@/components/notifications/UrgentSurgeryGlobalBanner'
 import GlobalTopBar from '@/components/pendientes/GlobalTopBar'
 import ModalCrearPedidoMedico from '@/components/pendientes/ModalCrearPedidoMedico'
@@ -45,9 +47,12 @@ function AuthenticatedShell({
 
   const { resumen, refreshResumen } = usePendientesResumen(showTopBar)
 
+  const ambientVoiceEnabled = process.env.NEXT_PUBLIC_CLINICAL_VOICE_AI_ENABLED === 'true'
+
   return (
     <GlobalHceModalProvider>
-      <div className="flex flex-col h-[100dvh] w-full max-w-full overflow-hidden bg-[var(--background)] min-w-0">
+      <AmbientVoiceProvider enabled={ambientVoiceEnabled}>
+        <div className="flex flex-col h-[100dvh] w-full max-w-full overflow-hidden bg-[var(--background)] min-w-0">
         <UrgentSurgeryGlobalBanner />
         <GlobalTopBar
           visible={showTopBar}
@@ -92,7 +97,9 @@ function AuthenticatedShell({
           onClose={() => setDrawerOpen(false)}
           onDataChanged={() => void refreshResumen()}
         />
-      </div>
+        {ambientVoiceEnabled && <AmbientRecordingBar />}
+        </div>
+      </AmbientVoiceProvider>
     </GlobalHceModalProvider>
   )
 }

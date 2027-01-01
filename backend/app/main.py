@@ -608,6 +608,13 @@ try:
 except Exception as e:
     logger.warning(f"Aviso al cargar router de Clinical AI: {e}")
 
+# Módulo Asistente de Grabación Ambiental HCE (Feature-flagged via CLINICAL_VOICE_AI_ENABLED)
+try:
+    from app.routers.ambient_voice_router import router as ambient_voice_router
+    app.include_router(ambient_voice_router)
+except Exception as e:
+    logger.warning(f"Aviso al cargar router de Ambient Voice AI: {e}")
+
 # Módulo de Pendientes Administrativos Médicos y Notificaciones
 try:
     from app.routers.pendientes_medicos_router import router as pendientes_medicos_router
