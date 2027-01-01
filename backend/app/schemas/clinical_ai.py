@@ -7,6 +7,7 @@ StudyType = Literal["pentacam", "oct", "specular_microscopy", "auto"]
 EyeStatus = Literal["ok", "no_informado", "ilegible"]
 FailureStage = Literal["download", "validation", "extraction"]
 ConfidenceLevel = Literal["baja", "media", "alta"]
+ClinicalAiJobStatus = Literal["queued", "processing", "completed", "failed", "cancelled"]
 
 
 class StudyRef(BaseModel):
@@ -73,6 +74,7 @@ class ClinicalSynthesisOutput(BaseModel):
 
 class ClinicalAnalysisRequest(BaseModel):
     paciente_id: str = Field(..., min_length=1, max_length=120)
+    consulta_id: Optional[str] = Field(default=None, max_length=120)
     studies: List[StudyRef] = Field(..., min_length=1, max_length=4)
     consulta_notes: Optional[str] = Field(default=None, max_length=2000)
 
@@ -100,3 +102,34 @@ class ClinicalAnalysisResponse(BaseModel):
     model_used_reasoning: str
     degraded_fallback: bool = False
     reasoning_error: Optional[str] = None
+
+
+class ClinicalAiJobProgress(BaseModel):
+    stage: str = "queued"
+    completed_studies: int = 0
+    total_studies: int = 0
+    current_study_as_id: Optional[int] = None
+    message: Optional[str] = None
+
+
+class ClinicalAiJobCreateResponse(BaseModel):
+    job_id: str
+    status: ClinicalAiJobStatus
+    paciente_id: str
+    consulta_id: Optional[str] = None
+
+
+class ClinicalAiJobStatusResponse(BaseModel):
+    job_id: str
+    status: ClinicalAiJobStatus
+    paciente_id: str
+    consulta_id: Optional[str] = None
+    progress: ClinicalAiJobProgress = Field(default_factory=ClinicalAiJobProgress)
+    result: Optional[ClinicalAnalysisResponse] = None
+    error: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class ClinicalAiJobRecord(ClinicalAiJobStatusResponse):
+    owner_physician_id: str

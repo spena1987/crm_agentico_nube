@@ -87,6 +87,9 @@ type TabTipo =
 interface ModalHistoriaClinicaProps {
   isOpen: boolean
   onClose: () => void
+  initialTab?: TabTipo
+  initialSubTab?: 'evoluciones' | 'indicaciones' | 'archivos'
+  initialConsultaId?: string
   paciente: {
     id: string
     nombre: string
@@ -107,6 +110,9 @@ interface ModalHistoriaClinicaProps {
 export default function ModalHistoriaClinica({
   isOpen,
   onClose,
+  initialTab,
+  initialSubTab,
+  initialConsultaId,
   paciente
 }: ModalHistoriaClinicaProps) {
   const { user } = useAuth()
@@ -114,12 +120,24 @@ export default function ModalHistoriaClinica({
   const canEditFiliacion = !permissionsLoading && can('pacientes', 'editar')
   const pacienteDirtyRef = useRef<boolean>(false)
   const currentUserName = user?.user_metadata?.nombre_completo || user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'Médico en Sesión'
-  const [activeTab, setActiveTab] = useState<TabTipo>('evolucion')
+  const [activeTab, setActiveTab] = useState<TabTipo>(initialTab || 'evolucion')
 
   const [pacienteData, setPacienteData] = useState<PacienteData | null>(null)
   const [historiaData, setHistoriaData] = useState<HistoriaClinicaOftalmo | null>(null)
   const [consultas, setConsultas] = useState<ConsultaOftalmo[]>([])
-  const [consultaActivaId, setConsultaActivaId] = useState<string | null>(null)
+  const [consultaActivaId, setConsultaActivaId] = useState<string | null>(initialConsultaId || null)
+
+  useEffect(() => {
+    if (isOpen && initialTab) {
+      setActiveTab(initialTab)
+    }
+  }, [isOpen, initialTab, paciente?.id])
+
+  useEffect(() => {
+    if (isOpen && initialConsultaId) {
+      setConsultaActivaId(initialConsultaId)
+    }
+  }, [isOpen, initialConsultaId])
   const [estudios, setEstudios] = useState<EstudioOftalmo[]>([])
   const [recetasAnteojos, setRecetasAnteojos] = useState<RecetaAnteojos[]>([])
   const [recetasFarmacos, setRecetasFarmacos] = useState<RecetaFarmacos[]>([])
@@ -296,7 +314,9 @@ export default function ModalHistoriaClinica({
 
       const consList: ConsultaOftalmo[] = data.consultas || []
       setConsultas(consList)
-      if (consList.length > 0) {
+      if (initialConsultaId && consList.some(c => c.id === initialConsultaId)) {
+        setConsultaActivaId(initialConsultaId)
+      } else if (consList.length > 0) {
         setConsultaActivaId(consList[0].id)
       } else {
         setConsultaActivaId(null)
@@ -1866,6 +1886,8 @@ export default function ModalHistoriaClinica({
                     dni: paciente.dni,
                     geclisa_ficha_id: paciente.geclisa_ficha_id
                   }}
+                  consultaId={consultaActiva?.id || null}
+                  initialSubTab={initialSubTab}
                   onApplyDraftToConsulta={
                     consultaActiva
                       ? ({ evolution, conclusions }) => {

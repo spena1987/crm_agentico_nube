@@ -24,8 +24,18 @@ interface HcePacienteState {
   direccion?: string | null
 }
 
+export interface HceOpenOptions {
+  initialTab?: 'evolucion' | 'estudios' | 'recetas_anteojos' | 'recetas_farmacos' | 'indicaciones' | 'pedidos_estudios' | 'quirofano' | 'conversacion' | 'geclisa'
+  initialSubTab?: 'evoluciones' | 'indicaciones' | 'archivos'
+  initialConsultaId?: string
+}
+
 interface GlobalHceModalContextValue {
-  openPatientHce: (pacienteId: string, onAfterClose?: () => void) => Promise<void>
+  openPatientHce: (
+    pacienteId: string,
+    onAfterClose?: () => void,
+    options?: HceOpenOptions
+  ) => Promise<void>
   closePatientHce: () => void
   isOpen: boolean
 }
@@ -42,12 +52,14 @@ export function useGlobalHceModal() {
 
 export function GlobalHceModalProvider({ children }: { children: React.ReactNode }) {
   const [paciente, setPaciente] = useState<HcePacienteState | null>(null)
+  const [openOptions, setOpenOptions] = useState<HceOpenOptions | undefined>(undefined)
   const [loading, setLoading] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const afterCloseRef = useRef<(() => void) | null>(null)
 
   const closePatientHce = useCallback(() => {
     setPaciente(null)
+    setOpenOptions(undefined)
     setErrorMsg(null)
     const cb = afterCloseRef.current
     afterCloseRef.current = null
@@ -55,12 +67,16 @@ export function GlobalHceModalProvider({ children }: { children: React.ReactNode
   }, [])
 
   const openPatientHce = useCallback(
-    async (pacienteId: string, onAfterClose?: () => void) => {
+    async (pacienteId: string, onAfterClose?: () => void, options?: HceOpenOptions) => {
       if (!pacienteId) return
-      // Evitar apertura duplicada simultánea
-      if (paciente?.id === pacienteId) return
+      // Si ya está abierto el mismo paciente y llegan opciones de navegación, actualizarlas
+      if (paciente?.id === pacienteId) {
+        if (options) setOpenOptions(options)
+        return
+      }
 
       afterCloseRef.current = onAfterClose || null
+      setOpenOptions(options)
       setLoading(true)
       setErrorMsg(null)
       try {
@@ -141,6 +157,9 @@ export function GlobalHceModalProvider({ children }: { children: React.ReactNode
           isOpen={true}
           onClose={closePatientHce}
           paciente={paciente}
+          initialTab={openOptions?.initialTab}
+          initialSubTab={openOptions?.initialSubTab}
+          initialConsultaId={openOptions?.initialConsultaId}
         />
       )}
     </GlobalHceModalContext.Provider>

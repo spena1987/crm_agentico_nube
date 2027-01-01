@@ -495,6 +495,11 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Aviso al iniciar cron de recuperación de webhooks WhatsApp: {e}")
     yield
     logger.info("Deteniendo aplicación CRM Médico...")
+    try:
+        from app.services.clinical_ai_service import mark_inflight_clinical_ai_jobs_failed
+        await mark_inflight_clinical_ai_jobs_failed()
+    except Exception as e:
+        logger.warning(f"Aviso al marcar jobs de IA clínica en shutdown: {e}")
 
 app = FastAPI(
     title="CRM Médico API + Gestor de WhatsApp Baileys",

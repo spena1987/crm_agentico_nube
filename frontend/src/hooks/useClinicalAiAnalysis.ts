@@ -1,8 +1,9 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
+import { useCallback, useState } from 'react'
+import { useClinicalAi } from '@/context/ClinicalAiContext'
 import type {
+  ClinicalAiJobProgress,
   ClinicalAiStatus,
   ClinicalAnalysisRequest,
   ClinicalAnalysisResponse,
@@ -10,6 +11,7 @@ import type {
 
 export interface UseClinicalAiAnalysisReturn {
   status: ClinicalAiStatus
+  progress: ClinicalAiJobProgress | null
   data: ClinicalAnalysisResponse | null
   error: string | null
   analyze: (payload: ClinicalAnalysisRequest) => Promise<ClinicalAnalysisResponse | null>
@@ -17,86 +19,70 @@ export interface UseClinicalAiAnalysisReturn {
   reset: () => void
 }
 
-export function useClinicalAiAnalysis(): UseClinicalAiAnalysisReturn {
-  const [status, setStatus] = useState<ClinicalAiStatus>('idle')
-  const [data, setData] = useState<ClinicalAnalysisResponse | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const abortRef = useRef<AbortController | null>(null)
+export function useClinicalAiAnalysis(
+  pacienteId: string,
+  consultaId?: string | null,
+  pacienteNombre?: string
+): UseClinicalAiAnalysisReturn {
+  const { startJob, cancelJob, dismissJob, getJobForTarget } = useClinicalAi()
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  const [submitting, setSubmitting] = useState(false)
 
-  const cancel = useCallback(() => {
-    if (abortRef.current) {
-      abortRef.current.abort()
-      abortRef.current = null
-    }
-  }, [])
+  const job = getJobForTarget(pacienteId, consultaId)
 
-  const reset = useCallback(() => {
-    cancel()
-    setStatus('idle')
-    setData(null)
-    setError(null)
-  }, [cancel])
-
-  useEffect(() => {
-    return () => {
-      cancel()
-    }
-  }, [cancel])
+  const status: ClinicalAiStatus = submitting
+    ? 'loading'
+    : job?.status === 'queued' || job?.status === 'processing'
+    ? 'loading'
+    : job?.status === 'completed'
+    ? 'success'
+    : job?.status === 'failed' || submitError
+    ? 'error'
+    : 'idle'
 
   const analyze = useCallback(
     async (payload: ClinicalAnalysisRequest): Promise<ClinicalAnalysisResponse | null> => {
-      cancel()
-      const controller = new AbortController()
-      abortRef.current = controller
-
-      setStatus('loading')
-      setError(null)
-      setData(null)
-
+      setSubmitError(null)
+      setSubmitting(true)
       try {
-        const headers = await getAuthHeaders()
-        const response = await fetch(`${BACKEND_URL}/api/clinical-ai/analyze`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        })
-
-        if (!response.ok) {
-          let detail = `Error HTTP ${response.status}`
-          try {
-            const errJson = await response.json()
-            if (errJson?.detail) {
-              detail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail)
-            }
-          } catch {
-            // noop
-          }
-          setStatus('error')
-          setError(detail)
-          return null
-        }
-
-        const result: ClinicalAnalysisResponse = await response.json()
-        setData(result)
-        setStatus('success')
-        return result
+        await startJob(
+          {
+            ...payload,
+            consulta_id: payload.consulta_id ?? consultaId ?? undefined,
+          },
+          pacienteNombre || 'Paciente'
+        )
+        return null
       } catch (err: any) {
-        if (err?.name === 'AbortError') {
-          setStatus('idle')
-          return null
-        }
-        setStatus('error')
-        setError(err?.message || 'Error de conexión al analizar estudios.')
+        setSubmitError(err?.message || 'Error de conexión al iniciar el análisis.')
         return null
       } finally {
-        if (abortRef.current === controller) {
-          abortRef.current = null
-        }
+        setSubmitting(false)
       }
     },
-    [cancel]
+    [startJob, consultaId, pacienteNombre]
   )
 
-  return { status, data, error, analyze, cancel, reset }
+  const cancel = useCallback(() => {
+    if (job && (job.status === 'queued' || job.status === 'processing')) {
+      void cancelJob(job.job_id)
+    }
+  }, [job, cancelJob])
+
+  const reset = useCallback(() => {
+    setSubmitError(null)
+    if (job) {
+      dismissJob(job.job_id)
+    }
+  }, [job, dismissJob])
+
+  return {
+    status,
+    progress: job?.progress ?? null,
+    data: job?.result ?? null,
+    error: submitError || job?.error || null,
+    analyze,
+    cancel,
+    reset,
+  }
 }

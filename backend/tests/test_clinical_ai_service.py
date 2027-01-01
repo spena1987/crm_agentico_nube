@@ -20,13 +20,19 @@ from app.schemas.clinical_ai import (
 )
 from app.services.clinical_ai_service import (
     MAX_PDF_BYTES,
+    MAX_PDF_PAGES,
     PdfInvalidError,
     PdfTooLargeError,
     QuotaExhaustedError,
+    _merge_chunk_results,
     analyze_studies,
     apply_laterality_consistency_check,
+    cancel_clinical_ai_job,
+    create_clinical_ai_job,
     extract_non_pii_context,
+    get_clinical_ai_job_for_physician,
     is_vertex_guardrail_blocked,
+    split_pdf_into_inline_chunks,
     validate_pdf_bytes,
 )
 
@@ -119,7 +125,7 @@ def test_validate_pdf_bytes_valid_and_limits():
     with pytest.raises(PdfTooLargeError):
         validate_pdf_bytes(b"%PDF-1.4" + b"0" * MAX_PDF_BYTES)
 
-    too_many_pages = _make_pdf_bytes(11)
+    too_many_pages = _make_pdf_bytes(MAX_PDF_PAGES + 1)
     with pytest.raises(PdfInvalidError):
         validate_pdf_bytes(too_many_pages)
 
@@ -302,3 +308,54 @@ def test_analyze_studies_quota_429_raises():
                 get_historia_fn=lambda pid: {},
             )
         )
+
+
+def test_split_pdf_into_inline_chunks_and_merge_deduplication():
+    pdf_22 = _make_pdf_bytes(22)
+    chunks = split_pdf_into_inline_chunks(pdf_22)
+    assert [(sp, ep) for _, sp, ep in chunks] == [(1, 10), (10, 19), (19, 22)]
+
+    c1 = ExtractedStudyPayload(
+        study_type="oct",
+        od=EyeFindings(status="ok", metrics=[EyeMetricItem(name="RNFL", value=92, unit="um", page=10, raw_laterality_label_detected="OD")]),
+        oi=EyeFindings(status="no_informado", metrics=[]),
+    )
+    c2 = ExtractedStudyPayload(
+        study_type="oct",
+        od=EyeFindings(
+            status="ok",
+            metrics=[
+                EyeMetricItem(name="RNFL", value=92, unit="um", page=1, raw_laterality_label_detected="OD"),
+                EyeMetricItem(name="GCL", value=81, unit="um", page=3, raw_laterality_label_detected="OD"),
+            ],
+        ),
+        oi=EyeFindings(status="no_informado", metrics=[]),
+    )
+    merged = _merge_chunk_results(StudyRef(as_id=77), [(1, c1), (10, c2)])
+    assert len(merged.od.metrics) == 2
+    assert [m.page for m in merged.od.metrics] == [10, 12]
+
+
+def test_async_job_lifecycle_and_idor_check(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("WEB_CONCURRENCY", "1")
+    from unittest.mock import patch
+
+    with patch("app.services.clinical_ai_service.get_geclisa_redis_client", return_value=None):
+        rec = asyncio.run(
+            create_clinical_ai_job(
+                owner_physician_id="doc-1",
+                paciente_id="pac-1",
+                consulta_id="cons-1",
+                total_studies=2,
+            )
+        )
+        status_ok = asyncio.run(get_clinical_ai_job_for_physician(rec.job_id, "doc-1"))
+        assert status_ok.status == "queued"
+
+        with pytest.raises(Exception) as exc_info:
+            asyncio.run(get_clinical_ai_job_for_physician(rec.job_id, "doc-other"))
+        assert getattr(exc_info.value, "status_code", None) == 404
+
+        cancelled = asyncio.run(cancel_clinical_ai_job(rec.job_id, "doc-1"))
+        assert cancelled.status == "cancelled"

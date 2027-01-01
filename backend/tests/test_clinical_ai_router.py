@@ -1,5 +1,6 @@
 import os
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI, HTTPException
@@ -8,8 +9,17 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from app.routers.clinical_ai_router import router
-from app.schemas.clinical_ai import ClinicalAnalysisResponse
+from app.schemas.clinical_ai import (
+    ClinicalAiJobProgress,
+    ClinicalAiJobRecord,
+    ClinicalAiJobStatusResponse,
+    ClinicalAnalysisResponse,
+)
 from app.services.clinical_ai_service import QuotaExhaustedError
+
+
+def _mock_physician(uid: str = "doc-1"):
+    return SimpleNamespace(usuario_perfil_id=uid)
 
 
 def _create_app() -> FastAPI:
@@ -113,3 +123,52 @@ def test_router_happy_path(monkeypatch):
     data = res.json()
     assert data["draft_evolution"] == "Evolución sugerida"
     assert data["model_used_extraction"] == "gemini-3.5-flash"
+
+
+def test_router_jobs_create_get_delete(monkeypatch):
+    monkeypatch.setenv("CLINICAL_AI_ENABLED", "true")
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("WEB_CONCURRENCY", "1")
+    client = TestClient(_create_app())
+
+    fake_record = ClinicalAiJobRecord(
+        job_id="job-123",
+        owner_physician_id="doc-1",
+        status="queued",
+        paciente_id="p1",
+        consulta_id=None,
+        progress=ClinicalAiJobProgress(stage="queued", completed_studies=0, total_studies=1),
+        created_at="2027-01-01T00:00:00+00:00",
+        updated_at="2027-01-01T00:00:00+00:00",
+    )
+    fake_status = ClinicalAiJobStatusResponse.model_validate(
+        fake_record.model_dump(exclude={"owner_physician_id"})
+    )
+
+    async def _noop_run(*args, **kwargs):
+        return None
+
+    with (
+        patch("app.routers.clinical_ai_router.resolve_authenticated_physician", return_value=_mock_physician("doc-1")),
+        patch("app.routers.clinical_ai_router._verify_studies_ownership", new=AsyncMock(return_value=None)),
+        patch("app.routers.clinical_ai_router.ensure_clinical_ai_redis_ready", return_value=None),
+        patch("app.routers.clinical_ai_router.acquire_clinical_ai_slot", new=AsyncMock(return_value=None)),
+        patch("app.routers.clinical_ai_router.create_clinical_ai_job", new=AsyncMock(return_value=fake_record)),
+        patch("app.routers.clinical_ai_router.run_clinical_ai_job", side_effect=_noop_run),
+        patch("app.routers.clinical_ai_router.get_clinical_ai_job_for_physician", new=AsyncMock(return_value=fake_status)),
+        patch("app.routers.clinical_ai_router.cancel_clinical_ai_job", new=AsyncMock(return_value=fake_status.model_copy(update={"status": "cancelled"}))),
+    ):
+        res_post = client.post(
+            "/api/clinical-ai/jobs",
+            json={"paciente_id": "p1", "studies": [{"as_id": 10}]},
+        )
+        assert res_post.status_code == 202
+        assert res_post.json()["job_id"] == "job-123"
+
+        res_get = client.get("/api/clinical-ai/jobs/job-123")
+        assert res_get.status_code == 200
+        assert res_get.json()["status"] == "queued"
+
+        res_del = client.delete("/api/clinical-ai/jobs/job-123")
+        assert res_del.status_code == 200
+        assert res_del.json()["status"] == "cancelled"

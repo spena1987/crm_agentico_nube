@@ -5,15 +5,28 @@ from typing import Iterable, Set
 from fastapi import APIRouter, HTTPException, Request
 
 from app.auth import resolve_authenticated_physician
-from app.schemas.clinical_ai import ClinicalAnalysisRequest, ClinicalAnalysisResponse
+from app.schemas.clinical_ai import (
+    ClinicalAiJobCreateResponse,
+    ClinicalAiJobStatusResponse,
+    ClinicalAnalysisRequest,
+    ClinicalAnalysisResponse,
+)
 from app.services.clinical_ai_service import (
     ClinicalAiError,
     PdfInvalidError,
     PdfTooLargeError,
     QuotaExhaustedError,
+    acquire_clinical_ai_slot,
     analyze_studies,
+    cancel_clinical_ai_job,
+    create_clinical_ai_job,
+    ensure_clinical_ai_redis_ready,
+    get_clinical_ai_job_for_physician,
     is_clinical_ai_enabled,
     is_vertex_guardrail_blocked,
+    register_active_job_task,
+    release_clinical_ai_slot,
+    run_clinical_ai_job,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,10 +67,9 @@ async def _verify_studies_ownership(paciente_id: str, as_ids: Set[int]) -> None:
         ficha_id = (p_res.data[0].get("geclisa_ficha_id") if p_res.data else None)
 
         if ficha_id:
-            from app.services.geclisa_client import GeclisaClient
+            from app.services.geclisa_client import geclisa_client
 
-            geclisa = GeclisaClient()
-            archivos = await asyncio.to_thread(geclisa.listar_archivos_historia_clinica, int(ficha_id))
+            archivos = await asyncio.to_thread(geclisa_client.listar_archivos_historia_clinica, int(ficha_id))
             allowed_ids.update(_extract_as_ids_from_geclisa_list(archivos))
 
         est_res = await asyncio.to_thread(
@@ -136,3 +148,113 @@ async def analyze_clinical_studies(
         )
     except ClinicalAiError as err:
         raise HTTPException(status_code=502, detail=str(err))
+
+
+def _ensure_clinical_ai_preconditions() -> None:
+    if not is_clinical_ai_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="El asistente de IA clínica no está habilitado.",
+        )
+    if is_vertex_guardrail_blocked():
+        logger.error(
+            "[ClinicalAI] Bloqueado fail-closed: ENVIRONMENT=production sin GOOGLE_GENAI_USE_VERTEXAI=true."
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Configuración de proveedor IA no autorizada para entorno productivo.",
+        )
+
+
+def _resolve_clinical_ai_physician(request: Request):
+    return resolve_authenticated_physician(
+        request,
+        allowed_permissions=[
+            ("historias_clinicas", "editar"),
+            ("historias-clinicas", "editar"),
+            ("prescripciones", "firmar_emitir"),
+        ],
+    )
+
+
+async def _verify_consulta_patient_binding(paciente_id: str, consulta_id: str) -> None:
+    try:
+        from app.db import supabase
+
+        res = await asyncio.to_thread(
+            lambda: supabase.table("consultas_oftalmo")
+            .select("id, paciente_id")
+            .eq("id", consulta_id)
+            .limit(1)
+            .execute()
+        )
+        row = res.data[0] if res.data else None
+        if not row or str(row.get("paciente_id")) != str(paciente_id):
+            raise HTTPException(status_code=403, detail="La consulta no pertenece al paciente indicado.")
+    except HTTPException:
+        raise
+    except Exception as err:
+        logger.warning(f"[ClinicalAI] Error validando consulta_id={consulta_id}: {type(err).__name__}")
+        raise HTTPException(status_code=503, detail="No se pudo verificar la consulta indicada.")
+
+
+@router.post("/jobs", response_model=ClinicalAiJobCreateResponse, status_code=202)
+async def create_clinical_ai_analysis_job(
+    payload: ClinicalAnalysisRequest,
+    request: Request,
+) -> ClinicalAiJobCreateResponse:
+    _ensure_clinical_ai_preconditions()
+    ensure_clinical_ai_redis_ready()
+
+    physician = _resolve_clinical_ai_physician(request)
+    requested_as_ids = {s.as_id for s in payload.studies}
+    await _verify_studies_ownership(payload.paciente_id, requested_as_ids)
+    if payload.consulta_id:
+        await _verify_consulta_patient_binding(payload.paciente_id, payload.consulta_id)
+
+    await acquire_clinical_ai_slot()
+    try:
+        record = await create_clinical_ai_job(
+            owner_physician_id=physician.usuario_perfil_id,
+            paciente_id=payload.paciente_id,
+            consulta_id=payload.consulta_id,
+            total_studies=len(payload.studies),
+        )
+        task = asyncio.create_task(
+            run_clinical_ai_job(
+                record,
+                payload.studies,
+                consulta_notes=payload.consulta_notes,
+            )
+        )
+        register_active_job_task(record.job_id, task)
+    except Exception:
+        release_clinical_ai_slot()
+        raise
+
+    return ClinicalAiJobCreateResponse(
+        job_id=record.job_id,
+        status=record.status,
+        paciente_id=record.paciente_id,
+        consulta_id=record.consulta_id,
+    )
+
+
+@router.get("/jobs/{job_id}", response_model=ClinicalAiJobStatusResponse)
+async def get_clinical_ai_analysis_job(
+    job_id: str,
+    request: Request,
+) -> ClinicalAiJobStatusResponse:
+    _ensure_clinical_ai_preconditions()
+    physician = _resolve_clinical_ai_physician(request)
+    return await get_clinical_ai_job_for_physician(job_id, physician.usuario_perfil_id)
+
+
+@router.delete("/jobs/{job_id}", response_model=ClinicalAiJobStatusResponse)
+async def delete_clinical_ai_analysis_job(
+    job_id: str,
+    request: Request,
+) -> ClinicalAiJobStatusResponse:
+    _ensure_clinical_ai_preconditions()
+    physician = _resolve_clinical_ai_physician(request)
+    return await cancel_clinical_ai_job(job_id, physician.usuario_perfil_id)

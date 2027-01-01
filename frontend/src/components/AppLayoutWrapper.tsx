@@ -10,7 +10,9 @@ import { PermissionsProvider } from '@/context/PermissionsContext'
 import { ChatInboxProvider } from '@/context/ChatInboxContext'
 import { GlobalHceModalProvider } from '@/context/GlobalHceModalContext'
 import { AmbientVoiceProvider } from '@/context/AmbientVoiceContext'
+import { ClinicalAiProvider } from '@/context/ClinicalAiContext'
 import AmbientRecordingBar from '@/components/AmbientRecordingBar'
+import ClinicalAiFloatingBar from '@/components/ClinicalAiFloatingBar'
 import UrgentSurgeryGlobalBanner from '@/components/notifications/UrgentSurgeryGlobalBanner'
 import GlobalTopBar from '@/components/pendientes/GlobalTopBar'
 import ModalCrearPedidoMedico from '@/components/pendientes/ModalCrearPedidoMedico'
@@ -48,9 +50,11 @@ function AuthenticatedShell({
   const { resumen, refreshResumen } = usePendientesResumen(showTopBar)
 
   const ambientVoiceEnabled = process.env.NEXT_PUBLIC_CLINICAL_VOICE_AI_ENABLED === 'true'
+  const clinicalAiEnabled = process.env.NEXT_PUBLIC_CLINICAL_AI_ENABLED === 'true'
 
   return (
     <GlobalHceModalProvider>
+      <ClinicalAiProvider enabled={clinicalAiEnabled}>
       <AmbientVoiceProvider enabled={ambientVoiceEnabled}>
         <div className="flex flex-col h-[100dvh] w-full max-w-full overflow-hidden bg-[var(--background)] min-w-0">
         <UrgentSurgeryGlobalBanner />
@@ -98,8 +102,10 @@ function AuthenticatedShell({
           onDataChanged={() => void refreshResumen()}
         />
         {ambientVoiceEnabled && <AmbientRecordingBar />}
+        {clinicalAiEnabled && <ClinicalAiFloatingBar />}
         </div>
       </AmbientVoiceProvider>
+      </ClinicalAiProvider>
     </GlobalHceModalProvider>
   )
 }

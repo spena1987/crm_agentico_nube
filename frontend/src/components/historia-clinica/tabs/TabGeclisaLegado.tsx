@@ -72,11 +72,24 @@ interface TabGeclisaLegadoProps {
     dni?: string | null
     geclisa_ficha_id?: number | null
   }
+  consultaId?: string | null
+  initialSubTab?: TabTipo
   onApplyDraftToConsulta?: (draft: { evolution: string; conclusions: string }) => void
 }
 
-export default function TabGeclisaLegado({ paciente, onApplyDraftToConsulta }: TabGeclisaLegadoProps) {
-  const [activeTab, setActiveTab] = useState<TabTipo>('evoluciones')
+export default function TabGeclisaLegado({
+  paciente,
+  consultaId,
+  initialSubTab,
+  onApplyDraftToConsulta,
+}: TabGeclisaLegadoProps) {
+  const [activeTab, setActiveTab] = useState<TabTipo>(initialSubTab || 'evoluciones')
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setActiveTab(initialSubTab)
+    }
+  }, [initialSubTab])
   const [cargandoEvoluciones, setCargandoEvoluciones] = useState(false)
   const [cargandoIndicaciones, setCargandoIndicaciones] = useState(false)
   const [cargandoArchivos, setCargandoArchivos] = useState(false)
@@ -100,8 +113,23 @@ export default function TabGeclisaLegado({ paciente, onApplyDraftToConsulta }: T
   const queryId = paciente.geclisa_ficha_id || paciente.id || paciente.dni
 
   useEffect(() => {
-    cargarEvoluciones()
+    setDataHc(null)
+    setDataInd(null)
+    setDataArchivos(null)
+    setErrorHc('')
+    setErrorInd('')
+    setErrorArchivos('')
   }, [paciente.id, paciente.geclisa_ficha_id])
+
+  useEffect(() => {
+    if (activeTab === 'evoluciones' && !dataHc && !cargandoEvoluciones && !errorHc) {
+      void cargarEvoluciones()
+    } else if (activeTab === 'indicaciones' && !dataInd && !cargandoIndicaciones && !errorInd) {
+      void cargarIndicaciones()
+    } else if (activeTab === 'archivos' && !dataArchivos && !cargandoArchivos && !errorArchivos) {
+      void cargarArchivos()
+    }
+  }, [activeTab, paciente.id, paciente.geclisa_ficha_id, dataHc, dataInd, dataArchivos, cargandoEvoluciones, cargandoIndicaciones, cargandoArchivos, errorHc, errorInd, errorArchivos])
 
   useEffect(() => {
     if (!archivoVisor) {
@@ -387,6 +415,8 @@ export default function TabGeclisaLegado({ paciente, onApplyDraftToConsulta }: T
             <div className="space-y-3">
               <ClinicalAiStudyAssistant
                 pacienteId={paciente.id}
+                pacienteNombre={paciente.nombre}
+                consultaId={consultaId}
                 archivos={dataArchivos.archivos}
                 onApplyDraftToConsulta={onApplyDraftToConsulta}
               />

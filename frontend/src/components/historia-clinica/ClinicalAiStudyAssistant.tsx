@@ -21,6 +21,8 @@ export interface GeclisaStudyOption {
 
 interface ClinicalAiStudyAssistantProps {
   pacienteId: string
+  pacienteNombre?: string
+  consultaId?: string | null
   archivos: GeclisaStudyOption[]
   onApplyDraftToConsulta?: (draft: { evolution: string; conclusions: string }) => void
 }
@@ -92,11 +94,17 @@ function EyePanel({ label, findings }: { label: 'OD' | 'OI'; findings: EyeFindin
 
 export default function ClinicalAiStudyAssistant({
   pacienteId,
+  pacienteNombre,
+  consultaId,
   archivos,
   onApplyDraftToConsulta,
 }: ClinicalAiStudyAssistantProps) {
   const isEnabled = process.env.NEXT_PUBLIC_CLINICAL_AI_ENABLED === 'true'
-  const { status, data, error, analyze, cancel, reset } = useClinicalAiAnalysis()
+  const { status, progress, data, error, analyze, cancel } = useClinicalAiAnalysis(
+    pacienteId,
+    consultaId,
+    pacienteNombre
+  )
 
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [studyTypes, setStudyTypes] = useState<Record<number, StudyType>>({})
@@ -106,18 +114,26 @@ export default function ClinicalAiStudyAssistant({
   const [acknowledgedWarnings, setAcknowledgedWarnings] = useState(false)
 
   useEffect(() => {
-    reset()
     setSelectedIds([])
     setDraftEvolution('')
     setDraftConclusions('')
     setAcknowledgedWarnings(false)
-  }, [pacienteId, reset])
+  }, [pacienteId])
 
   useEffect(() => {
     if (data) {
       setDraftEvolution(data.draft_evolution || '')
       setDraftConclusions(data.draft_conclusions || '')
       setAcknowledgedWarnings(false)
+      const analyzedIds = Array.from(
+        new Set([
+          ...data.extracted_studies.map(s => s.as_id),
+          ...data.failed_studies.map(f => f.as_id),
+        ])
+      )
+      if (analyzedIds.length > 0) {
+        setSelectedIds(analyzedIds)
+      }
     }
   }, [data])
 
@@ -183,8 +199,13 @@ export default function ClinicalAiStudyAssistant({
               Asistente IA de Estudios Oftalmológicos (Beta)
             </h4>
             <p className="text-[10px] text-[#728a99]">
-              Seleccione hasta 4 PDFs (máx. 10 MB / 10 págs c/u). Toda sugerencia requiere validación médica.
+              Seleccione hasta 4 PDFs (máx. 50 MB / 50 págs c/u). Puede cerrar el modal mientras procesa.
             </p>
+            {status === 'loading' && progress?.message && (
+              <p className="text-[10px] font-semibold text-[#0e7c86] mt-0.5">
+                {progress.message}
+              </p>
+            )}
           </div>
         </div>
         {status === 'loading' && (
