@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { RecetaAnteojos, ConsultaOftalmo, PacienteData } from '../types'
 import { calcDiagnosticoReceta } from '../catalogos'
 import { Printer, Copy, Trash2, KeyRound, CheckCircle2, AlertTriangle, Send } from 'lucide-react'
@@ -15,6 +15,7 @@ import { apiFetch } from '@/lib/api'
 import { usePermissions } from '@/context/PermissionsContext'
 import HistorialPrescripcionesPaciente from '@/components/prescripciones/HistorialPrescripcionesPaciente'
 import SelectorPrestadorDelegado from '@/components/prescripciones/SelectorPrestadorDelegado'
+import ModalEmitiendoPrescripcion, { useEmisionModal } from '@/components/prescripciones/ModalEmitiendoPrescripcion'
 
 interface TabRecetasAnteojosProps {
   paciente: PacienteData
@@ -64,6 +65,8 @@ export default function TabRecetasAnteojos({
   const [guardando, setGuardando] = useState(false)
   const [idemKey, setIdemKey] = useState<string>(() => newIdempotencyKey())
   const [estadoMsg, setEstadoMsg] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null)
+  const emisionModal = useEmisionModal()
+  const inFlightRef = useRef(false)
 
   useEffect(() => {
     setTelefonoConfirmado(paciente?.telefono || '')
@@ -228,8 +231,11 @@ export default function TabRecetasAnteojos({
       onSolicitarLoginGeclisa?.()
       return
     }
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     setGuardando(true)
     setEstadoMsg(null)
+    emisionModal.startLoading()
     try {
       const payload: Record<string, any> = {
         tipo: 'receta_anteojos',
@@ -264,7 +270,6 @@ export default function TabRecetasAnteojos({
           type: 'warn',
           text: 'Geclisa guardó la indicación, pero QBI2 demoró en responder. Se reintentará automáticamente en segundo plano y se enviará el WhatsApp validado apenas firme (no se envió un PDF inválido al paciente).',
         })
-        return
       } else if (p.estado === 'emitida_fallback_local') {
         setEstadoMsg({
           type: 'warn',
@@ -284,17 +289,19 @@ export default function TabRecetasAnteojos({
         })
       }
 
-      try {
-        await prescripcionesApi.abrirPdf(p.id)
-      } catch {
-        // El usuario puede abrir el PDF desde el historial si el navegador bloqueó el popup
-      }
+      emisionModal.showFromPrescripcionResult(res, {
+        pdfId: p.estado !== 'error_emision' ? p.id : undefined,
+      })
     } catch (err: any) {
       if (err?.status === 401) {
-        onSolicitarLoginGeclisa?.()
+        emisionModal.close()
+        if (!puedeEmitirDelegado) onSolicitarLoginGeclisa?.()
+      } else {
+        emisionModal.showFromError(err)
       }
       setEstadoMsg({ type: 'err', text: err?.message || 'Error al emitir receta de anteojos.' })
     } finally {
+      inFlightRef.current = false
       setGuardando(false)
     }
   }
@@ -794,6 +801,8 @@ export default function TabRecetasAnteojos({
           </div>
         </div>
       )}
+
+      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
     </div>
   )
 }

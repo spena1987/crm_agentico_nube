@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { ConsultaOftalmo, EstudiosConfigEfectiva, HceConfigMap, PedidoEstudios, PacienteData } from '../types'
 import { PRESETS, ESTUDIOS, formatOjoLabel } from '../catalogos'
 import { Printer, Trash2, ClipboardList, Send, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react'
@@ -13,6 +13,7 @@ import {
   newIdempotencyKey,
 } from '@/lib/prescripcionesApi'
 import SelectorPrestadorDelegado from '@/components/prescripciones/SelectorPrestadorDelegado'
+import ModalEmitiendoPrescripcion, { useEmisionModal } from '@/components/prescripciones/ModalEmitiendoPrescripcion'
 
 interface TabPedidosEstudiosProps {
   paciente: PacienteData
@@ -84,6 +85,8 @@ export default function TabPedidosEstudios({
   const [prestadoresLista, setPrestadoresLista] = useState<Array<{ id: string; nombre_apellido: string }>>([])
   const [prestadorAsignadoId, setPrestadorAsignadoId] = useState('')
   const [borradorMsg, setBorradorMsg] = useState<string | null>(null)
+  const emisionModal = useEmisionModal()
+  const inFlightRef = useRef(false)
   const [fecha, setFecha] = useState(new Date().toISOString().slice(0, 10))
   const [diagnostico, setDiagnostico] = useState('')
   const [ojo, setOjo] = useState<'OD' | 'OI' | 'AO'>('AO')
@@ -240,7 +243,10 @@ export default function TabPedidosEstudios({
           alert('Seleccioná el prestador responsable y cargá su sesión B antes de emitir.')
           return
         }
+        if (inFlightRef.current) return
+        inFlightRef.current = true
         setBorradorMsg(null)
+        emisionModal.startLoading()
         try {
           const payload: Record<string, any> = {
             tipo: 'pedido_estudios',
@@ -262,17 +268,23 @@ export default function TabPedidosEstudios({
               ? 'Orden de estudios emitida y firmada electrónicamente en QBI2.'
               : `Orden de estudios emitida en contingencia local: ${p.fallback_motivo || 'sin validación QBI2'}.`
           )
+          emisionModal.showFromPrescripcionResult(emitRes, {
+            pdfId: p.estado !== 'error_emision' ? p.id : undefined,
+          })
           setEstudiosSeleccionados([])
           setObservaciones('')
           setActivePreset('')
           await onRefreshPedidos?.()
-          if (p.id) {
-            await prescripcionesApi.abrirPdf(p.id).catch(() => {})
-          }
           return
         } catch (err: any) {
-          alert(err?.message || 'Error al emitir la orden de estudios electrónicamente.')
+          if (err?.status === 401) {
+            emisionModal.close()
+          } else {
+            emisionModal.showFromError(err)
+          }
           return
+        } finally {
+          inFlightRef.current = false
         }
       }
       if (onAddPedidos) {
@@ -769,6 +781,8 @@ export default function TabPedidosEstudios({
           </div>
         )}
       </div>
+
+      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
     </div>
   )
 }

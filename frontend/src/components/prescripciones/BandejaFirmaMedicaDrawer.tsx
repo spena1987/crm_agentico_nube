@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -23,6 +23,7 @@ import {
   TipoPrescripcion,
 } from '@/lib/prescripcionesApi'
 import ModalSesionGeclisa from './ModalSesionGeclisa'
+import ModalEmitiendoPrescripcion, { useEmisionModal } from './ModalEmitiendoPrescripcion'
 
 interface BandejaFirmaMedicaDrawerProps {
   isOpen: boolean
@@ -75,6 +76,8 @@ export function BandejaFirmaMedicaContent({
 
   const [batchProgress, setBatchProgress] = useState<{ current: number; total: number } | null>(null)
   const [batchResults, setBatchResults] = useState<BatchItemResult[]>([])
+  const emisionModal = useEmisionModal()
+  const inFlightRef = useRef(false)
 
   const cargarDatos = useCallback(async () => {
     setLoading(true)
@@ -140,8 +143,11 @@ export function BandejaFirmaMedicaContent({
       return
     }
 
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     setSigningId(item.id)
     setError(null)
+    emisionModal.startLoading()
     try {
       const res = await prescripcionesApi.firmarBorrador(item.id, {
         expected_version: item.version,
@@ -149,6 +155,9 @@ export function BandejaFirmaMedicaContent({
         confirmado_reasignacion: Boolean(confirmedReassignIds[item.id]),
       })
       const emitted = res.prescripcion
+      emisionModal.showFromPrescripcionResult(res, {
+        pdfId: emitted.estado !== 'error_emision' ? emitted.id : undefined,
+      })
       setBatchResults((prev) => [
         {
           id: emitted.id,
@@ -174,12 +183,15 @@ export function BandejaFirmaMedicaContent({
       await cargarDatos()
     } catch (err: any) {
       if (err?.status === 401) {
+        emisionModal.close()
         setShowSesionModal(true)
         setError('Tu sesión Geclisa expiró o no está iniciada. Ingresá tus credenciales para firmar.')
       } else {
+        emisionModal.showFromError(err)
         setError(err?.message || 'Error al firmar el borrador.')
       }
     } finally {
+      inFlightRef.current = false
       setSigningId(null)
     }
   }
@@ -199,64 +211,100 @@ export function BandejaFirmaMedicaContent({
       setShowSesionModal(true)
       return
     }
+    if (inFlightRef.current) return
+    inFlightRef.current = true
 
     setError(null)
     setBatchResults([])
     setBatchProgress({ current: 0, total: selectedItems.length })
+    emisionModal.startLoading({ current: 1, total: selectedItems.length })
 
     const results: BatchItemResult[] = []
-    for (let idx = 0; idx < selectedItems.length; idx++) {
-      const item = selectedItems[idx]
-      setBatchProgress({ current: idx + 1, total: selectedItems.length })
-      try {
-        const res = await prescripcionesApi.firmarBorrador(item.id, {
-          expected_version: item.version,
-          enviar_whatsapp: enviarWhatsapp,
-          confirmado_reasignacion: Boolean(confirmedReassignIds[item.id]),
-        })
-        const emitted = res.prescripcion
-        results.push({
-          id: emitted.id,
-          titulo: emitted.titulo_documento || TIPO_LABELS[emitted.tipo],
-          paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
-          status:
-            emitted.estado === 'emitida_fallback_local'
-              ? 'emitida_fallback_local'
-              : 'emitida_electronica',
-          message:
-            emitted.estado === 'emitida_fallback_local'
-              ? 'Emitida en modo fallback local.'
-              : 'Emitida oficialmente en Geclisa.',
-          pdfAvailable: true,
-        })
-      } catch (err: any) {
-        if (err?.status === 401) {
+    let abortedBy401 = false
+    try {
+      for (let idx = 0; idx < selectedItems.length; idx++) {
+        const item = selectedItems[idx]
+        setBatchProgress({ current: idx + 1, total: selectedItems.length })
+        emisionModal.startLoading({ current: idx + 1, total: selectedItems.length })
+        try {
+          const res = await prescripcionesApi.firmarBorrador(item.id, {
+            expected_version: item.version,
+            enviar_whatsapp: enviarWhatsapp,
+            confirmado_reasignacion: Boolean(confirmedReassignIds[item.id]),
+          })
+          const emitted = res.prescripcion
+          results.push({
+            id: emitted.id,
+            titulo: emitted.titulo_documento || TIPO_LABELS[emitted.tipo],
+            paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
+            status:
+              emitted.estado === 'emitida_fallback_local'
+                ? 'emitida_fallback_local'
+                : 'emitida_electronica',
+            message:
+              emitted.estado === 'emitida_fallback_local'
+                ? 'Emitida en modo fallback local.'
+                : 'Emitida oficialmente en Geclisa.',
+            pdfAvailable: true,
+          })
+        } catch (err: any) {
+          if (err?.status === 401) {
+            abortedBy401 = true
+            results.push({
+              id: item.id,
+              titulo: item.titulo_documento || TIPO_LABELS[item.tipo],
+              paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
+              status: 'error',
+              message: 'Sesión Geclisa expirada. Reintentá tras iniciar sesión.',
+              pdfAvailable: false,
+            })
+            emisionModal.close()
+            setShowSesionModal(true)
+            break
+          }
           results.push({
             id: item.id,
             titulo: item.titulo_documento || TIPO_LABELS[item.tipo],
             paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
             status: 'error',
-            message: 'Sesión Geclisa expirada. Reintentá tras iniciar sesión.',
+            message: err?.message || 'Error al emitir.',
             pdfAvailable: false,
           })
-          setShowSesionModal(true)
-          break
         }
-        results.push({
-          id: item.id,
-          titulo: item.titulo_documento || TIPO_LABELS[item.tipo],
-          paciente: item.pacientes?.nombre || item.pacientes?.nombre_completo || 'Paciente',
-          status: 'error',
-          message: err?.message || 'Error al emitir.',
-          pdfAvailable: false,
-        })
       }
-    }
 
-    setBatchResults(results)
-    setBatchProgress(null)
-    setSelectedIds({})
-    await cargarDatos()
+      setBatchResults(results)
+      setBatchProgress(null)
+      setSelectedIds({})
+      await cargarDatos()
+
+      if (!abortedBy401) {
+        const okCount = results.filter((r) => r.status === 'emitida_electronica').length
+        const fbCount = results.filter((r) => r.status === 'emitida_fallback_local').length
+        const errCount = results.filter((r) => r.status === 'error').length
+        if (errCount === results.length && errCount > 0) {
+          emisionModal.showResult({
+            variant: 'error',
+            title: 'No se pudo firmar el lote',
+            message: `Fallaron los ${errCount} pedido(s). Revisá el detalle en la bandeja.`,
+          })
+        } else if (fbCount > 0 || errCount > 0) {
+          emisionModal.showResult({
+            variant: 'warning',
+            title: 'Lote procesado con observaciones',
+            message: `${okCount} emitida(s) electrónicamente, ${fbCount} en respaldo local y ${errCount} con error. Revisá el detalle en la bandeja.`,
+          })
+        } else {
+          emisionModal.showResult({
+            variant: 'success',
+            title: 'Lote emitido correctamente',
+            message: `Se emitieron ${okCount} pedido(s) electrónico(s) correctamente.`,
+          })
+        }
+      }
+    } finally {
+      inFlightRef.current = false
+    }
   }
 
   if (!isOpen) return null
@@ -636,6 +684,8 @@ export function BandejaFirmaMedicaContent({
         sesionEstado={sesionEstado}
         onSesionActualizada={(nuevo) => setSesionEstado(nuevo)}
       />
+
+      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
     </>
   )
 }

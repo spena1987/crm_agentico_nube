@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -26,6 +26,7 @@ import {
 } from '@/lib/prescripcionesApi'
 import { usePermissions } from '@/context/PermissionsContext'
 import SelectorPrestadorDelegado from './SelectorPrestadorDelegado'
+import ModalEmitiendoPrescripcion, { useEmisionModal } from './ModalEmitiendoPrescripcion'
 
 const DEFAULT_FRECUENCIAS: FrecuenciaMedicacionItem[] = [
   { id: 1, value: '1c/8 hs' },
@@ -76,6 +77,8 @@ export default function CompositorRecetaElectronica({
   const [prestadorDelegSeleccionado, setPrestadorDelegSeleccionado] = useState<PrestadorDelegacionEstadoItem | null>(null)
   const selectedPrestadorId = prestadorDelegSeleccionado?.prestador_id || ''
   const [duplicadoPendienteMsg, setDuplicadoPendienteMsg] = useState<string | null>(null)
+  const emisionModal = useEmisionModal()
+  const inFlightRef = useRef(false)
 
   const [habilitacion, setHabilitacion] = useState<HabilitacionResponse | null>(null)
   const [selectedPlanIdx, setSelectedPlanIdx] = useState<number>(0)
@@ -193,10 +196,13 @@ export default function CompositorRecetaElectronica({
       return
     }
 
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     setEmitiendo(true)
     setErrorMsg(null)
     setBannerFallback(null)
     setDuplicadoPendienteMsg(null)
+    emisionModal.startLoading()
     try {
       const payload: Record<string, any> = {
         tipo: 'receta',
@@ -233,25 +239,34 @@ export default function CompositorRecetaElectronica({
             'Emitida como registro interno SIN validez electrónica.') + extra
         )
       }
+      emisionModal.showFromPrescripcionResult(res, {
+        pdfId:
+          res.prescripcion.estado !== 'error_emision' ? res.prescripcion.id : undefined,
+      })
       setItems([])
       setForzarMedicacionActiva(false)
       setIdemKey(newIdempotencyKey())
       onEmitida(res)
     } catch (err: any) {
       if (err?.status === 401) {
+        emisionModal.close()
         onSolicitarLoginGeclisa()
-      }
-      if (err?.status === 409 && String(err?.message || '').includes('DUPLICADO_RECIENTE')) {
+        setErrorMsg(err?.message || 'Error al emitir receta electrónica.')
+        setIdemKey(newIdempotencyKey())
+      } else if (err?.status === 409 && String(err?.message || '').includes('DUPLICADO_RECIENTE')) {
+        emisionModal.close()
         setDuplicadoPendienteMsg(
           'Ya existe una receta idéntica para este paciente y médico en los últimos 2 minutos. Confirmá si querés reemitir.'
         )
       } else {
+        emisionModal.showFromError(err)
         setErrorMsg(err?.message || 'Error al emitir receta electrónica.')
         if (err?.status && err.status !== 504) {
           setIdemKey(newIdempotencyKey())
         }
       }
     } finally {
+      inFlightRef.current = false
       setEmitiendo(false)
     }
   }
@@ -575,6 +590,8 @@ export default function CompositorRecetaElectronica({
           </button>
         </div>
       </div>
+
+      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
     </div>
   )
 }

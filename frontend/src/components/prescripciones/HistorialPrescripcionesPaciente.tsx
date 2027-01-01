@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import {
   AlertTriangle,
   Ban,
@@ -15,6 +15,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { prescripcionesApi, PrescripcionElectronica, TipoPrescripcion } from '@/lib/prescripcionesApi'
+import ModalEmitiendoPrescripcion, { useEmisionModal } from './ModalEmitiendoPrescripcion'
 
 interface HistorialPrescripcionesPacienteProps {
   prescripciones: PrescripcionElectronica[]
@@ -52,6 +53,8 @@ export default function HistorialPrescripcionesPaciente({
   const [busyId, setBusyId] = useState<string | null>(null)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [msg, setMsg] = useState<string | null>(null)
+  const emisionModal = useEmisionModal()
+  const inFlightRef = useRef(false)
 
   const handleCopyLink = async (p: PrescripcionElectronica) => {
     const url = p.link_electronico || ''
@@ -129,19 +132,32 @@ export default function HistorialPrescripcionesPaciente({
   }
 
   const handleReintentar = async (p: PrescripcionElectronica) => {
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     setBusyId(p.id)
     setMsg(null)
+    emisionModal.startLoading()
     try {
-      await prescripcionesApi.firmarBorrador(p.id, {
+      const res = await prescripcionesApi.firmarBorrador(p.id, {
         expected_version: p.version,
         enviar_whatsapp: true,
+      })
+      emisionModal.showFromPrescripcionResult(res, {
+        pdfId:
+          res.prescripcion.estado !== 'error_emision' ? res.prescripcion.id : undefined,
       })
       setMsg('Reintento / conciliación completada.')
       onUpdated()
     } catch (err: any) {
-      if (err?.status === 401) onSolicitarLoginGeclisa()
+      if (err?.status === 401) {
+        emisionModal.close()
+        onSolicitarLoginGeclisa()
+      } else {
+        emisionModal.showFromError(err)
+      }
       setMsg(err?.message || 'Error al reintentar.')
     } finally {
+      inFlightRef.current = false
       setBusyId(null)
     }
   }
@@ -351,6 +367,8 @@ export default function HistorialPrescripcionesPaciente({
           ))}
         </div>
       )}
+
+      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
     </div>
   )
 }

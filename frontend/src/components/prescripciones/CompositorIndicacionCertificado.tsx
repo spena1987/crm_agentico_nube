@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, FileCheck2, KeyRound, Send, Copy, BookmarkPlus } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
 import {
@@ -13,6 +13,7 @@ import {
 } from '@/lib/prescripcionesApi'
 import { usePermissions } from '@/context/PermissionsContext'
 import SelectorPrestadorDelegado from './SelectorPrestadorDelegado'
+import ModalEmitiendoPrescripcion, { useEmisionModal } from './ModalEmitiendoPrescripcion'
 
 interface CompositorIndicacionCertificadoProps {
   pacienteId: string
@@ -57,6 +58,8 @@ export default function CompositorIndicacionCertificado({
   const [guardandoPlantilla, setGuardandoPlantilla] = useState(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [avisoFallback, setAvisoFallback] = useState<string | null>(null)
+  const emisionModal = useEmisionModal()
+  const inFlightRef = useRef(false)
 
   useEffect(() => {
     setTelefonoConfirmado(pacienteTelefono || '')
@@ -115,9 +118,12 @@ export default function CompositorIndicacionCertificado({
       return
     }
 
+    if (inFlightRef.current) return
+    inFlightRef.current = true
     setEmitiendo(true)
     setErrorMsg(null)
     setAvisoFallback(null)
+    emisionModal.startLoading()
     const plan = habilitacion?.planes?.[0]
     try {
       const payload: Record<string, any> = {
@@ -146,17 +152,25 @@ export default function CompositorIndicacionCertificado({
             'Emitida como registro local en Geclisa SIN validez electrónica.'
         )
       }
+      emisionModal.showFromPrescripcionResult(res, {
+        pdfId:
+          res.prescripcion.estado !== 'error_emision' ? res.prescripcion.id : undefined,
+      })
       setIdemKey(newIdempotencyKey())
       onEmitida(res)
     } catch (err: any) {
       if (err?.status === 401) {
-        onSolicitarLoginGeclisa()
+        emisionModal.close()
+        if (!puedeEmitirDelegado) onSolicitarLoginGeclisa()
+      } else {
+        emisionModal.showFromError(err)
       }
       setErrorMsg(err?.message || 'Error al emitir en Geclisa.')
       if (err?.status && err.status !== 504) {
         setIdemKey(newIdempotencyKey())
       }
     } finally {
+      inFlightRef.current = false
       setEmitiendo(false)
     }
   }
@@ -364,6 +378,8 @@ export default function CompositorIndicacionCertificado({
           {emitiendo ? 'Emitiendo...' : tipo === 'certificado' ? 'Emitir Certificado' : 'Emitir Indicación'}
         </button>
       </div>
+
+      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
     </div>
   )
 }
