@@ -6,10 +6,16 @@ import { AlertTriangle, CheckCircle2, FileText, Loader2, X, XCircle } from 'luci
 import { prescripcionesApi, PrescripcionElectronica } from '@/lib/prescripcionesApi'
 
 export type EmisionModalVariant = 'success' | 'warning' | 'error'
+export type EmisionModalOperation = 'emision' | 'anulacion'
 
 export type EmisionModalState =
   | { phase: 'idle' }
-  | { phase: 'loading'; progress?: { current: number; total: number } }
+  | { phase: 'confirm_anulacion'; docLabel: string; docSummary?: string }
+  | {
+      phase: 'loading'
+      operation?: EmisionModalOperation
+      progress?: { current: number; total: number }
+    }
   | {
       phase: 'result'
       variant: EmisionModalVariant
@@ -25,12 +31,34 @@ export interface EmisionResultInput {
   pdfId?: string
 }
 
+export interface AnulacionTarget {
+  id: string
+  version: number
+  docLabel: string
+  docSummary?: string
+  notificarWhatsapp?: boolean
+  esDelegadaCaminoB?: boolean
+}
+
+export interface AnulacionCallbacks {
+  onUpdated?: () => Promise<void> | void
+  onUnauthorized?: () => void
+}
+
 export function useEmisionModal() {
   const [state, setState] = useState<EmisionModalState>({ phase: 'idle' })
+  const anulacionTargetRef = useRef<{
+    target: AnulacionTarget
+    callbacks: AnulacionCallbacks
+  } | null>(null)
+  const anulacionInFlightRef = useRef(false)
 
-  const startLoading = useCallback((progress?: { current: number; total: number }) => {
-    setState({ phase: 'loading', progress })
-  }, [])
+  const startLoading = useCallback(
+    (progress?: { current: number; total: number }, operation: EmisionModalOperation = 'emision') => {
+      setState({ phase: 'loading', operation, progress })
+    },
+    []
+  )
 
   const showResult = useCallback((res: EmisionResultInput) => {
     setState({
@@ -106,41 +134,191 @@ export function useEmisionModal() {
     []
   )
 
-  const showFromError = useCallback((err: any) => {
-    const msg = String(err?.message || '')
-    const isTimeout =
-      err?.status === 504 ||
-      /timeout|tiempo de espera|aborted|abort/i.test(msg)
+  const showFromAnulacionResult = useCallback(
+    (res: { prescripcion: PrescripcionElectronica; whatsapp_anulacion?: any }) => {
+      const p = res.prescripcion
+      const qbi2Failed = p.estado_anulacion_externa === 'fallida'
+      const waFailed = Boolean(res.whatsapp_anulacion && res.whatsapp_anulacion.success === false)
 
-    if (isTimeout) {
+      if (qbi2Failed || waFailed) {
+        const warnings: string[] = []
+        if (qbi2Failed) {
+          warnings.push(
+            `Anulada en Geclisa, pero no se pudo confirmar la baja en el validador externo (QBI2). El documento podría seguir activo en farmacias hasta regularizarse.${
+              p.anulacion_externa_error ? ` Detalle: ${p.anulacion_externa_error}` : ''
+            }`
+          )
+        }
+        if (waFailed) {
+          warnings.push(
+            `Falló el aviso de anulación por WhatsApp. Contactá telefónicamente al paciente para informar que el documento ya no es válido.${
+              res.whatsapp_anulacion?.error ? ` Detalle: ${res.whatsapp_anulacion.error}` : ''
+            }`
+          )
+        }
+        setState({
+          phase: 'result',
+          variant: 'warning',
+          title: qbi2Failed
+            ? 'Anulado en CRM, pendiente en emisor externo'
+            : 'Anulación completada sin aviso por WhatsApp',
+          message: warnings.join(' '),
+        })
+        return
+      }
+
+      const waOk = Boolean(res.whatsapp_anulacion && res.whatsapp_anulacion.success)
+      setState({
+        phase: 'result',
+        variant: 'success',
+        title: 'Anulación completada',
+        message: waOk
+          ? 'El pedido fue anulado correctamente y se envió el aviso al paciente por WhatsApp.'
+          : 'El pedido fue anulado correctamente.',
+      })
+    },
+    []
+  )
+
+  const showFromError = useCallback(
+    (err: any, operation: EmisionModalOperation = 'emision') => {
+      const msg = String(err?.message || '')
+      const isTimeout =
+        err?.status === 504 || /timeout|tiempo de espera|aborted|abort/i.test(msg)
+
+      if (operation === 'anulacion') {
+        if (isTimeout) {
+          setState({
+            phase: 'result',
+            variant: 'warning',
+            title: 'La solicitud demoró demasiado',
+            message:
+              'No recibimos confirmación a tiempo. La anulación podría haberse procesado igualmente. Verificá el estado en el listado antes de volver a intentarlo.',
+          })
+          return
+        }
+        if (err?.status === 409) {
+          setState({
+            phase: 'result',
+            variant: 'error',
+            title: 'No se pudo anular el documento',
+            message:
+              msg ||
+              'Este documento ya estaba anulado o su estado actual no permite anularlo. Se actualizó el listado.',
+          })
+          return
+        }
+        setState({
+          phase: 'result',
+          variant: 'error',
+          title: 'Error al anular el documento',
+          message: msg || 'No se pudo completar la anulación.',
+        })
+        return
+      }
+
+      if (isTimeout) {
+        setState({
+          phase: 'result',
+          variant: 'error',
+          title: 'Tiempo de espera agotado',
+          message:
+            'No se recibió respuesta a tiempo. Verificá si el pedido ya figura en el historial antes de volver a emitir.',
+        })
+        return
+      }
+
       setState({
         phase: 'result',
         variant: 'error',
-        title: 'Tiempo de espera agotado',
-        message:
-          'No se recibió respuesta a tiempo. Verificá si el pedido ya figura en el historial antes de volver a emitir.',
+        title: 'No se pudo completar la emisión',
+        message: msg || 'Ocurrió un error al emitir el pedido médico.',
       })
-      return
-    }
-
-    setState({
-      phase: 'result',
-      variant: 'error',
-      title: 'No se pudo completar la emisión',
-      message: msg || 'Ocurrió un error al emitir el pedido médico.',
-    })
-  }, [])
+    },
+    []
+  )
 
   const close = useCallback(() => {
+    anulacionTargetRef.current = null
     setState({ phase: 'idle' })
   }, [])
+
+  const iniciarAnulacion = useCallback(
+    (target: AnulacionTarget, callbacks: AnulacionCallbacks = {}) => {
+      if (anulacionInFlightRef.current) return
+      anulacionTargetRef.current = { target, callbacks }
+      setState({
+        phase: 'confirm_anulacion',
+        docLabel: target.docLabel,
+        docSummary: target.docSummary,
+      })
+    },
+    []
+  )
+
+  const confirmarAnulacion = useCallback(
+    async (rawMotivo: string) => {
+      const ctx = anulacionTargetRef.current
+      if (!ctx || anulacionInFlightRef.current) return
+      const motivo = rawMotivo.trim()
+      if (motivo.length < 3) return
+
+      anulacionInFlightRef.current = true
+      setState({ phase: 'loading', operation: 'anulacion' })
+
+      try {
+        const res = await prescripcionesApi.anular(ctx.target.id, {
+          expected_version: ctx.target.version,
+          motivo,
+          notificar_whatsapp: ctx.target.notificarWhatsapp ?? true,
+        })
+        await ctx.callbacks.onUpdated?.()
+        showFromAnulacionResult(res)
+      } catch (err: any) {
+        if (err?.status === 401) {
+          if (ctx.target.esDelegadaCaminoB) {
+            await ctx.callbacks.onUpdated?.()
+            setState({
+              phase: 'result',
+              variant: 'warning',
+              title: 'Sesión del médico vencida',
+              message:
+                'Venció la sesión Geclisa (Camino B) del médico asignado. La anulación quedó en estado pendiente (envío de WhatsApp bloqueado). Cargá la sesión B del médico y volvé a anular.',
+            })
+          } else if (ctx.callbacks.onUnauthorized) {
+            close()
+            ctx.callbacks.onUnauthorized()
+          } else {
+            setState({
+              phase: 'result',
+              variant: 'error',
+              title: 'Sesión Geclisa vencida',
+              message:
+                'Tu sesión Geclisa expiró o no está activa. Iniciá sesión nuevamente para anular el pedido.',
+            })
+          }
+        } else {
+          if (err?.status === 409 || err?.status === 504) {
+            await ctx.callbacks.onUpdated?.()
+          }
+          showFromError(err, 'anulacion')
+        }
+      } finally {
+        anulacionInFlightRef.current = false
+      }
+    },
+    [close, showFromAnulacionResult, showFromError]
+  )
 
   return {
     state,
     startLoading,
     showResult,
     showFromPrescripcionResult,
+    showFromAnulacionResult,
     showFromError,
+    iniciarAnulacion,
+    confirmarAnulacion,
     close,
   }
 }
@@ -148,6 +326,7 @@ export function useEmisionModal() {
 interface ModalEmitiendoPrescripcionProps {
   state: EmisionModalState
   onClose: () => void
+  onConfirmAnulacion?: (motivo: string) => void
 }
 
 const DELAY_NOTICE_SECONDS = 15
@@ -156,9 +335,13 @@ const CLEAN_SUCCESS_AUTOCLOSE_MS = 1800
 export default function ModalEmitiendoPrescripcion({
   state,
   onClose,
+  onConfirmAnulacion,
 }: ModalEmitiendoPrescripcionProps) {
   const [elapsedSec, setElapsedSec] = useState(0)
+  const [motivo, setMotivo] = useState('')
+  const [touched, setTouched] = useState(false)
   const closedOnceRef = useRef(false)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
   const safeClose = useCallback(() => {
     if (closedOnceRef.current) return
@@ -169,6 +352,14 @@ export default function ModalEmitiendoPrescripcion({
   useEffect(() => {
     if (state.phase !== 'idle') {
       closedOnceRef.current = false
+    }
+    if (state.phase === 'confirm_anulacion') {
+      setMotivo('')
+      setTouched(false)
+      const t = window.setTimeout(() => {
+        textareaRef.current?.focus()
+      }, 30)
+      return () => window.clearTimeout(t)
     }
   }, [state.phase])
 
@@ -197,14 +388,14 @@ export default function ModalEmitiendoPrescripcion({
     return () => window.clearTimeout(t)
   }, [state, safeClose])
 
-  // Interceptar Escape: bloqueado durante loading, permitido en result
+  // Interceptar Escape: bloqueado durante loading, permitido en confirm_anulacion y result
   useEffect(() => {
     if (state.phase === 'idle') return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        if (state.phase === 'result') {
+        if (state.phase === 'result' || state.phase === 'confirm_anulacion') {
           safeClose()
         }
       }
@@ -216,14 +407,17 @@ export default function ModalEmitiendoPrescripcion({
   if (state.phase === 'idle' || typeof document === 'undefined') return null
 
   const isLoading = state.phase === 'loading'
+  const isAnulacionLoading = isLoading && state.operation === 'anulacion'
   const showDelayNotice = isLoading && elapsedSec >= DELAY_NOTICE_SECONDS
+  const motivoValido = motivo.trim().length >= 3
+  const showMinError = touched && !motivoValido
 
   return createPortal(
     <div
       className="fixed inset-0 z-[65] flex items-center justify-center bg-slate-900/55 p-4 backdrop-blur-[2px]"
       onClick={(e) => {
         e.stopPropagation()
-        if (state.phase === 'result') {
+        if (state.phase === 'result' || state.phase === 'confirm_anulacion') {
           safeClose()
         }
       }}
@@ -237,14 +431,113 @@ export default function ModalEmitiendoPrescripcion({
         className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {isLoading ? (
+        {state.phase === 'confirm_anulacion' ? (
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-50 text-red-600">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div className="space-y-1">
+                  <h3 id="modal-emision-title" className="text-sm font-bold text-slate-900">
+                    Anular {state.docLabel}
+                  </h3>
+                  <p id="modal-emision-desc" className="text-xs text-red-700 font-medium">
+                    Esta acción es irreversible. El documento quedará anulado y no podrá reutilizarse.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={safeClose}
+                aria-label="Cerrar"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {state.docSummary && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                {state.docSummary}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="modal-anulacion-motivo"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Motivo de la anulación *
+              </label>
+              <textarea
+                ref={textareaRef}
+                id="modal-anulacion-motivo"
+                rows={3}
+                value={motivo}
+                onChange={(e) => setMotivo(e.target.value)}
+                onBlur={() => setTouched(true)}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && motivoValido) {
+                    e.preventDefault()
+                    onConfirmAnulacion?.(motivo.trim())
+                  }
+                }}
+                aria-required="true"
+                aria-invalid={showMinError}
+                aria-describedby="modal-anulacion-help"
+                placeholder="Ej.: Error en la indicación, documento duplicado, cambio solicitado por el paciente..."
+                className={`w-full rounded-xl border px-3 py-2 text-xs leading-relaxed focus:outline-none ${
+                  showMinError
+                    ? 'border-red-300 bg-red-50/40 focus:border-red-500'
+                    : 'border-slate-200 focus:border-red-400'
+                }`}
+              />
+              <p
+                id="modal-anulacion-help"
+                className={`text-[11px] ${showMinError ? 'text-red-600 font-medium' : 'text-slate-500'}`}
+              >
+                {showMinError
+                  ? 'Ingresá al menos 3 caracteres para describir el motivo.'
+                  : 'Mínimo 3 caracteres. Ctrl+Enter para confirmar.'}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={safeClose}
+                className="rounded-xl border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Volver
+              </button>
+              <button
+                type="button"
+                disabled={!motivoValido}
+                onClick={() => {
+                  setTouched(true)
+                  if (motivoValido) {
+                    onConfirmAnulacion?.(motivo.trim())
+                  }
+                }}
+                className="rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                Confirmar anulación
+              </button>
+            </div>
+          </div>
+        ) : isLoading ? (
           <div className="flex flex-col items-center text-center space-y-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-teal-600">
+            <div
+              className={`flex h-12 w-12 items-center justify-center rounded-2xl ${
+                isAnulacionLoading ? 'bg-red-50 text-red-600' : 'bg-teal-50 text-teal-600'
+              }`}
+            >
               <Loader2 className="h-6 w-6 animate-spin" />
             </div>
             <div className="space-y-1">
               <h3 id="modal-emision-title" className="text-base font-bold text-slate-900">
-                Emitiendo pedido médico...
+                {isAnulacionLoading ? 'Anulando pedido médico...' : 'Emitiendo pedido médico...'}
               </h3>
               <p
                 id="modal-emision-desc"
@@ -253,6 +546,8 @@ export default function ModalEmitiendoPrescripcion({
               >
                 {state.progress
                   ? `Firmando ${state.progress.current} de ${state.progress.total}...`
+                  : isAnulacionLoading
+                  ? 'Procesando anulación en Geclisa / QBI2...'
                   : 'Validando y registrando el pedido electrónico...'}
               </p>
             </div>

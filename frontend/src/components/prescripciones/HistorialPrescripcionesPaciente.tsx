@@ -106,29 +106,30 @@ export default function HistorialPrescripcionesPaciente({
     }
   }
 
-  const handleAnular = async (p: PrescripcionElectronica) => {
-    const motivo = window.prompt('Motivo de anulación en Geclisa (obligatorio):')
-    if (!motivo || !motivo.trim()) return
-    setBusyId(p.id)
-    setMsg(null)
-    try {
-      const res = await prescripcionesApi.anular(p.id, {
-        expected_version: p.version,
-        motivo: motivo.trim(),
-        notificar_whatsapp: true,
-      })
-      if (res.whatsapp_anulacion && res.whatsapp_anulacion.success === false) {
-        setMsg(`Anulada en Geclisa, pero falló el aviso WhatsApp: ${res.whatsapp_anulacion.error}`)
-      } else {
-        setMsg('Prescripción anulada correctamente en Geclisa.')
+  const handleAnular = (p: PrescripcionElectronica) => {
+    const label = TIPO_LABEL[p.tipo] || 'pedido médico'
+    const fechaTxt = p.created_at ? new Date(p.created_at).toLocaleDateString('es-AR') : ''
+    const firstMed = p.detalle_medicamentos_json?.[0]?.generico
+    const snippet = firstMed || (p.texto_indicacion || '').slice(0, 60)
+    const summaryParts = [
+      p.titulo_documento || label,
+      fechaTxt,
+      snippet,
+    ].filter(Boolean)
+    emisionModal.iniciarAnulacion(
+      {
+        id: p.id,
+        version: p.version,
+        docLabel: label.toLowerCase(),
+        docSummary: summaryParts.join(' • '),
+        notificarWhatsapp: true,
+        esDelegadaCaminoB: Boolean(p.es_delegada && p.modo_emision === 'delegada_sesion_redis'),
+      },
+      {
+        onUpdated,
+        onUnauthorized: onSolicitarLoginGeclisa,
       }
-      onUpdated()
-    } catch (err: any) {
-      if (err?.status === 401) onSolicitarLoginGeclisa()
-      setMsg(err?.message || 'Error al anular prescripción.')
-    } finally {
-      setBusyId(null)
-    }
+    )
   }
 
   const handleReintentar = async (p: PrescripcionElectronica) => {
@@ -368,7 +369,11 @@ export default function HistorialPrescripcionesPaciente({
         </div>
       )}
 
-      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
+      <ModalEmitiendoPrescripcion
+        state={emisionModal.state}
+        onClose={emisionModal.close}
+        onConfirmAnulacion={emisionModal.confirmarAnulacion}
+      />
     </div>
   )
 }

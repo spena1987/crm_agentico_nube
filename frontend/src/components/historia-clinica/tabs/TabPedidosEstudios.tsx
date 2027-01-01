@@ -720,18 +720,26 @@ export default function TabPedidosEstudios({
                           type="button"
                           onClick={async () => {
                             if (prescId) {
-                              const motivo = window.prompt('Motivo de anulación de la orden electrónica en Geclisa/QBI2:', '')
-                              if (!motivo || !motivo.trim()) return
-                              try {
-                                await prescripcionesApi.anular(prescId, {
-                                  expected_version: presc?.version ?? 1,
-                                  motivo: motivo.trim(),
-                                  notificar_whatsapp: waStatus === 'enviado',
-                                })
-                                await onRefreshPedidos?.()
-                              } catch (err: any) {
-                                alert(err?.message || 'No se pudo anular la orden electrónica.')
-                              }
+                              const nombres = items
+                                .map((it) => it.estudio_nombre || (it.estudios || it.items)?.join(' · ') || it.titulo)
+                                .filter(Boolean)
+                                .join(' · ')
+                              const fechaTxt = items[0]?.fecha ? String(items[0].fecha).slice(0, 10) : ''
+                              emisionModal.iniciarAnulacion(
+                                {
+                                  id: prescId,
+                                  version: presc?.version ?? 1,
+                                  docLabel: 'orden de estudios',
+                                  docSummary: [fechaTxt, nombres].filter(Boolean).join(' • '),
+                                  notificarWhatsapp: waStatus === 'enviado',
+                                  esDelegadaCaminoB: Boolean(
+                                    presc?.es_delegada && presc?.modo_emision === 'delegada_sesion_redis'
+                                  ),
+                                },
+                                {
+                                  onUpdated: onRefreshPedidos,
+                                }
+                              )
                             } else if (confirm(`¿Eliminar este lote de ${items.length} orden(es)?`)) {
                               await onDeletePedido(loteId)
                             }
@@ -782,7 +790,11 @@ export default function TabPedidosEstudios({
         )}
       </div>
 
-      <ModalEmitiendoPrescripcion state={emisionModal.state} onClose={emisionModal.close} />
+      <ModalEmitiendoPrescripcion
+        state={emisionModal.state}
+        onClose={emisionModal.close}
+        onConfirmAnulacion={emisionModal.confirmarAnulacion}
+      />
     </div>
   )
 }
