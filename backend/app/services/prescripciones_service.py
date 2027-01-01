@@ -730,16 +730,21 @@ _DEFAULT_OPHTHALMIC_ALLOWLIST = {
 
 
 def _get_delegated_drug_allowlist() -> set:
+    """
+    Si GECLISA_DELEGATED_DRUG_ALLOWLIST está configurada (CSV), aplica esa allowlist.
+    Si no está configurada, no bloquea drogas por defecto (se apoya en RBAC + opt-in + auditoría).
+    """
     raw = (os.getenv("GECLISA_DELEGATED_DRUG_ALLOWLIST") or "").strip()
     if raw:
         return {_norm_text(x) for x in raw.split(",") if _norm_text(x)}
-    return set(_DEFAULT_OPHTHALMIC_ALLOWLIST)
+    return set()
 
 
 def _validar_exclusion_delegada(detalle_medicamentos: List[Dict[str, Any]]) -> None:
     """
-    Validación fail-closed para recetas delegadas: solo permite monodrogas
-    contenidas en la allowlist oftálmica configurada.
+    Validación opcional de drogas para recetas delegadas.
+    En ausencia de GECLISA_DELEGATED_DRUG_ALLOWLIST no bloquea monodrogas;
+    mantiene únicamente la verificación de nombre genérico obligatorio.
     """
     allowlist = _get_delegated_drug_allowlist()
     for item in detalle_medicamentos or []:
@@ -749,12 +754,14 @@ def _validar_exclusion_delegada(detalle_medicamentos: List[Dict[str, Any]]) -> N
                 status_code=422,
                 detail="No se puede emitir de forma delegada un medicamento sin nombre genérico identificado.",
             )
+        if not allowlist:
+            continue
         # Permitir si el genérico completo o cada componente separado por '+' está en allowlist
         partes = [_norm_text(p) for p in generico.split("+") if _norm_text(p)]
         if generico not in allowlist and not (partes and all(p in allowlist for p in partes)):
             raise HTTPException(
                 status_code=422,
-                detail=f"El medicamento '{item.get('generico')}' no está habilitado para emisión delegada (política fail-closed). Derivalo a firma directa del médico.",
+                detail=f"El medicamento '{item.get('generico')}' no está habilitado para emisión delegada según GECLISA_DELEGATED_DRUG_ALLOWLIST. Derivalo a firma directa del médico.",
             )
 
 

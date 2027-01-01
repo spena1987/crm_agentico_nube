@@ -158,17 +158,23 @@ def test_get_token_for_prescription_routes_paths(monkeypatch):
     assert svc.get_token_for_prescription("directa_medico", "u-mauro", "p-928") == "tok-c-u-mauro"
 
 
-def test_validar_exclusion_delegada_fail_closed():
-    # Allowed ophthalmic combination
+def test_validar_exclusion_delegada_permite_todo_sin_allowlist(monkeypatch):
+    monkeypatch.delenv("GECLISA_DELEGATED_DRUG_ALLOWLIST", raising=False)
+    # Without env allowlist, paracetamol and ophthalmic drugs pass (RBAC + opt-in + audit control)
+    svc._validar_exclusion_delegada([{"generico": "paracetamol"}])
     svc._validar_exclusion_delegada([{"generico": "diclofenac sodico+tobramicina"}])
-    # Excluded / non-allowlisted drug must fail with 422
-    with pytest.raises(HTTPException) as exc:
-        svc._validar_exclusion_delegada([{"generico": "clonazepam"}])
-    assert exc.value.status_code == 422
-    # Missing generic must fail closed
+    # Missing generic still fails closed
     with pytest.raises(HTTPException) as exc_empty:
         svc._validar_exclusion_delegada([{"generico": ""}])
     assert exc_empty.value.status_code == 422
+
+
+def test_validar_exclusion_delegada_respeta_allowlist_configurada(monkeypatch):
+    monkeypatch.setenv("GECLISA_DELEGATED_DRUG_ALLOWLIST", "diclofenac sodico,tobramicina")
+    svc._validar_exclusion_delegada([{"generico": "diclofenac sodico+tobramicina"}])
+    with pytest.raises(HTTPException) as exc:
+        svc._validar_exclusion_delegada([{"generico": "clonazepam"}])
+    assert exc.value.status_code == 422
 
 
 def test_despachar_whatsapp_blocks_delegated_fallback_local(monkeypatch):
