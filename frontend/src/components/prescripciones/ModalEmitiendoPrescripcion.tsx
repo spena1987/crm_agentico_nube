@@ -487,7 +487,7 @@ export default function ModalEmitiendoPrescripcion({
                 aria-invalid={showMinError}
                 aria-describedby="modal-anulacion-help"
                 placeholder="Ej.: Error en la indicación, documento duplicado, cambio solicitado por el paciente..."
-                className={`w-full rounded-xl border px-3 py-2 text-xs leading-relaxed focus:outline-none ${
+                className={`w-full rounded-xl border bg-white text-slate-900 placeholder:text-slate-400 px-3 py-2 text-xs leading-relaxed focus:outline-none ${
                   showMinError
                     ? 'border-red-300 bg-red-50/40 focus:border-red-500'
                     : 'border-slate-200 focus:border-red-400'
