@@ -99,3 +99,32 @@ def test_plausible_range_flag():
     assert is_out_of_plausible_range(27.27, "al", "biometry") is False
     assert is_out_of_plausible_range(5.0, "al", "biometry") is True
     assert is_out_of_plausible_range(100.0, "unmapped", "biometry") is False
+
+
+def test_spanish_pentacam_and_specular_aliases():
+    pentacam_cases = [
+        ("Km Anterior", "km"),
+        ("K1 Anterior", "k1"),
+        ("K2 Anterior", "k2"),
+        ("K Máx. (Front)", "kmax"),
+        ("Astig Anterior", "ast"),
+        ("Eje (curvo) Anterior", "ast_axis"),
+        ("Paqui Vértice N.", "cct"),
+        ("Paqui. Mín.", "pachy_thinnest"),
+        ("Prof. cámara ant (Int.)", "acd"),
+        ("Volumen cámara", "acv"),
+        ("Ángulo de Cámara", "aca"),
+        ("Ø Córnea", "corneal_diameter"),
+        ("Df", "df"),
+        ("Z 40 (Aberr. Esf.)", "z40"),
+    ]
+    for raw_name, expected in pentacam_cases:
+        code, _spec = normalize_metric_code(raw_name, "pentacam")
+        assert code == expected, f"{raw_name} -> {code} (esperaba {expected})"
+
+    assert normalize_metric_code("K1/R1 Axis", "biometry")[0] == "k1_axis"
+    assert normalize_metric_code("K2/R2 Axis", "biometry")[0] == "k2_axis"
+    assert normalize_metric_code("N", "specular_microscopy")[0] == "cell_count"
+    assert normalize_metric_code("MIN", "specular_microscopy")[0] == "cell_area_min"
+    assert normalize_metric_code("MAX", "specular_microscopy")[0] == "cell_area_max"
+    assert normalize_metric_code("SD", "specular_microscopy")[0] == "cell_area_sd"
