@@ -1,17 +1,24 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { EstudioOftalmo } from '../types'
 import { ESTUDIOS } from '../catalogos'
 import { Plus, Trash2, FileText, ExternalLink, Paperclip } from 'lucide-react'
+import { BACKEND_URL } from '@/lib/api'
+import { listPatientStudyAnalyses } from '@/lib/clinicalStudyAnalysesApi'
+import type { ClinicalStudyAnalysisSummary } from '@/types/clinicalAi'
+import StudyAnalysisStatusCard from '../StudyAnalysisStatusCard'
+import StudyAnalysisVerificationModal from '../StudyAnalysisVerificationModal'
 
 interface TabEstudiosProps {
+  pacienteId?: string
   estudios: EstudioOftalmo[]
   onAddEstudio: (estudio: Omit<EstudioOftalmo, 'id' | 'paciente_id'>) => Promise<void>
   onDeleteEstudio: (id: string) => Promise<void>
 }
 
 export default function TabEstudios({
+  pacienteId,
   estudios,
   onAddEstudio,
   onDeleteEstudio
@@ -22,6 +29,30 @@ export default function TabEstudios({
   const [nuevoOjo, setNuevoOjo] = useState<'OD' | 'OI' | 'AO'>('AO')
   const [nuevoInforme, setNuevoInforme] = useState('')
   const [guardando, setGuardando] = useState(false)
+  const [analysesByAsId, setAnalysesByAsId] = useState<Record<number, ClinicalStudyAnalysisSummary>>({})
+  const [openAnalysisId, setOpenAnalysisId] = useState<string | null>(null)
+
+  const cargarAnalisis = async () => {
+    if (!pacienteId) return
+    try {
+      const list = await listPatientStudyAnalyses(pacienteId)
+      const map: Record<number, ClinicalStudyAnalysisSummary> = {}
+      for (const item of list) {
+        map[item.geclisa_as_id] = item
+      }
+      setAnalysesByAsId(map)
+    } catch {
+      // Silencioso si no hay tabla migrada aún
+    }
+  }
+
+  useEffect(() => {
+    setAnalysesByAsId({})
+    setOpenAnalysisId(null)
+    if (pacienteId) {
+      void cargarAnalisis()
+    }
+  }, [pacienteId])
 
   const sortedEstudios = [...estudios].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
 
@@ -157,7 +188,7 @@ export default function TabEstudios({
                   </div>
 
                   {/* Detalle e informe */}
-                  <div className="md:col-span-6 space-y-1">
+                  <div className="md:col-span-6 space-y-1.5">
                     <div className="font-extrabold text-sm text-[#16323f]">
                       {tituloEstudio}
                     </div>
@@ -167,6 +198,12 @@ export default function TabEstudios({
                       </p>
                     ) : (
                       <p className="text-[11px] text-[#728a99] italic">Sin notas adicionales</p>
+                    )}
+                    {est.geclisa_as_id && analysesByAsId[est.geclisa_as_id] && (
+                      <StudyAnalysisStatusCard
+                        summary={analysesByAsId[est.geclisa_as_id]}
+                        onOpenAnalysis={id => setOpenAnalysisId(id)}
+                      />
                     )}
                   </div>
 
@@ -221,6 +258,15 @@ export default function TabEstudios({
           </div>
         )}
       </div>
+
+      <StudyAnalysisVerificationModal
+        analysisId={openAnalysisId}
+        onClose={() => setOpenAnalysisId(null)}
+        onChanged={() => void cargarAnalisis()}
+        onOpenPdf={asId => {
+          window.open(`${BACKEND_URL}/api/geclisa/archivos/${asId}/ver`, '_blank', 'noopener,noreferrer')
+        }}
+      />
     </div>
   )
 }

@@ -1772,6 +1772,7 @@ export default function ModalHistoriaClinica({
 
               {activeTab === 'estudios' && (
                 <TabEstudios
+                  pacienteId={paciente.id}
                   estudios={estudios}
                   onAddEstudio={handleAddEstudio}
                   onDeleteEstudio={handleDeleteEstudio}

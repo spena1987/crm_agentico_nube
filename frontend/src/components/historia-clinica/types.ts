@@ -326,6 +326,8 @@ export interface EstudioOftalmo {
   informe?: string
   archivo_url?: string
   archivo_nombre?: string
+  geclisa_as_id?: number | null
+  geclisa_archivo_id?: number | null
   k_med?: string
   paquimetria?: string
   created_at?: string

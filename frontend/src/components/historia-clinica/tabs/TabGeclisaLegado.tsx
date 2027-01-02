@@ -25,7 +25,11 @@ import {
   X
 } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
+import { listPatientStudyAnalyses } from '@/lib/clinicalStudyAnalysesApi'
+import type { ClinicalStudyAnalysisSummary } from '@/types/clinicalAi'
 import ClinicalAiStudyAssistant from '../ClinicalAiStudyAssistant'
+import StudyAnalysisStatusCard from '../StudyAnalysisStatusCard'
+import StudyAnalysisVerificationModal from '../StudyAnalysisVerificationModal'
 
 type TabTipo = 'evoluciones' | 'indicaciones' | 'archivos'
 
@@ -109,6 +113,22 @@ export default function TabGeclisaLegado({
   const [blobUrl, setBlobUrl] = useState<string | null>(null)
   const [cargandoVisor, setCargandoVisor] = useState(false)
   const [errorVisor, setErrorVisor] = useState('')
+  const [analysesByAsId, setAnalysesByAsId] = useState<Record<number, ClinicalStudyAnalysisSummary>>({})
+  const [openAnalysisId, setOpenAnalysisId] = useState<string | null>(null)
+
+  const cargarAnalisisPaciente = async (targetPacienteId = paciente.id) => {
+    if (!targetPacienteId) return
+    try {
+      const list = await listPatientStudyAnalyses(targetPacienteId)
+      const map: Record<number, ClinicalStudyAnalysisSummary> = {}
+      for (const item of list) {
+        map[Number(item.geclisa_as_id)] = item
+      }
+      setAnalysesByAsId(map)
+    } catch {
+      // Silencioso para no bloquear la vista de archivos si el backend aún no tiene la migración
+    }
+  }
 
   const queryId = paciente.geclisa_ficha_id || paciente.id || paciente.dni
 
@@ -119,6 +139,8 @@ export default function TabGeclisaLegado({
     setErrorHc('')
     setErrorInd('')
     setErrorArchivos('')
+    setAnalysesByAsId({})
+    setOpenAnalysisId(null)
   }, [paciente.id, paciente.geclisa_ficha_id])
 
   useEffect(() => {
@@ -130,6 +152,12 @@ export default function TabGeclisaLegado({
       void cargarArchivos()
     }
   }, [activeTab, paciente.id, paciente.geclisa_ficha_id, dataHc, dataInd, dataArchivos, cargandoEvoluciones, cargandoIndicaciones, cargandoArchivos, errorHc, errorInd, errorArchivos])
+
+  useEffect(() => {
+    if (activeTab === 'archivos' && paciente.id) {
+      void cargarAnalisisPaciente(paciente.id)
+    }
+  }, [activeTab, paciente.id])
 
   useEffect(() => {
     if (!archivoVisor) {
@@ -279,7 +307,7 @@ export default function TabGeclisaLegado({
           </button>
           <button
             type="button"
-            onClick={() => { setActiveTab('archivos'); if (!dataArchivos) cargarArchivos() }}
+            onClick={() => setActiveTab('archivos')}
             className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
               activeTab === 'archivos'
                 ? 'bg-[#0e7c86] text-white shadow-sm'
@@ -418,30 +446,43 @@ export default function TabGeclisaLegado({
                 pacienteNombre={paciente.nombre}
                 consultaId={consultaId}
                 archivos={dataArchivos.archivos}
+                analysesByAsId={analysesByAsId}
+                onAnalysesUpdated={() => void cargarAnalisisPaciente()}
                 onApplyDraftToConsulta={onApplyDraftToConsulta}
               />
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              {dataArchivos.archivos.map(arch => (
-                <div
-                  key={arch.as_id}
-                  className="bg-white border border-[#dde6ec] hover:border-[#0e7c86] rounded-lg p-3 text-xs shadow-sm flex items-center justify-between transition-colors"
-                >
-                  <div className="space-y-0.5">
-                    <div className="font-bold text-[#16323f] truncate max-w-xs">{arch.titulo}</div>
-                    <div className="text-[10px] text-[#728a99]">
-                      {arch.fecha} · {arch.clase} ({arch.formato})
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setArchivoVisor(arch)}
-                    className="px-2.5 py-1 bg-[#e4f3f4] text-[#0e7c86] font-bold rounded hover:bg-[#c3e2e4] text-xs flex items-center gap-1"
+              {dataArchivos.archivos.map(arch => {
+                const summary = analysesByAsId[arch.as_id]
+                return (
+                  <div
+                    key={arch.as_id}
+                    className="bg-white border border-[#dde6ec] hover:border-[#0e7c86] rounded-lg p-3 text-xs shadow-sm space-y-2 transition-colors"
                   >
-                    <Eye className="w-3.5 h-3.5" />
-                    Ver
-                  </button>
-                </div>
-              ))}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-bold text-[#16323f] truncate max-w-xs">{arch.titulo}</div>
+                        <div className="text-[10px] text-[#728a99]">
+                          {arch.fecha} · {arch.clase} ({arch.formato})
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setArchivoVisor(arch)}
+                        className="px-2.5 py-1 bg-[#e4f3f4] text-[#0e7c86] font-bold rounded hover:bg-[#c3e2e4] text-xs flex items-center gap-1 shrink-0"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        Ver
+                      </button>
+                    </div>
+                    {summary && (
+                      <StudyAnalysisStatusCard
+                        summary={summary}
+                        onOpenAnalysis={id => setOpenAnalysisId(id)}
+                      />
+                    )}
+                  </div>
+                )
+              })}
               </div>
             </div>
           ) : (
@@ -453,6 +494,17 @@ export default function TabGeclisaLegado({
       )}
 
       {/* Visor modal de archivo */}
+      <StudyAnalysisVerificationModal
+        analysisId={openAnalysisId}
+        onClose={() => setOpenAnalysisId(null)}
+        onChanged={() => void cargarAnalisisPaciente()}
+        onOpenPdf={asId => {
+          const found = dataArchivos?.archivos?.find(a => a.as_id === asId)
+          if (found) {
+            setArchivoVisor(found)
+          }
+        }}
+      />
       {archivoVisor && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className={`bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden ${

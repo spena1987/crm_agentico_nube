@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -9,7 +9,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { useClinicalAiAnalysis } from '@/hooks/useClinicalAiAnalysis'
-import type { EyeFindings, StudyType } from '@/types/clinicalAi'
+import type { ClinicalStudyAnalysisSummary, EyeFindings, StudyType } from '@/types/clinicalAi'
 
 export interface GeclisaStudyOption {
   as_id: number
@@ -24,14 +24,18 @@ interface ClinicalAiStudyAssistantProps {
   pacienteNombre?: string
   consultaId?: string | null
   archivos: GeclisaStudyOption[]
+  analysesByAsId?: Record<number, ClinicalStudyAnalysisSummary>
+  onAnalysesUpdated?: () => void
   onApplyDraftToConsulta?: (draft: { evolution: string; conclusions: string }) => void
 }
 
 const STUDY_TYPE_OPTIONS: { value: StudyType; label: string }[] = [
   { value: 'auto', label: 'Auto-detectar' },
+  { value: 'biometry', label: 'Biometría óptica (IOL Master)' },
   { value: 'pentacam', label: 'Pentacam' },
   { value: 'oct', label: 'OCT' },
   { value: 'specular_microscopy', label: 'Microscopía especular' },
+  { value: 'other', label: 'Otro' },
 ]
 
 function EyePanel({ label, findings }: { label: 'OD' | 'OI'; findings: EyeFindings }) {
@@ -97,14 +101,17 @@ export default function ClinicalAiStudyAssistant({
   pacienteNombre,
   consultaId,
   archivos,
+  analysesByAsId,
+  onAnalysesUpdated,
   onApplyDraftToConsulta,
 }: ClinicalAiStudyAssistantProps) {
   const isEnabled = process.env.NEXT_PUBLIC_CLINICAL_AI_ENABLED === 'true'
-  const { status, progress, data, error, analyze, cancel } = useClinicalAiAnalysis(
+  const { jobId, status, progress, data, error, analyze, cancel } = useClinicalAiAnalysis(
     pacienteId,
     consultaId,
     pacienteNombre
   )
+  const notifiedJobIdsRef = useRef<Set<string>>(new Set())
 
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [studyTypes, setStudyTypes] = useState<Record<number, StudyType>>({})
@@ -119,6 +126,13 @@ export default function ClinicalAiStudyAssistant({
     setDraftConclusions('')
     setAcknowledgedWarnings(false)
   }, [pacienteId])
+
+  useEffect(() => {
+    if (status === 'success' && jobId && !notifiedJobIdsRef.current.has(jobId)) {
+      notifiedJobIdsRef.current.add(jobId)
+      onAnalysesUpdated?.()
+    }
+  }, [status, jobId, onAnalysesUpdated])
 
   useEffect(() => {
     if (data) {
@@ -166,6 +180,16 @@ export default function ClinicalAiStudyAssistant({
 
   const handleAnalyze = async () => {
     if (selectedIds.length === 0) return
+    const correctedDrafts = selectedIds.filter(id => {
+      const s = analysesByAsId?.[id]
+      return s && s.status === 'no_verificado' && s.has_human_corrections
+    })
+    if (correctedDrafts.length > 0) {
+      const ok = window.confirm(
+        `El estudio #${correctedDrafts.join(', #')} tiene correcciones manuales en un borrador sin verificar. Re-analizar reemplazará ese borrador. ¿Deseás continuar?`
+      )
+      if (!ok) return
+    }
     await analyze({
       paciente_id: pacienteId,
       studies: selectedIds.map(asId => ({

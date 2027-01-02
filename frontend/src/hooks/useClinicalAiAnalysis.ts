@@ -10,6 +10,7 @@ import type {
 } from '@/types/clinicalAi'
 
 export interface UseClinicalAiAnalysisReturn {
+  jobId: string | null
   status: ClinicalAiStatus
   progress: ClinicalAiJobProgress | null
   data: ClinicalAnalysisResponse | null
@@ -77,6 +78,7 @@ export function useClinicalAiAnalysis(
   }, [job, dismissJob])
 
   return {
+    jobId: job?.job_id ?? null,
     status,
     progress: job?.progress ?? null,
     data: job?.result ?? null,

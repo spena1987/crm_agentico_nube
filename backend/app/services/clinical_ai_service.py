@@ -267,14 +267,43 @@ def apply_laterality_consistency_check(result: ExtractedStudyResult) -> Extracte
 def _build_extraction_prompt(study_type: str) -> str:
     return (
         "Extrae de forma fiel las métricas numéricas y hallazgos tabulares de este estudio oftalmológico en PDF "
-        f"(tipo indicado: {study_type}; si es 'auto', identifícalo entre 'pentacam', 'oct' o 'specular_microscopy').\n"
+        f"(tipo indicado: {study_type}; si es 'auto', identifícalo entre 'biometry', 'pentacam', 'oct', 'specular_microscopy' o 'other').\n"
+        "Criterios de clasificación:\n"
+        "- 'biometry': biometría óptica / IOL Master / Lenstar con indicadores como AL, ACD, AD, LT, PS, CD/WTW, K1/R1, K2/R2, KAV/RAV, +AST.\n"
+        "- 'pentacam': topografía/tomografía corneal (Kmax, BAD D, pachy thinnest, ACV, ACA).\n"
+        "- 'oct': tomografía de coherencia óptica macular o de nervio óptico (CMT, RNFL, GCC).\n"
+        "- 'specular_microscopy': recuento endotelial corneal (CD/ECD, CV, HEX, áreas celulares).\n"
+        "- 'other': cualquier otro estudio que no encaje en las categorías anteriores (no fuerces 'oct').\n"
         "Reglas estrictas:\n"
         "1. Separa estrictamente ojo derecho ('od') y ojo izquierdo ('oi').\n"
         "2. Si un ojo no aparece en el reporte, establece su status en 'no_informado' y metrics=[]. Nunca dupliques valores.\n"
         "3. Para cada métrica incluye el número de página (base 1), la unidad y la etiqueta literal de lateralidad leída en la imagen (`raw_laterality_label_detected`, ej. 'OD', 'OS', 'OI', 'RE', 'LE').\n"
-        "4. Si un valor, signo negativo o eje es borroso o ambiguo, marca `legible=false` y describe el motivo en `legibility_warnings`.\n"
-        "5. No incluyas nombre, DNI, fecha de nacimiento ni datos personales del paciente."
+        "4. Extrae `study_date` en formato YYYY-MM-DD si la fecha del examen figura impresa en el reporte; de lo contrario null.\n"
+        "5. Si un valor, signo negativo o eje es borroso o ambiguo, marca `legible=false` y describe el motivo en `legibility_warnings`.\n"
+        "6. No incluyas nombre, DNI, fecha de nacimiento ni datos personales del paciente."
     )
+
+
+def _apply_per_study_conclusions(
+    extracted_studies: List[ExtractedStudyResult],
+    synthesis: ClinicalSynthesisOutput,
+) -> None:
+    """Reconcilia `per_study_conclusions` usando el índice entero `study_idx` (0..N-1)."""
+    conclusions_by_idx: Dict[int, str] = {}
+    for item in synthesis.per_study_conclusions or []:
+        if 0 <= item.study_idx < len(extracted_studies):
+            conclusions_by_idx[item.study_idx] = (item.conclusion or "").strip()
+
+    for idx, study in enumerate(extracted_studies):
+        if idx in conclusions_by_idx and conclusions_by_idx[idx]:
+            study.conclusion_individual = conclusions_by_idx[idx]
+        else:
+            study.conclusion_individual = ""
+            if synthesis.draft_conclusions and not synthesis.per_study_conclusions:
+                continue
+            warning = f"No se recibió conclusión individual para el estudio #{study.as_id} (study_idx={idx})."
+            if warning not in study.legibility_warnings:
+                study.legibility_warnings.append(warning)
 
 
 def _build_reasoning_prompt(
@@ -284,7 +313,10 @@ def _build_reasoning_prompt(
     consulta_notes: Optional[str],
 ) -> str:
     # Marcar métricas con mismatch o ilegibles para que Etapa 2 no base conclusiones en ellas
-    sanitized_studies = [s.model_dump() for s in extracted_studies]
+    sanitized_studies = [
+        {"study_idx": idx, **s.model_dump()}
+        for idx, s in enumerate(extracted_studies)
+    ]
     failed_payload = [f.model_dump() for f in failed_studies]
 
     parts = [
@@ -294,6 +326,7 @@ def _build_reasoning_prompt(
         "- No bases conclusiones firmes en métricas con `legible=false` o `laterality_mismatch=true`; menciona que requieren verificación directa en el PDF.\n"
         "- Si hay estudios en `failed_studies`, indica explícitamente que la evaluación es parcial.\n"
         "- No emitas un diagnóstico definitivo ni afirmes que reemplaza la evaluación clínica.\n"
+        "- En `per_study_conclusions`, incluye exactamente un ítem por cada estudio de la lista usando su `study_idx` entero (0..N-1), con una conclusión clínica individual concisa (1 párrafo corto).\n"
         "- Responde en español clínico conciso.",
         f"\nCONTEXTO CLÍNICO (sin PII):\n{json.dumps(clinical_context, ensure_ascii=False)}",
     ]
@@ -384,9 +417,13 @@ def _merge_chunk_results(
     warnings: List[str] = []
     seen_warnings: set = set()
 
+    detected_study_date: Optional[str] = None
+
     for start_page, payload in chunk_outcomes:
         if detected_type == "auto" and payload.study_type != "auto":
             detected_type = payload.study_type
+        if detected_study_date is None and payload.study_date:
+            detected_study_date = payload.study_date.strip()[:10]
 
         if payload.od:
             if payload.od.status == "ok":
@@ -427,15 +464,19 @@ def _merge_chunk_results(
                 seen_warnings.add(w)
                 warnings.append(w)
 
+    from app.services.clinical_metric_catalog import normalize_study_metrics
+
     result = ExtractedStudyResult(
         as_id=study.as_id,
         am_id=study.am_id,
         study_type=detected_type,
+        study_date=detected_study_date,
         od=EyeFindings(status=od_status, metrics=od_metrics),
         oi=EyeFindings(status=oi_status, metrics=oi_metrics),
         legibility_warnings=warnings,
     )
-    return apply_laterality_consistency_check(result)
+    checked = apply_laterality_consistency_check(result)
+    return normalize_study_metrics(checked)  # type: ignore[return-value]
 
 
 async def _extract_chunk_with_retry(
@@ -495,15 +536,19 @@ async def extract_study_metrics(
         payload = await _extract_chunk_with_retry(
             prompt, chunks[0][0], client, semaphore, model, config
         )
+        from app.services.clinical_metric_catalog import normalize_study_metrics
+
         result = ExtractedStudyResult(
             as_id=study.as_id,
             am_id=study.am_id,
             study_type=payload.study_type if study.study_type == "auto" else study.study_type,
+            study_date=payload.study_date.strip()[:10] if payload.study_date else None,
             od=payload.od or EyeFindings(),
             oi=payload.oi or EyeFindings(),
             legibility_warnings=list(payload.legibility_warnings or []),
         )
-        return apply_laterality_consistency_check(result)
+        checked = apply_laterality_consistency_check(result)
+        return normalize_study_metrics(checked)  # type: ignore[return-value]
 
     chunk_sem = asyncio.Semaphore(MAX_CONCURRENT_CHUNK_EXTRACTIONS)
 
@@ -723,6 +768,20 @@ async def analyze_studies(
                     f"[ClinicalAI] Fallo en fallback de Etapa 2: {type(fallback_err).__name__}"
                 )
                 reasoning_error = "No se pudo completar la síntesis clínica dentro del tiempo límite."
+
+        _apply_per_study_conclusions(extracted_studies, synthesis)
+        try:
+            from app.services.clinical_study_persistence import persist_analysis_results
+
+            await persist_analysis_results(
+                paciente_id,
+                extracted_studies,
+                model_used_extraction=extraction_model,
+                model_used_reasoning=used_reasoning_model,
+                degraded_fallback=degraded_fallback,
+            )
+        except Exception as persist_err:
+            logger.warning(f"[ClinicalAI] Error persistiendo /analyze: {type(persist_err).__name__}")
 
         return ClinicalAnalysisResponse(
             extracted_studies=extracted_studies,
@@ -1142,6 +1201,23 @@ async def run_clinical_ai_job(
             # Verificación atómica previa a marcar completed para evitar sobrescribir cancelación tardía
             if await _is_job_cancelled(record.job_id):
                 return
+
+            _apply_per_study_conclusions(extracted_studies, synthesis)
+            try:
+                from app.services.clinical_study_persistence import persist_analysis_results
+
+                await persist_analysis_results(
+                    record.paciente_id,
+                    extracted_studies,
+                    model_used_extraction=extraction_model,
+                    model_used_reasoning=used_reasoning_model,
+                    degraded_fallback=degraded_fallback,
+                    job_id=record.job_id,
+                )
+            except Exception as persist_err:
+                logger.warning(
+                    f"[ClinicalAI] Error persistiendo job={record.job_id}: {type(persist_err).__name__}"
+                )
 
             record.status = "completed"
             record.result = ClinicalAnalysisResponse(

@@ -172,3 +172,66 @@ def test_router_jobs_create_get_delete(monkeypatch):
         res_del = client.delete("/api/clinical-ai/jobs/job-123")
         assert res_del.status_code == 200
         assert res_del.json()["status"] == "cancelled"
+
+
+def test_persisted_analyses_endpoints_work_when_ai_disabled(monkeypatch):
+    monkeypatch.setenv("CLINICAL_AI_ENABLED", "false")
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+
+    fake_summary = [
+        {
+            "id": "a1",
+            "paciente_id": "p1",
+            "geclisa_as_id": 193170,
+            "geclisa_am_id": 1,
+            "study_type": "biometry",
+            "study_date": "2026-12-30",
+            "study_date_source": "pdf",
+            "status": "verificado",
+            "is_current": True,
+            "metrics_count": 2,
+            "alerts_count": 0,
+            "has_human_corrections": False,
+            "has_pending_draft": False,
+            "pending_draft_analysis_id": None,
+            "degraded_fallback": False,
+            "verified_by": "doc-1",
+            "verified_at": "2027-01-01T10:00:00+00:00",
+            "updated_at": "2027-01-01T10:00:00+00:00",
+        }
+    ]
+    with (
+        patch("app.routers.clinical_ai_router.resolve_authenticated_physician", return_value=_mock_physician("doc-1")),
+        patch("app.routers.clinical_ai_router._verify_patient_exists", new=AsyncMock(return_value=None)),
+        patch("app.routers.clinical_ai_router.list_patient_analyses", new=AsyncMock(return_value=fake_summary)),
+        patch("app.routers.clinical_ai_router.list_verified_metrics", new=AsyncMock(return_value=[])),
+    ):
+        r1 = client.get("/api/clinical-ai/patients/p1/analyses")
+        assert r1.status_code == 200
+        assert r1.json()[0]["study_type"] == "biometry"
+
+        r2 = client.get("/api/clinical-ai/patients/p1/verified-metrics?study_type=biometry&latest_only=true")
+        assert r2.status_code == 200
+        assert r2.json() == []
+
+
+def test_apply_per_study_conclusions_uses_study_idx():
+    from app.schemas.clinical_ai import ClinicalSynthesisOutput, ExtractedStudyResult, StudyConclusionItem
+    from app.services.clinical_ai_service import _apply_per_study_conclusions
+
+    studies = [
+        ExtractedStudyResult(as_id=10, am_id=1, study_type="biometry"),
+        ExtractedStudyResult(as_id=20, am_id=1, study_type="oct"),
+    ]
+    synthesis = ClinicalSynthesisOutput(
+        per_study_conclusions=[
+            StudyConclusionItem(study_idx=0, conclusion="Biometría normal OD/OI."),
+            StudyConclusionItem(study_idx=99, conclusion="Índice inválido."),
+        ]
+    )
+    _apply_per_study_conclusions(studies, synthesis)
+    assert studies[0].conclusion_individual == "Biometría normal OD/OI."
+    assert studies[1].conclusion_individual == ""
+    assert any("study_idx=1" in w for w in studies[1].legibility_warnings)

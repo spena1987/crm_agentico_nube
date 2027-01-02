@@ -1,8 +1,8 @@
 import asyncio
 import logging
-from typing import Iterable, Set
+from typing import Iterable, List, Optional, Set
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.auth import resolve_authenticated_physician
 from app.schemas.clinical_ai import (
@@ -10,6 +10,19 @@ from app.schemas.clinical_ai import (
     ClinicalAiJobStatusResponse,
     ClinicalAnalysisRequest,
     ClinicalAnalysisResponse,
+    ClinicalStudyAnalysisDetail,
+    ClinicalStudyAnalysisPatchRequest,
+    ClinicalStudyAnalysisSummary,
+    ClinicalStudyVerifyRequest,
+    VerifiedMetricItem,
+)
+from app.services.clinical_study_persistence import (
+    delete_draft_analysis,
+    get_analysis_detail,
+    list_patient_analyses,
+    list_verified_metrics,
+    patch_analysis,
+    verify_analysis,
 )
 from app.services.clinical_ai_service import (
     ClinicalAiError,
@@ -258,3 +271,113 @@ async def delete_clinical_ai_analysis_job(
     _ensure_clinical_ai_preconditions()
     physician = _resolve_clinical_ai_physician(request)
     return await cancel_clinical_ai_job(job_id, physician.usuario_perfil_id)
+
+
+# ====================================================================
+# Endpoints de persistencia, edición y verificación médica (Fase 1)
+# Nota: NO exigen CLINICAL_AI_ENABLED ni Vertex AI para que los datos
+# ya persistidos sigan siendo legibles y verificables si se apaga IA.
+# ====================================================================
+
+
+async def _verify_patient_exists(paciente_id: str) -> None:
+    try:
+        from app.db import supabase
+
+        res = await asyncio.to_thread(
+            lambda: supabase.table("pacientes")
+            .select("id")
+            .eq("id", paciente_id)
+            .limit(1)
+            .execute()
+        )
+        if not res.data:
+            raise HTTPException(status_code=404, detail="Paciente no encontrado.")
+    except HTTPException:
+        raise
+    except Exception as err:
+        logger.warning(f"[ClinicalAI] Error verificando paciente {paciente_id}: {type(err).__name__}")
+        raise HTTPException(status_code=503, detail="No se pudo verificar el paciente indicado.")
+
+
+@router.get("/patients/{paciente_id}/analyses", response_model=List[ClinicalStudyAnalysisSummary])
+async def get_patient_study_analyses(
+    paciente_id: str,
+    request: Request,
+) -> List[ClinicalStudyAnalysisSummary]:
+    _resolve_clinical_ai_physician(request)
+    await _verify_patient_exists(paciente_id)
+    return await list_patient_analyses(paciente_id)
+
+
+@router.get("/analyses/{analysis_id}", response_model=ClinicalStudyAnalysisDetail)
+async def get_study_analysis_detail(
+    analysis_id: str,
+    request: Request,
+) -> ClinicalStudyAnalysisDetail:
+    _resolve_clinical_ai_physician(request)
+    detail = await get_analysis_detail(analysis_id)
+    await _verify_patient_exists(detail.paciente_id)
+    return detail
+
+
+@router.patch("/analyses/{analysis_id}", response_model=ClinicalStudyAnalysisDetail)
+async def patch_study_analysis(
+    analysis_id: str,
+    payload: ClinicalStudyAnalysisPatchRequest,
+    request: Request,
+) -> ClinicalStudyAnalysisDetail:
+    physician = _resolve_clinical_ai_physician(request)
+    detail = await get_analysis_detail(analysis_id)
+    await _verify_patient_exists(detail.paciente_id)
+    return await patch_analysis(analysis_id, payload, physician.usuario_perfil_id)
+
+
+@router.delete("/analyses/{analysis_id}")
+async def delete_study_analysis_draft(
+    analysis_id: str,
+    request: Request,
+):
+    _resolve_clinical_ai_physician(request)
+    detail = await get_analysis_detail(analysis_id)
+    await _verify_patient_exists(detail.paciente_id)
+    return await delete_draft_analysis(analysis_id)
+
+
+@router.post("/analyses/{analysis_id}/verify", response_model=ClinicalStudyAnalysisDetail)
+async def verify_study_analysis(
+    analysis_id: str,
+    payload: ClinicalStudyVerifyRequest,
+    request: Request,
+) -> ClinicalStudyAnalysisDetail:
+    physician = _resolve_clinical_ai_physician(request)
+    detail = await get_analysis_detail(analysis_id)
+    await _verify_patient_exists(detail.paciente_id)
+    return await verify_analysis(analysis_id, payload, physician.usuario_perfil_id)
+
+
+@router.get("/patients/{paciente_id}/verified-metrics", response_model=List[VerifiedMetricItem])
+async def get_patient_verified_metrics(
+    paciente_id: str,
+    request: Request,
+    study_type: Optional[str] = Query(default=None),
+    metric_codes: Optional[str] = Query(default=None, description="Lista separada por comas"),
+    latest_only: bool = Query(default=False),
+    exclude_unmapped: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> List[VerifiedMetricItem]:
+    _resolve_clinical_ai_physician(request)
+    await _verify_patient_exists(paciente_id)
+    parsed_codes = (
+        [c.strip().lower() for c in metric_codes.split(",") if c.strip()]
+        if metric_codes
+        else None
+    )
+    return await list_verified_metrics(
+        paciente_id,
+        study_type=study_type,
+        metric_codes=parsed_codes,
+        latest_only=latest_only,
+        exclude_unmapped=exclude_unmapped,
+        limit=limit,
+    )
