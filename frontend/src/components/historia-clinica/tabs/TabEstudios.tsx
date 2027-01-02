@@ -1,60 +1,223 @@
 'use client'
 
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertCircle,
+  Eye,
+  ExternalLink,
+  Loader2,
+  Paperclip,
+  Plus,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+} from 'lucide-react'
 import { EstudioOftalmo } from '../types'
 import { ESTUDIOS } from '../catalogos'
-import { Plus, Trash2, FileText, ExternalLink, Paperclip } from 'lucide-react'
-import { BACKEND_URL } from '@/lib/api'
-import { listPatientStudyAnalyses } from '@/lib/clinicalStudyAnalysesApi'
-import type { ClinicalStudyAnalysisSummary } from '@/types/clinicalAi'
+import { useClinicalAiAnalysis } from '@/hooks/useClinicalAiAnalysis'
+import type { ClinicalStudyAnalysisSummary, StudyRef } from '@/types/clinicalAi'
 import StudyAnalysisStatusCard from '../StudyAnalysisStatusCard'
 import StudyAnalysisVerificationModal from '../StudyAnalysisVerificationModal'
+import ClinicalAiLaunchModal from '../ClinicalAiLaunchModal'
+import ClinicalAiSynthesisPanel from '../ClinicalAiSynthesisPanel'
+import {
+  type ArchivoGeclisa,
+  type GeclisaStudyOption,
+  getUniqueGeclisaFiles,
+  isPdfFile,
+  normalizeDateToIso,
+} from '../studyMergeUtils'
+import type { VisorArchivoTarget } from '../ModalVisorPdfGeclisa'
 
 interface TabEstudiosProps {
-  pacienteId?: string
+  pacienteId: string
+  pacienteNombre?: string
+  consultaId?: string | null
+  canApplyDraft?: boolean
+  applyDisabledReason?: string
   estudios: EstudioOftalmo[]
+  archivosGeclisa: ArchivoGeclisa[]
+  cargandoGeclisa: boolean
+  errorGeclisa: string
+  onRetryGeclisa: () => void
+  analysesByAsId: Record<number, ClinicalStudyAnalysisSummary>
+  onRefreshAnalyses: () => void
+  onOpenPdf: (archivo: VisorArchivoTarget) => void
   onAddEstudio: (estudio: Omit<EstudioOftalmo, 'id' | 'paciente_id'>) => Promise<void>
   onDeleteEstudio: (id: string) => Promise<void>
+  onApplyDraftToConsulta?: (draft: { evolution: string; conclusions: string }) => void
+}
+
+interface UnifiedStudyRow {
+  rowKey: string
+  origin: 'crm' | 'geclisa'
+  fechaRaw: string
+  fechaSort: string
+  titulo: string
+  ojo?: string
+  notas?: string
+  prestador?: string
+  clase?: string
+  formato?: string
+  geclisaAsId?: number
+  amId: number
+  isPdf: boolean
+  crm?: EstudioOftalmo
+  geclisa?: ArchivoGeclisa
 }
 
 export default function TabEstudios({
   pacienteId,
+  pacienteNombre,
+  consultaId,
+  canApplyDraft = false,
+  applyDisabledReason,
   estudios,
+  archivosGeclisa,
+  cargandoGeclisa,
+  errorGeclisa,
+  onRetryGeclisa,
+  analysesByAsId,
+  onRefreshAnalyses,
+  onOpenPdf,
   onAddEstudio,
-  onDeleteEstudio
+  onDeleteEstudio,
+  onApplyDraftToConsulta,
 }: TabEstudiosProps) {
+  const aiEnabled = process.env.NEXT_PUBLIC_CLINICAL_AI_ENABLED === 'true'
+  const { jobId, status, progress, data, error, analyze, cancel } = useClinicalAiAnalysis(
+    pacienteId,
+    consultaId,
+    pacienteNombre
+  )
+  const notifiedJobIdsRef = useRef<Set<string>>(new Set())
+
   const [formOpen, setFormOpen] = useState(false)
   const [nuevoTipo, setNuevoTipo] = useState('')
   const [nuevaFecha, setNuevaFecha] = useState(new Date().toISOString().slice(0, 10))
   const [nuevoOjo, setNuevoOjo] = useState<'OD' | 'OI' | 'AO'>('AO')
   const [nuevoInforme, setNuevoInforme] = useState('')
   const [guardando, setGuardando] = useState(false)
-  const [analysesByAsId, setAnalysesByAsId] = useState<Record<number, ClinicalStudyAnalysisSummary>>({})
+
+  const [selectedAsIds, setSelectedAsIds] = useState<number[]>([])
+  const [launchStudies, setLaunchStudies] = useState<GeclisaStudyOption[] | null>(null)
   const [openAnalysisId, setOpenAnalysisId] = useState<string | null>(null)
 
-  const cargarAnalisis = async () => {
-    if (!pacienteId) return
-    try {
-      const list = await listPatientStudyAnalyses(pacienteId)
-      const map: Record<number, ClinicalStudyAnalysisSummary> = {}
-      for (const item of list) {
-        map[item.geclisa_as_id] = item
-      }
-      setAnalysesByAsId(map)
-    } catch {
-      // Silencioso si no hay tabla migrada aún
-    }
-  }
-
   useEffect(() => {
-    setAnalysesByAsId({})
+    setSelectedAsIds([])
+    setLaunchStudies(null)
     setOpenAnalysisId(null)
-    if (pacienteId) {
-      void cargarAnalisis()
-    }
   }, [pacienteId])
 
-  const sortedEstudios = [...estudios].sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''))
+  useEffect(() => {
+    if (status === 'success' && jobId && !notifiedJobIdsRef.current.has(jobId)) {
+      notifiedJobIdsRef.current.add(jobId)
+      onRefreshAnalyses()
+    }
+  }, [status, jobId, onRefreshAnalyses])
+
+  const uniqueGeclisa = useMemo(
+    () => getUniqueGeclisaFiles(estudios, archivosGeclisa),
+    [estudios, archivosGeclisa]
+  )
+
+  const geclisaByAsId = useMemo(() => {
+    const map: Record<number, ArchivoGeclisa> = {}
+    for (const a of archivosGeclisa) {
+      const n = Number(a.as_id)
+      if (!Number.isNaN(n) && n > 0) map[n] = { ...a, as_id: n }
+    }
+    return map
+  }, [archivosGeclisa])
+
+  const unifiedRows = useMemo<UnifiedStudyRow[]>(() => {
+    const rows: UnifiedStudyRow[] = []
+
+    for (const est of estudios) {
+      const asId = est.geclisa_as_id != null ? Number(est.geclisa_as_id) : undefined
+      const linkedGeclisa = asId ? geclisaByAsId[asId] : undefined
+      const titulo = est.tipo || est.tipo_estudio || linkedGeclisa?.titulo || 'Estudio'
+      const formato = linkedGeclisa?.formato
+      const hasAiAnalysis = asId ? Boolean(analysesByAsId[asId]) : false
+      const isPdf = asId
+        ? isPdfFile(formato, linkedGeclisa?.titulo || est.archivo_nombre, est.archivo_url) || hasAiAnalysis
+        : false
+      rows.push({
+        rowKey: `crm-${est.id}`,
+        origin: 'crm',
+        fechaRaw: est.fecha ? est.fecha.slice(0, 10) : 'Sin fecha',
+        fechaSort: normalizeDateToIso(est.fecha),
+        titulo,
+        ojo: est.ojo || 'AO',
+        notas: est.notas || est.informe || '',
+        formato,
+        geclisaAsId: asId,
+        amId: linkedGeclisa?.am_id || 1,
+        isPdf,
+        crm: est,
+        geclisa: linkedGeclisa,
+      })
+    }
+
+    for (const arch of uniqueGeclisa) {
+      rows.push({
+        rowKey: `geclisa-${arch.as_id}`,
+        origin: 'geclisa',
+        fechaRaw: arch.fecha || 'Sin fecha',
+        fechaSort: normalizeDateToIso(arch.fecha),
+        titulo: arch.titulo || `Estudio #${arch.as_id}`,
+        prestador: arch.prestador,
+        clase: arch.clase,
+        formato: arch.formato,
+        geclisaAsId: arch.as_id,
+        amId: arch.am_id || 1,
+        isPdf: isPdfFile(arch.formato, arch.titulo, arch.url),
+        geclisa: arch,
+      })
+    }
+
+    rows.sort((a, b) => {
+      if (a.fechaSort !== b.fechaSort) {
+        return b.fechaSort.localeCompare(a.fechaSort)
+      }
+      return (b.geclisaAsId || 0) - (a.geclisaAsId || 0)
+    })
+    return rows
+  }, [estudios, uniqueGeclisa, geclisaByAsId, analysesByAsId])
+
+  const selectableOptionsByAsId = useMemo(() => {
+    const map: Record<number, GeclisaStudyOption> = {}
+    for (const row of unifiedRows) {
+      if (row.geclisaAsId && row.isPdf) {
+        map[row.geclisaAsId] = {
+          as_id: row.geclisaAsId,
+          am_id: row.amId,
+          titulo: row.titulo,
+          fecha: row.fechaRaw,
+          clase: row.clase,
+          formato: row.formato,
+        }
+      }
+    }
+    return map
+  }, [unifiedRows])
+
+  const toggleSelect = (asId: number) => {
+    setSelectedAsIds(prev => {
+      if (prev.includes(asId)) return prev.filter(id => id !== asId)
+      if (prev.length >= 4) return prev
+      return [...prev, asId]
+    })
+  }
+
+  const handleLaunchSubmit = async (studies: StudyRef[], consultaNotes?: string) => {
+    await analyze({
+      paciente_id: pacienteId,
+      studies,
+      consulta_notes: consultaNotes,
+    })
+    setSelectedAsIds([])
+  }
 
   const handleCreate = async () => {
     if (!nuevoTipo) {
@@ -69,7 +232,7 @@ export default function TabEstudios({
         fecha: nuevaFecha,
         ojo: nuevoOjo,
         notas: nuevoInforme,
-        informe: nuevoInforme
+        informe: nuevoInforme,
       })
       setNuevoTipo('')
       setNuevoInforme('')
@@ -79,16 +242,28 @@ export default function TabEstudios({
     }
   }
 
-  const isImageUrl = (url?: string) => Boolean(url && /\.(png|jpe?g|webp|gif)(\?.*)?$/i.test(url))
-  const isPdfUrl = (url?: string) => Boolean(url && /\.pdf(\?.*)?$/i.test(url))
+  const isExternalSafeHttp = (url?: string) =>
+    Boolean(url && /^https?:\/\//i.test(url) && !url.includes('/api/geclisa/'))
+
+  const handleOpenAnalysisPdf = (asId: number) => {
+    const linked = geclisaByAsId[asId]
+    onOpenPdf({ as_id: asId, titulo: linked?.titulo || `Estudio #${asId}` })
+  }
 
   return (
-    <div className="space-y-4 text-[#16323f]">
-      {/* Botón colapsable para nuevo estudio */}
-      <div className="flex items-center justify-between">
-        <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
-          Estudios Realizados ({sortedEstudios.length})
-        </h2>
+    <div className={`space-y-4 text-[#16323f] ${selectedAsIds.length > 0 ? 'pb-20' : ''}`}>
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2">
+          <h2 className="text-xs font-black uppercase text-[#0e7c86] tracking-wider">
+            Estudios ({unifiedRows.length})
+          </h2>
+          {cargandoGeclisa && (
+            <span className="inline-flex items-center gap-1 text-[10px] text-[#728a99] font-semibold">
+              <Loader2 className="w-3 h-3 animate-spin text-[#0e7c86]" />
+              Sincronizando Geclisa...
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={() => setFormOpen(prev => !prev)}
@@ -99,7 +274,25 @@ export default function TabEstudios({
         </button>
       </div>
 
-      {/* Formulario colapsado */}
+      {errorGeclisa && (
+        <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span className="truncate">
+              No se pudieron cargar archivos de Geclisa ({errorGeclisa}). Mostrando estudios locales.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onRetryGeclisa}
+            className="px-2 py-1 rounded bg-white border border-amber-300 hover:bg-amber-100 text-[11px] font-bold flex items-center gap-1 shrink-0"
+          >
+            <RefreshCw className="w-3 h-3" />
+            Reintentar
+          </button>
+        </div>
+      )}
+
       {formOpen && (
         <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs space-y-2.5">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
@@ -161,95 +354,181 @@ export default function TabEstudios({
         </div>
       )}
 
-      {/* Listado cronológico con fecha a la izquierda y preview inline a la derecha */}
+      {aiEnabled && (
+        <ClinicalAiSynthesisPanel
+          status={status}
+          progress={progress}
+          data={data}
+          error={error}
+          onCancel={cancel}
+          canApplyDraft={canApplyDraft}
+          applyDisabledReason={applyDisabledReason}
+          onApplyDraftToConsulta={onApplyDraftToConsulta}
+        />
+      )}
+
       <div className="bg-white border border-[#dde6ec] rounded-lg p-3 shadow-sm text-xs">
-        {sortedEstudios.length === 0 ? (
+        {unifiedRows.length === 0 && !cargandoGeclisa ? (
           <div className="py-8 text-center text-xs text-[#728a99] italic">
-            No hay estudios cargados en la historia clínica.
+            No hay estudios cargados en la historia clínica ni en Geclisa.
           </div>
         ) : (
           <div className="space-y-2.5">
-            {sortedEstudios.map(est => {
-              const tituloEstudio = est.tipo || est.tipo_estudio || 'Estudio'
-              const notasEstudio = est.notas || est.informe || ''
+            {unifiedRows.map(row => {
+              const summary = row.geclisaAsId ? analysesByAsId[row.geclisaAsId] : undefined
+              const isSelected = Boolean(row.geclisaAsId && selectedAsIds.includes(row.geclisaAsId))
+              const checkboxDisabled =
+                !row.isPdf || (!isSelected && selectedAsIds.length >= 4)
+              const formatLabel = row.formato
+                ? row.formato.toUpperCase()
+                : row.isPdf
+                ? 'PDF'
+                : row.geclisaAsId
+                ? 'ARCHIVO'
+                : null
+
               return (
                 <div
-                  key={est.id}
-                  className="p-3 rounded-lg border border-[#dde6ec] hover:border-[#b3c7d1] bg-[#f7fafb] grid grid-cols-1 md:grid-cols-12 gap-3 items-start"
+                  key={row.rowKey}
+                  className={`p-3 rounded-lg border transition-colors flex flex-col md:flex-row gap-3 items-start ${
+                    isSelected
+                      ? 'border-[#0e7c86] bg-[#eef7f8]'
+                      : 'border-[#dde6ec] hover:border-[#b3c7d1] bg-[#f7fafb]'
+                  }`}
                 >
-                  {/* Fecha a la izquierda */}
-                  <div className="md:col-span-2 flex md:flex-col items-center md:items-start gap-2 md:gap-1">
-                    <span className="font-mono font-black text-xs text-[#0e7c86]">
-                      {est.fecha ? est.fecha.slice(0, 10) : 'Sin fecha'}
-                    </span>
-                    <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-[#e4f3f4] text-[#0e7c86] border border-[#c3e2e4]">
-                      {est.ojo || 'AO'}
-                    </span>
+                  {/* Checkbox (si IA habilitada y tiene as_id de Geclisa) + Fecha */}
+                  <div className="flex md:flex-col items-center md:items-start gap-2 md:gap-1 min-w-[110px]">
+                    <div className="flex items-center gap-2">
+                      {aiEnabled && row.geclisaAsId && (
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          disabled={checkboxDisabled}
+                          onChange={() => toggleSelect(row.geclisaAsId!)}
+                          title={
+                            !row.isPdf
+                              ? 'El análisis IA solo admite PDF por el momento. Podés abrir el archivo con Ver.'
+                              : !isSelected && selectedAsIds.length >= 4
+                              ? 'Máximo 4 estudios por análisis. Desmarcá uno para cambiar.'
+                              : 'Seleccionar para análisis IA combinado'
+                          }
+                          className="rounded border-gray-300 text-[#0e7c86] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                        />
+                      )}
+                      <span className="font-mono font-black text-xs text-[#0e7c86]">
+                        {row.fechaRaw}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {row.ojo && (
+                        <span className="text-[10px] font-black uppercase px-1.5 py-0.5 rounded bg-[#e4f3f4] text-[#0e7c86] border border-[#c3e2e4]">
+                          {row.ojo}
+                        </span>
+                      )}
+                      <span
+                        className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                          row.origin === 'crm'
+                            ? 'bg-slate-100 text-slate-700 border-slate-200'
+                            : 'bg-teal-50 text-teal-800 border-teal-200'
+                        }`}
+                      >
+                        {row.origin === 'crm' ? 'CRM' : 'Geclisa'}
+                      </span>
+                      {formatLabel && (
+                        <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-white text-[#4d6675] border border-[#dde6ec]">
+                          {formatLabel}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
-                  {/* Detalle e informe */}
-                  <div className="md:col-span-6 space-y-1.5">
-                    <div className="font-extrabold text-sm text-[#16323f]">
-                      {tituloEstudio}
+                  {/* Detalle + tarjeta de estado IA */}
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <div className="font-extrabold text-sm text-[#16323f] break-words">
+                      {row.titulo}
                     </div>
-                    {notasEstudio ? (
+                    {row.notas ? (
                       <p className="text-xs text-[#16323f] bg-white p-2 rounded border border-[#eef3f6] whitespace-pre-wrap">
-                        {notasEstudio}
+                        {row.notas}
                       </p>
+                    ) : row.origin === 'geclisa' ? (
+                      <div className="text-[10px] text-[#728a99]">
+                        Archivo Geclisa #{row.geclisaAsId}
+                        {row.prestador ? ` · ${row.prestador}` : ''}
+                      </div>
                     ) : (
                       <p className="text-[11px] text-[#728a99] italic">Sin notas adicionales</p>
                     )}
-                    {est.geclisa_as_id && analysesByAsId[est.geclisa_as_id] && (
+                    {summary && (
                       <StudyAnalysisStatusCard
-                        summary={analysesByAsId[est.geclisa_as_id]}
+                        summary={summary}
                         onOpenAnalysis={id => setOpenAnalysisId(id)}
                       />
                     )}
                   </div>
 
-                  {/* Previsualización inline a la derecha + eliminar */}
-                  <div className="md:col-span-4 flex flex-col items-end gap-2">
-                    <div className="flex items-center gap-1.5 w-full justify-end">
-                      {est.archivo_url && (
-                        <a
-                          href={est.archivo_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0e7c86] hover:underline bg-white px-2 py-1 rounded border border-[#dde6ec]"
-                        >
-                          <Paperclip className="w-3 h-3" />
-                          Abrir archivo
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
+                  {/* Acciones */}
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end w-full md:w-auto shrink-0">
+                    {row.geclisaAsId ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenPdf({ as_id: row.geclisaAsId!, titulo: row.titulo })
+                        }
+                        className="px-2.5 py-1.5 bg-[#e4f3f4] text-[#0e7c86] font-bold rounded-lg hover:bg-[#c3e2e4] text-xs flex items-center gap-1"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        Ver
+                      </button>
+                    ) : row.crm?.archivo_url && isExternalSafeHttp(row.crm.archivo_url) ? (
+                      <a
+                        href={row.crm.archivo_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0e7c86] hover:underline bg-white px-2.5 py-1.5 rounded-lg border border-[#dde6ec]"
+                      >
+                        <Paperclip className="w-3 h-3" />
+                        Abrir archivo
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : null}
+
+                    {aiEnabled && row.geclisaAsId && (
+                      <button
+                        type="button"
+                        disabled={!row.isPdf || status === 'loading'}
+                        title={
+                          !row.isPdf
+                            ? 'El análisis IA solo admite PDF por el momento. Podés abrir el archivo con Ver.'
+                            : 'Analizar este estudio con IA'
+                        }
+                        onClick={() => {
+                          const opt = selectableOptionsByAsId[row.geclisaAsId!]
+                          if (opt) setLaunchStudies([opt])
+                        }}
+                        className="px-2.5 py-1.5 bg-[#0e7c86] hover:bg-[#0b666e] text-white font-bold rounded-lg text-xs flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Analizar IA
+                      </button>
+                    )}
+
+                    {row.origin === 'crm' && row.crm && (
                       <button
                         type="button"
                         onClick={() => {
-                          if (confirm('¿Desea eliminar este registro de estudio?')) {
-                            onDeleteEstudio(est.id)
+                          const msg = row.geclisaAsId
+                            ? '¿Eliminar este registro del CRM? El archivo original en Geclisa no se borra y seguirá apareciendo en la lista.'
+                            : '¿Desea eliminar este registro de estudio del CRM?'
+                          if (confirm(msg)) {
+                            void onDeleteEstudio(row.crm!.id)
                           }
                         }}
                         className="p-1.5 text-[#9db0bc] hover:text-red-600 hover:bg-red-50 rounded transition-colors"
-                        title="Eliminar estudio"
+                        title="Eliminar registro del CRM"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
-                    </div>
-                    {est.archivo_url && isImageUrl(est.archivo_url) && (
-                      <a href={est.archivo_url} target="_blank" rel="noopener noreferrer" className="block w-full">
-                        <img
-                          src={est.archivo_url}
-                          alt={tituloEstudio}
-                          className="w-full max-h-32 object-cover rounded border border-[#dde6ec] bg-white"
-                        />
-                      </a>
-                    )}
-                    {est.archivo_url && isPdfUrl(est.archivo_url) && (
-                      <iframe
-                        src={est.archivo_url}
-                        title={tituloEstudio}
-                        className="w-full h-32 rounded border border-[#dde6ec] bg-white"
-                      />
                     )}
                   </div>
                 </div>
@@ -259,15 +538,53 @@ export default function TabEstudios({
         )}
       </div>
 
+      {/* Barra flotante de selección múltiple */}
+      {aiEnabled && selectedAsIds.length > 0 && (
+        <div className="sticky bottom-2 z-30 mx-auto max-w-xl bg-[#16323f] text-white rounded-xl shadow-xl border border-[#2c5364] px-3.5 py-2 flex items-center justify-between gap-3 text-xs">
+          <span className="font-bold whitespace-nowrap">
+            {selectedAsIds.length} / 4 seleccionados
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedAsIds([])}
+              className="px-2.5 py-1 rounded-lg text-[#cfe3e5] hover:text-white font-semibold"
+            >
+              Limpiar selección
+            </button>
+            <button
+              type="button"
+              disabled={status === 'loading'}
+              onClick={() => {
+                const chosen = selectedAsIds
+                  .map(id => selectableOptionsByAsId[id])
+                  .filter(Boolean)
+                if (chosen.length > 0) setLaunchStudies(chosen)
+              }}
+              className="px-3 py-1 rounded-lg bg-[#0e7c86] hover:bg-[#129aa6] text-white font-bold flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Analizar seleccionados con IA
+            </button>
+          </div>
+        </div>
+      )}
+
+      <ClinicalAiLaunchModal
+        isOpen={Boolean(launchStudies && launchStudies.length > 0)}
+        studies={launchStudies || []}
+        analysesByAsId={analysesByAsId}
+        submitting={status === 'loading'}
+        onClose={() => setLaunchStudies(null)}
+        onLaunch={handleLaunchSubmit}
+      />
+
       <StudyAnalysisVerificationModal
         analysisId={openAnalysisId}
         onClose={() => setOpenAnalysisId(null)}
-        onChanged={() => void cargarAnalisis()}
-        onOpenPdf={asId => {
-          window.open(`${BACKEND_URL}/api/geclisa/archivos/${asId}/ver`, '_blank', 'noopener,noreferrer')
-        }}
+        onChanged={onRefreshAnalyses}
+        onOpenPdf={handleOpenAnalysisPdf}
       />
     </div>
   )
 }
-

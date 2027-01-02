@@ -23,13 +23,14 @@ async function parseError(res: Response): Promise<Error> {
 }
 
 export async function listPatientStudyAnalyses(
-  pacienteId: string
+  pacienteId: string,
+  signal?: AbortSignal
 ): Promise<ClinicalStudyAnalysisSummary[]> {
   if (!pacienteId) return []
   const headers = await getAuthHeaders()
   const res = await fetch(
     `${BACKEND_URL}/api/clinical-ai/patients/${encodeURIComponent(pacienteId)}/analyses`,
-    { headers }
+    { headers, signal }
   )
   if (!res.ok) throw await parseError(res)
   return res.json()

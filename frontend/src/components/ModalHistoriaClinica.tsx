@@ -33,6 +33,10 @@ import TabPedidosEstudios from './historia-clinica/tabs/TabPedidosEstudios'
 import TabConversacionHCE from './historia-clinica/tabs/TabConversacionHCE'
 import TabQuirofanoHCE from './historia-clinica/tabs/TabQuirofanoHCE'
 import TabGeclisaLegado from './historia-clinica/tabs/TabGeclisaLegado'
+import ModalVisorPdfGeclisa, { type VisorArchivoTarget } from './historia-clinica/ModalVisorPdfGeclisa'
+import { type ArchivoGeclisa, getUniqueGeclisaFiles } from './historia-clinica/studyMergeUtils'
+import { listPatientStudyAnalyses } from '@/lib/clinicalStudyAnalysesApi'
+import type { ClinicalStudyAnalysisSummary } from '@/types/clinicalAi'
 import { buildFallbackHceConfig, cuadrosConDatosNoVacios, DEFAULT_HCE_AJUSTES_GLOBALES } from './historia-clinica/catalogos'
 import { resolveCuadrosForMotivos } from './historia-clinica/hceResolver'
 import ModalTicketOCR from './historia-clinica/ocr/ModalTicketOCR'
@@ -171,6 +175,75 @@ export default function ModalHistoriaClinica({
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('farmacos')
   const [modalImpresionOpen, setModalImpresionOpen] = useState(false)
 
+  const [archivosGeclisa, setArchivosGeclisa] = useState<ArchivoGeclisa[]>([])
+  const [cargandoArchivosGeclisa, setCargandoArchivosGeclisa] = useState(false)
+  const [errorArchivosGeclisa, setErrorArchivosGeclisa] = useState('')
+  const [analysesByAsId, setAnalysesByAsId] = useState<Record<number, ClinicalStudyAnalysisSummary>>({})
+  const [visorArchivo, setVisorArchivo] = useState<VisorArchivoTarget | null>(null)
+  const geclisaAbortRef = useRef<AbortController | null>(null)
+  const analysesAbortRef = useRef<AbortController | null>(null)
+  const geclisaSeqRef = useRef(0)
+  const analysesSeqRef = useRef(0)
+
+  const cargarArchivosGeclisa = useCallback(async (targetQueryId: string | number | null | undefined) => {
+    geclisaAbortRef.current?.abort()
+    if (!targetQueryId) {
+      setArchivosGeclisa([])
+      setErrorArchivosGeclisa('')
+      setCargandoArchivosGeclisa(false)
+      return
+    }
+    const seq = ++geclisaSeqRef.current
+    const controller = new AbortController()
+    geclisaAbortRef.current = controller
+    setCargandoArchivosGeclisa(true)
+    setErrorArchivosGeclisa('')
+    try {
+      const headers = await getAuthHeaders()
+      const res = await fetch(
+        `${BACKEND_URL}/api/geclisa/pacientes/${encodeURIComponent(targetQueryId)}/archivos`,
+        { headers, signal: controller.signal }
+      )
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null)
+        throw new Error(errData?.detail || `Error ${res.status}`)
+      }
+      const json = await res.json()
+      if (geclisaSeqRef.current !== seq) return
+      setArchivosGeclisa(Array.isArray(json?.archivos) ? json.archivos : [])
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || geclisaSeqRef.current !== seq) return
+      setErrorArchivosGeclisa(err?.message || 'No se pudo conectar con Geclisa.')
+    } finally {
+      if (geclisaSeqRef.current === seq) {
+        setCargandoArchivosGeclisa(false)
+      }
+    }
+  }, [])
+
+  const cargarAnalisisPaciente = useCallback(async (targetPacienteId: string | null | undefined) => {
+    analysesAbortRef.current?.abort()
+    if (!targetPacienteId) {
+      setAnalysesByAsId({})
+      return
+    }
+    const seq = ++analysesSeqRef.current
+    const controller = new AbortController()
+    analysesAbortRef.current = controller
+    try {
+      const list = await listPatientStudyAnalyses(targetPacienteId, controller.signal)
+      if (analysesSeqRef.current !== seq) return
+      const map: Record<number, ClinicalStudyAnalysisSummary> = {}
+      for (const item of list) {
+        map[Number(item.geclisa_as_id)] = item
+      }
+      setAnalysesByAsId(map)
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return
+      // Silencioso para no bloquear la vista si falla lectura de análisis
+    }
+  }, [])
+
   const handleOpenDrawer = (tab: DrawerTab) => {
     setDrawerTab(tab)
     setDrawerOpen(true)
@@ -183,12 +256,24 @@ export default function ModalHistoriaClinica({
     if (isOpen && paciente?.id) {
       isInitialLoad.current = true
       cargarHistoriaCompleta(paciente.id)
+      const qId = paciente.geclisa_ficha_id || paciente.id || paciente.dni
+      void cargarArchivosGeclisa(qId)
+      if (process.env.NEXT_PUBLIC_CLINICAL_AI_ENABLED === 'true') {
+        void cargarAnalisisPaciente(paciente.id)
+      }
     } else {
+      geclisaAbortRef.current?.abort()
+      analysesAbortRef.current?.abort()
       setPacienteData(null)
       setHistoriaData(null)
       setConsultas([])
       setConsultaActivaId(null)
       setEstudios([])
+      setArchivosGeclisa([])
+      setErrorArchivosGeclisa('')
+      setCargandoArchivosGeclisa(false)
+      setAnalysesByAsId({})
+      setVisorArchivo(null)
       setRecetasAnteojos([])
       setRecetasFarmacos([])
       setPedidosEstudios([])
@@ -196,7 +281,11 @@ export default function ModalHistoriaClinica({
       setActiveTab('evolucion')
       setUltimoGuardado(null)
     }
-  }, [isOpen, paciente?.id])
+    return () => {
+      geclisaAbortRef.current?.abort()
+      analysesAbortRef.current?.abort()
+    }
+  }, [isOpen, paciente?.id, paciente?.geclisa_ficha_id, paciente?.dni, cargarArchivosGeclisa, cargarAnalisisPaciente])
 
   const cargarHistoriaCompleta = async (pacienteId: string) => {
     setCargando(true)
@@ -1596,7 +1685,8 @@ export default function ModalHistoriaClinica({
               <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-extrabold ${
                 activeTab === 'estudios' ? 'bg-[#e4f3f4] text-[#0e7c86]' : 'bg-[#b6c7d2] text-[#2c4453]'
               }`}>
-                {estudios.length}
+                {estudios.length + getUniqueGeclisaFiles(estudios, archivosGeclisa).length}
+                {cargandoArchivosGeclisa ? '…' : ''}
               </span>
             </button>
 
@@ -1773,9 +1863,64 @@ export default function ModalHistoriaClinica({
               {activeTab === 'estudios' && (
                 <TabEstudios
                   pacienteId={paciente.id}
+                  pacienteNombre={paciente.nombre}
+                  consultaId={consultaActiva?.id || null}
+                  canApplyDraft={Boolean(consultaActiva && !isConsultaBloqueadaDefinitiva(consultaActiva))}
+                  applyDisabledReason={
+                    !consultaActiva
+                      ? 'No hay una consulta activa para aplicar el borrador.'
+                      : isConsultaBloqueadaDefinitiva(consultaActiva)
+                      ? 'La consulta activa está firmada/cerrada. Creá una nueva consulta para aplicar el borrador.'
+                      : undefined
+                  }
                   estudios={estudios}
+                  archivosGeclisa={archivosGeclisa}
+                  cargandoGeclisa={cargandoArchivosGeclisa}
+                  errorGeclisa={errorArchivosGeclisa}
+                  onRetryGeclisa={() =>
+                    void cargarArchivosGeclisa(
+                      pacienteData?.geclisa_ficha_id || paciente.geclisa_ficha_id || paciente.id || paciente.dni
+                    )
+                  }
+                  analysesByAsId={analysesByAsId}
+                  onRefreshAnalyses={() => void cargarAnalisisPaciente(paciente.id)}
+                  onOpenPdf={archivo => setVisorArchivo(archivo)}
                   onAddEstudio={handleAddEstudio}
                   onDeleteEstudio={handleDeleteEstudio}
+                  onApplyDraftToConsulta={
+                    consultaActiva && !isConsultaBloqueadaDefinitiva(consultaActiva)
+                      ? ({ evolution, conclusions }) => {
+                          const existingObs = consultaActiva.observaciones_consulta || ''
+                          const mergedObs = evolution
+                            ? existingObs
+                              ? `${existingObs}\n\n${evolution}`
+                              : evolution
+                            : existingObs
+                          const existingDx = consultaActiva.conducta?.dx_presuntivo || ''
+                          const mergedDx = conclusions
+                            ? existingDx
+                              ? `${existingDx}\n${conclusions}`
+                              : conclusions
+                            : existingDx
+                          const nextCuadros = Array.from(
+                            new Set<CuadroKey>([
+                              ...(consultaActiva.cuadros_activos || []),
+                              ...(evolution ? (['motivo_observaciones'] as CuadroKey[]) : []),
+                              ...(conclusions ? (['conducta'] as CuadroKey[]) : [])
+                            ])
+                          )
+                          handleUpdateConsultaActiva({
+                            observaciones_consulta: mergedObs,
+                            conducta: {
+                              ...(consultaActiva.conducta || {}),
+                              dx_presuntivo: mergedDx
+                            },
+                            cuadros_activos: nextCuadros
+                          })
+                          setActiveTab('evolucion')
+                        }
+                      : undefined
+                  }
                 />
               )}
 
@@ -1885,49 +2030,31 @@ export default function ModalHistoriaClinica({
                     id: paciente.id,
                     nombre: paciente.nombre,
                     dni: paciente.dni,
-                    geclisa_ficha_id: paciente.geclisa_ficha_id
+                    geclisa_ficha_id: pacienteData?.geclisa_ficha_id ?? paciente.geclisa_ficha_id
                   }}
-                  consultaId={consultaActiva?.id || null}
                   initialSubTab={initialSubTab}
-                  onApplyDraftToConsulta={
-                    consultaActiva
-                      ? ({ evolution, conclusions }) => {
-                          const existingObs = consultaActiva.observaciones_consulta || ''
-                          const mergedObs = evolution
-                            ? existingObs
-                              ? `${existingObs}\n\n${evolution}`
-                              : evolution
-                            : existingObs
-                          const existingDx = consultaActiva.conducta?.dx_presuntivo || ''
-                          const mergedDx = conclusions
-                            ? existingDx
-                              ? `${existingDx}\n${conclusions}`
-                              : conclusions
-                            : existingDx
-                          const nextCuadros = Array.from(
-                            new Set<CuadroKey>([
-                              ...(consultaActiva.cuadros_activos || []),
-                              ...(evolution ? (['motivo_observaciones'] as CuadroKey[]) : []),
-                              ...(conclusions ? (['conducta'] as CuadroKey[]) : [])
-                            ])
-                          )
-                          handleUpdateConsultaActiva({
-                            observaciones_consulta: mergedObs,
-                            conducta: {
-                              ...(consultaActiva.conducta || {}),
-                              dx_presuntivo: mergedDx
-                            },
-                            cuadros_activos: nextCuadros
-                          })
-                          setActiveTab('evolucion')
-                        }
-                      : undefined
+                  archivosGeclisa={archivosGeclisa}
+                  cargandoArchivos={cargandoArchivosGeclisa}
+                  errorArchivos={errorArchivosGeclisa}
+                  onRetryArchivos={() =>
+                    void cargarArchivosGeclisa(
+                      pacienteData?.geclisa_ficha_id || paciente.geclisa_ficha_id || paciente.id || paciente.dni
+                    )
                   }
+                  analysesByAsId={analysesByAsId}
+                  onRefreshAnalyses={() => void cargarAnalisisPaciente(paciente.id)}
+                  onOpenPdf={archivo => setVisorArchivo(archivo)}
+                  onGoToEstudios={() => setActiveTab('estudios')}
                 />
               )}
             </>
           )}
         </div>
+
+        <ModalVisorPdfGeclisa
+          archivo={visorArchivo}
+          onClose={() => setVisorArchivo(null)}
+        />
 
         {consultaActiva && modalOcrOpen && (
           <ModalTicketOCR

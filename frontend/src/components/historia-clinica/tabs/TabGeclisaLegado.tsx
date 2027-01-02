@@ -1,35 +1,25 @@
 'use client'
 
-import React, { useState, useEffect } from 'react'
-import { 
-  FileHeart, 
-  RefreshCw, 
-  Loader2, 
-  Search, 
-  Calendar, 
-  Clock, 
-  UserCheck, 
-  AlertCircle, 
-  FileQuestion,
+import React, { useEffect, useState } from 'react'
+import {
+  AlertCircle,
+  ArrowRight,
   ChevronDown,
   ChevronUp,
-  FileText,
-  Pill,
-  ChevronsUpDown,
-  ChevronsDownUp,
-  FolderDown,
-  ExternalLink,
   Eye,
-  Maximize2,
-  Minimize2,
-  X
+  FileHeart,
+  Loader2,
+  Pill,
+  RefreshCw,
+  Search,
+  FolderDown,
 } from 'lucide-react'
 import { BACKEND_URL, getAuthHeaders } from '@/lib/api'
-import { listPatientStudyAnalyses } from '@/lib/clinicalStudyAnalysesApi'
 import type { ClinicalStudyAnalysisSummary } from '@/types/clinicalAi'
-import ClinicalAiStudyAssistant from '../ClinicalAiStudyAssistant'
 import StudyAnalysisStatusCard from '../StudyAnalysisStatusCard'
 import StudyAnalysisVerificationModal from '../StudyAnalysisVerificationModal'
+import type { ArchivoGeclisa } from '../studyMergeUtils'
+import type { VisorArchivoTarget } from '../ModalVisorPdfGeclisa'
 
 type TabTipo = 'evoluciones' | 'indicaciones' | 'archivos'
 
@@ -58,17 +48,6 @@ interface IndicacionMedica {
   plantilla: string
 }
 
-interface ArchivoGeclisa {
-  as_id: number
-  fecha: string
-  hora?: string
-  titulo: string
-  prestador: string
-  clase: string
-  formato: string
-  url?: string
-}
-
 interface TabGeclisaLegadoProps {
   paciente: {
     id: string
@@ -76,16 +55,28 @@ interface TabGeclisaLegadoProps {
     dni?: string | null
     geclisa_ficha_id?: number | null
   }
-  consultaId?: string | null
   initialSubTab?: TabTipo
-  onApplyDraftToConsulta?: (draft: { evolution: string; conclusions: string }) => void
+  archivosGeclisa: ArchivoGeclisa[]
+  cargandoArchivos: boolean
+  errorArchivos: string
+  onRetryArchivos: () => void
+  analysesByAsId: Record<number, ClinicalStudyAnalysisSummary>
+  onRefreshAnalyses: () => void
+  onOpenPdf: (archivo: VisorArchivoTarget) => void
+  onGoToEstudios: () => void
 }
 
 export default function TabGeclisaLegado({
   paciente,
-  consultaId,
   initialSubTab,
-  onApplyDraftToConsulta,
+  archivosGeclisa,
+  cargandoArchivos,
+  errorArchivos,
+  onRetryArchivos,
+  analysesByAsId,
+  onRefreshAnalyses,
+  onOpenPdf,
+  onGoToEstudios,
 }: TabGeclisaLegadoProps) {
   const [activeTab, setActiveTab] = useState<TabTipo>(initialSubTab || 'evoluciones')
 
@@ -94,52 +85,24 @@ export default function TabGeclisaLegado({
       setActiveTab(initialSubTab)
     }
   }, [initialSubTab])
+
   const [cargandoEvoluciones, setCargandoEvoluciones] = useState(false)
   const [cargandoIndicaciones, setCargandoIndicaciones] = useState(false)
-  const [cargandoArchivos, setCargandoArchivos] = useState(false)
-
   const [dataHc, setDataHc] = useState<{ evoluciones_recientes?: EvolucionClinica[] } | null>(null)
   const [dataInd, setDataInd] = useState<{ indicaciones?: IndicacionMedica[] } | null>(null)
-  const [dataArchivos, setDataArchivos] = useState<{ archivos: ArchivoGeclisa[] } | null>(null)
-
   const [errorHc, setErrorHc] = useState('')
   const [errorInd, setErrorInd] = useState('')
-  const [errorArchivos, setErrorArchivos] = useState('')
   const [busqueda, setBusqueda] = useState('')
   const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>({})
-
-  const [archivoVisor, setArchivoVisor] = useState<ArchivoGeclisa | null>(null)
-  const [visorPantallaCompleta, setVisorPantallaCompleta] = useState(false)
-  const [blobUrl, setBlobUrl] = useState<string | null>(null)
-  const [cargandoVisor, setCargandoVisor] = useState(false)
-  const [errorVisor, setErrorVisor] = useState('')
-  const [analysesByAsId, setAnalysesByAsId] = useState<Record<number, ClinicalStudyAnalysisSummary>>({})
   const [openAnalysisId, setOpenAnalysisId] = useState<string | null>(null)
-
-  const cargarAnalisisPaciente = async (targetPacienteId = paciente.id) => {
-    if (!targetPacienteId) return
-    try {
-      const list = await listPatientStudyAnalyses(targetPacienteId)
-      const map: Record<number, ClinicalStudyAnalysisSummary> = {}
-      for (const item of list) {
-        map[Number(item.geclisa_as_id)] = item
-      }
-      setAnalysesByAsId(map)
-    } catch {
-      // Silencioso para no bloquear la vista de archivos si el backend aún no tiene la migración
-    }
-  }
 
   const queryId = paciente.geclisa_ficha_id || paciente.id || paciente.dni
 
   useEffect(() => {
     setDataHc(null)
     setDataInd(null)
-    setDataArchivos(null)
     setErrorHc('')
     setErrorInd('')
-    setErrorArchivos('')
-    setAnalysesByAsId({})
     setOpenAnalysisId(null)
   }, [paciente.id, paciente.geclisa_ficha_id])
 
@@ -148,63 +111,8 @@ export default function TabGeclisaLegado({
       void cargarEvoluciones()
     } else if (activeTab === 'indicaciones' && !dataInd && !cargandoIndicaciones && !errorInd) {
       void cargarIndicaciones()
-    } else if (activeTab === 'archivos' && !dataArchivos && !cargandoArchivos && !errorArchivos) {
-      void cargarArchivos()
     }
-  }, [activeTab, paciente.id, paciente.geclisa_ficha_id, dataHc, dataInd, dataArchivos, cargandoEvoluciones, cargandoIndicaciones, cargandoArchivos, errorHc, errorInd, errorArchivos])
-
-  useEffect(() => {
-    if (activeTab === 'archivos' && paciente.id) {
-      void cargarAnalisisPaciente(paciente.id)
-    }
-  }, [activeTab, paciente.id])
-
-  useEffect(() => {
-    if (!archivoVisor) {
-      if (blobUrl) {
-        URL.revokeObjectURL(blobUrl)
-        setBlobUrl(null)
-      }
-      setErrorVisor('')
-      setCargandoVisor(false)
-      return
-    }
-
-    let isMounted = true
-    const cargarBlob = async () => {
-      setCargandoVisor(true)
-      setErrorVisor('')
-      try {
-        const headers = await getAuthHeaders()
-        const res = await fetch(`${BACKEND_URL}/api/geclisa/archivos/${archivoVisor.as_id}/ver`, {
-          headers
-        })
-        if (!res.ok) {
-          const errData = await res.json().catch(() => null)
-          throw new Error(errData?.detail || `Error HTTP ${res.status} al obtener archivo`)
-        }
-        const blob = await res.blob()
-        if (isMounted) {
-          const url = URL.createObjectURL(blob)
-          setBlobUrl(url)
-        }
-      } catch (err: any) {
-        if (isMounted) {
-          setErrorVisor(err.message || 'No se pudo cargar el archivo desde Geclisa.')
-        }
-      } finally {
-        if (isMounted) {
-          setCargandoVisor(false)
-        }
-      }
-    }
-
-    cargarBlob()
-
-    return () => {
-      isMounted = false
-    }
-  }, [archivoVisor])
+  }, [activeTab, paciente.id, paciente.geclisa_ficha_id, dataHc, dataInd, cargandoEvoluciones, cargandoIndicaciones, errorHc, errorInd])
 
   const cargarEvoluciones = async () => {
     if (!queryId) return
@@ -213,7 +121,7 @@ export default function TabGeclisaLegado({
     try {
       const headers = await getAuthHeaders()
       const res = await fetch(`${BACKEND_URL}/api/geclisa/pacientes/${encodeURIComponent(queryId)}/historia-clinica`, {
-        headers
+        headers,
       })
       if (!res.ok) {
         const errData = await res.json().catch(() => null)
@@ -235,7 +143,7 @@ export default function TabGeclisaLegado({
     try {
       const headers = await getAuthHeaders()
       const res = await fetch(`${BACKEND_URL}/api/geclisa/pacientes/${encodeURIComponent(queryId)}/indicaciones`, {
-        headers
+        headers,
       })
       if (!res.ok) {
         const errData = await res.json().catch(() => null)
@@ -250,40 +158,26 @@ export default function TabGeclisaLegado({
     }
   }
 
-  const cargarArchivos = async () => {
-    if (!queryId) return
-    setCargandoArchivos(true)
-    setErrorArchivos('')
-    try {
-      const headers = await getAuthHeaders()
-      const res = await fetch(`${BACKEND_URL}/api/geclisa/pacientes/${encodeURIComponent(queryId)}/archivos`, {
-        headers
-      })
-      if (!res.ok) {
-        const errData = await res.json().catch(() => null)
-        throw new Error(errData?.detail || `Error ${res.status}`)
-      }
-      const data = await res.json()
-      setDataArchivos(data)
-    } catch (err: any) {
-      setErrorArchivos(err.message || 'No se pudo conectar con Geclisa.')
-    } finally {
-      setCargandoArchivos(false)
-    }
-  }
-
   const toggleExpand = (id: string) => {
     setExpandedItems(prev => ({ ...prev, [id]: !prev[id] }))
   }
 
+  const filteredArchivos = busqueda.trim()
+    ? archivosGeclisa.filter(a =>
+        `${a.titulo || ''} ${a.clase || ''} ${a.fecha || ''}`
+          .toLowerCase()
+          .includes(busqueda.trim().toLowerCase())
+      )
+    : archivosGeclisa
+
   return (
     <div className="space-y-3 text-[#16323f]">
       {/* Selector de subpestañas */}
-      <div className="flex items-center justify-between border-b border-[#dde6ec] pb-2">
+      <div className="flex items-center justify-between border-b border-[#dde6ec] pb-2 gap-2 flex-wrap">
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => { setActiveTab('evoluciones'); if (!dataHc) cargarEvoluciones() }}
+            onClick={() => setActiveTab('evoluciones')}
             className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
               activeTab === 'evoluciones'
                 ? 'bg-[#0e7c86] text-white shadow-sm'
@@ -295,7 +189,7 @@ export default function TabGeclisaLegado({
           </button>
           <button
             type="button"
-            onClick={() => { setActiveTab('indicaciones'); if (!dataInd) cargarIndicaciones() }}
+            onClick={() => setActiveTab('indicaciones')}
             className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
               activeTab === 'indicaciones'
                 ? 'bg-[#0e7c86] text-white shadow-sm'
@@ -319,7 +213,6 @@ export default function TabGeclisaLegado({
           </button>
         </div>
 
-        {/* Buscador */}
         <div className="relative w-64">
           <Search className="w-3.5 h-3.5 absolute left-2.5 top-2 text-[#9db0bc]" />
           <input
@@ -332,7 +225,6 @@ export default function TabGeclisaLegado({
         </div>
       </div>
 
-      {/* Contenido según subpestaña */}
       {activeTab === 'evoluciones' && (
         <div className="space-y-2">
           {cargandoEvoluciones ? (
@@ -429,30 +321,45 @@ export default function TabGeclisaLegado({
       )}
 
       {activeTab === 'archivos' && (
-        <div className="space-y-2">
+        <div className="space-y-3">
+          <div className="bg-[#eef7f8] border border-[#cfe3e5] rounded-lg px-3 py-2 flex items-center justify-between gap-2 text-xs">
+            <span className="text-[#16323f]">
+              Vista de consulta histórica (<b>solo lectura</b>). Para analizar estudios con IA o combinarlos, ir a <b>Estudios</b>.
+            </span>
+            <button
+              type="button"
+              onClick={onGoToEstudios}
+              className="px-2.5 py-1 rounded-lg bg-[#0e7c86] hover:bg-[#0b666e] text-white font-bold text-[11px] flex items-center gap-1 shrink-0"
+            >
+              Ir a Estudios
+              <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
+
           {cargandoArchivos ? (
             <div className="py-12 text-center text-xs text-[#728a99] flex items-center justify-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin text-[#0e7c86]" />
               Consultando archivos en Geclisa...
             </div>
           ) : errorArchivos ? (
-            <div className="p-4 bg-red-50 text-red-600 rounded-lg text-xs border border-red-200">
-              {errorArchivos}
+            <div className="p-3 bg-red-50 text-red-600 rounded-lg text-xs border border-red-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{errorArchivos}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onRetryArchivos}
+                className="px-2 py-1 rounded bg-white border border-red-200 font-bold flex items-center gap-1"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Reintentar
+              </button>
             </div>
-          ) : dataArchivos?.archivos?.length ? (
-            <div className="space-y-3">
-              <ClinicalAiStudyAssistant
-                pacienteId={paciente.id}
-                pacienteNombre={paciente.nombre}
-                consultaId={consultaId}
-                archivos={dataArchivos.archivos}
-                analysesByAsId={analysesByAsId}
-                onAnalysesUpdated={() => void cargarAnalisisPaciente()}
-                onApplyDraftToConsulta={onApplyDraftToConsulta}
-              />
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              {dataArchivos.archivos.map(arch => {
-                const summary = analysesByAsId[arch.as_id]
+          ) : filteredArchivos.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {filteredArchivos.map(arch => {
+                const summary = analysesByAsId[Number(arch.as_id)]
                 return (
                   <div
                     key={arch.as_id}
@@ -467,7 +374,7 @@ export default function TabGeclisaLegado({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setArchivoVisor(arch)}
+                        onClick={() => onOpenPdf({ as_id: arch.as_id, titulo: arch.titulo })}
                         className="px-2.5 py-1 bg-[#e4f3f4] text-[#0e7c86] font-bold rounded hover:bg-[#c3e2e4] text-xs flex items-center gap-1 shrink-0"
                       >
                         <Eye className="w-3.5 h-3.5" />
@@ -483,7 +390,6 @@ export default function TabGeclisaLegado({
                   </div>
                 )
               })}
-              </div>
             </div>
           ) : (
             <div className="py-8 text-center text-xs text-[#728a99] italic">
@@ -493,88 +399,15 @@ export default function TabGeclisaLegado({
         </div>
       )}
 
-      {/* Visor modal de archivo */}
       <StudyAnalysisVerificationModal
         analysisId={openAnalysisId}
         onClose={() => setOpenAnalysisId(null)}
-        onChanged={() => void cargarAnalisisPaciente()}
+        onChanged={onRefreshAnalyses}
         onOpenPdf={asId => {
-          const found = dataArchivos?.archivos?.find(a => a.as_id === asId)
-          if (found) {
-            setArchivoVisor(found)
-          }
+          const found = archivosGeclisa.find(a => Number(a.as_id) === Number(asId))
+          onOpenPdf({ as_id: asId, titulo: found?.titulo || `Estudio #${asId}` })
         }}
       />
-      {archivoVisor && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className={`bg-white rounded-xl shadow-2xl flex flex-col overflow-hidden ${
-            visorPantallaCompleta ? 'w-full h-full' : 'w-full max-w-4xl h-[85vh]'
-          }`}>
-            <div className="flex items-center justify-between px-4 py-2.5 border-b bg-[#f7fafb]">
-              <span className="font-bold text-xs truncate max-w-md">{archivoVisor.titulo}</span>
-              <div className="flex items-center gap-2">
-                {blobUrl && (
-                  <a
-                    href={blobUrl}
-                    download={archivoVisor.titulo || `archivo_${archivoVisor.as_id}`}
-                    className="p-1 text-[#728a99] hover:text-[#0e7c86]"
-                    title="Descargar documento"
-                  >
-                    <FolderDown className="w-4 h-4" />
-                  </a>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setVisorPantallaCompleta(!visorPantallaCompleta)}
-                  className="p-1 text-[#728a99] hover:text-[#16323f]"
-                  title={visorPantallaCompleta ? 'Reducir' : 'Pantalla completa'}
-                >
-                  {visorPantallaCompleta ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setArchivoVisor(null)}
-                  className="p-1 text-[#728a99] hover:text-[#16323f]"
-                  title="Cerrar visor"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 bg-gray-100 p-2 flex flex-col items-center justify-center">
-              {cargandoVisor ? (
-                <div className="flex flex-col items-center gap-3 text-[#728a99]">
-                  <Loader2 className="w-8 h-8 animate-spin text-[#0e7c86]" />
-                  <span className="text-xs font-semibold">Descargando y preparando archivo desde Geclisa...</span>
-                </div>
-              ) : errorVisor ? (
-                <div className="flex flex-col items-center gap-3 text-red-600 p-6 text-center max-w-md bg-red-50 border border-red-200 rounded-lg">
-                  <AlertCircle className="w-8 h-8 text-red-500" />
-                  <span className="text-xs font-semibold">{errorVisor}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const curr = archivoVisor
-                      setArchivoVisor(null)
-                      setTimeout(() => setArchivoVisor(curr), 50)
-                    }}
-                    className="mt-2 px-3 py-1 bg-red-600 text-white rounded text-xs font-bold hover:bg-red-700"
-                  >
-                    Reintentar
-                  </button>
-                </div>
-              ) : (
-                <iframe
-                  src={blobUrl || `${BACKEND_URL}/api/geclisa/archivos/${archivoVisor.as_id}/ver`}
-                  className="w-full h-full rounded border border-gray-300"
-                  title={archivoVisor.titulo}
-                />
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   )
 }
-

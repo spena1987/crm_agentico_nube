@@ -25,8 +25,7 @@ export default function ClinicalAiFloatingBar() {
 
   const handleOpenHce = () => {
     void openPatientHce(visibleJob.paciente_id, undefined, {
-      initialTab: 'geclisa',
-      initialSubTab: 'archivos',
+      initialTab: 'estudios',
       initialConsultaId: visibleJob.consulta_id || undefined,
     })
   }
@@ -62,9 +61,10 @@ export default function ClinicalAiFloatingBar() {
         <button
           type="button"
           onClick={handleOpenHce}
-          className="px-2.5 py-1 rounded-lg bg-[#0e7c86] hover:bg-[#129aa6] text-white font-bold text-[11px] shrink-0 transition-colors"
+          className="px-2.5 py-1 rounded-lg bg-[#0e7c86] hover:bg-[#129aa6] text-white font-bold text-[11px] shrink-0 whitespace-nowrap transition-colors"
         >
-          Abrir HCE
+          <span className="hidden sm:inline">Abrir HCE · Estudios</span>
+          <span className="sm:hidden">Estudios</span>
         </button>
       )}
 

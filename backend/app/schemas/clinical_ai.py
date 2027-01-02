@@ -98,7 +98,7 @@ class ClinicalAnalysisRequest(BaseModel):
     paciente_id: str = Field(..., min_length=1, max_length=120)
     consulta_id: Optional[str] = Field(default=None, max_length=120)
     studies: List[StudyRef] = Field(..., min_length=1, max_length=4)
-    consulta_notes: Optional[str] = Field(default=None, max_length=2000)
+    consulta_notes: Optional[str] = Field(default=None, max_length=1000)
 
     @field_validator("studies")
     @classmethod
