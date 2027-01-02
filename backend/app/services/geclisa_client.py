@@ -2537,7 +2537,26 @@ class GeclisaClient:
             res.raise_for_status()
             data = res.json()
             items = data if isinstance(data, list) else data.get("data", [])
-            return items
+
+            def _fix_mojibake(val: Any) -> Any:
+                if not isinstance(val, str) or ("Ã" not in val and "Â" not in val):
+                    return val
+                try:
+                    return val.encode("latin-1").decode("utf-8")
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    return val
+
+            normalized = []
+            for item in items:
+                if isinstance(item, dict):
+                    fixed = dict(item)
+                    for key in ("acNombre", "titulo", "observaciones", "preNombre", "clase"):
+                        if key in fixed:
+                            fixed[key] = _fix_mojibake(fixed[key])
+                    normalized.append(fixed)
+                else:
+                    normalized.append(item)
+            return normalized
         except Exception as e:
             logger.error(f"Error listando archivos de historia clínica para Ficha #{ficha_id}: {e}")
             return []

@@ -46,3 +46,8 @@ Thumbs.db
 *.tsbuildinfo
 backend/whatsapp_service/sessions/
 
+# Playwright E2E
+frontend/playwright/.auth/
+frontend/playwright-report/
+frontend/test-results/
+

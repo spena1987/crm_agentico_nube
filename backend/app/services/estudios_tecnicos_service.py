@@ -299,12 +299,9 @@ def _validate_fecha_iso_art(fecha_iso: Optional[str]) -> str:
 def _resolve_authenticated_user(request: Request) -> Tuple[Optional[str], str]:
     user_state = getattr(request.state, "user", None) or {}
     uid = user_state.get("sub") or user_state.get("id")
-    uname = (
-        user_state.get("nombre_completo")
-        or user_state.get("name")
-        or user_state.get("email")
-        or ""
-    )
+    # No usar email como nombre visible: dejar que _resolve_tecnico_credentials consulte
+    # `nombre_completo` / `geclisa_prestador_nombre` en public.usuarios_perfil.
+    uname = user_state.get("nombre_completo") or user_state.get("name") or ""
     return (str(uid).strip() if uid else None), str(uname).strip()
 
 
@@ -341,8 +338,9 @@ def _resolve_tecnico_credentials(
     """
     resolved_pre_id = tecnico_pre_id
     resolved_name = (usuario_nombre or "").strip()
+    name_is_email = "@" in resolved_name
 
-    if usuario_id and supabase and (not resolved_pre_id or not resolved_name):
+    if usuario_id and supabase and (not resolved_pre_id or not resolved_name or name_is_email):
         try:
             u_res = (
                 supabase.table("usuarios_perfil")
@@ -355,8 +353,14 @@ def _resolve_tecnico_credentials(
                 row = u_res.data[0]
                 if not resolved_pre_id and row.get("geclisa_pre_id"):
                     resolved_pre_id = int(row["geclisa_pre_id"])
-                if not resolved_name:
-                    resolved_name = row.get("nombre_completo") or row.get("geclisa_prestador_nombre") or "Técnico Oftalmólogo"
+                if not resolved_name or name_is_email:
+                    db_name = (row.get("nombre_completo") or row.get("geclisa_prestador_nombre") or "").strip()
+                    if db_name and "@" not in db_name:
+                        resolved_name = db_name
+                    elif row.get("geclisa_prestador_nombre"):
+                        resolved_name = str(row["geclisa_prestador_nombre"]).strip()
+                    elif not resolved_name:
+                        resolved_name = "Profesional"
         except Exception as e:
             logger.warning(f"[Estudios] No se pudo consultar usuarios_perfil para {usuario_id}: {e}")
 

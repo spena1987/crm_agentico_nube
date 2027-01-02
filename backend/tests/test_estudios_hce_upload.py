@@ -333,3 +333,126 @@ async def test_editar_rejects_hce_studies_with_403():
                 payload=svc.EditarEstudioPayload(tipo_estudio="Pentacam"),
             )
     assert exc_403.value.status_code == 403
+
+
+def test_resolve_user_and_credentials_never_use_email_as_display_name():
+    req = SimpleNamespace(
+        state=SimpleNamespace(user={"sub": "u-smauro", "email": "smauro@interno.centrovision.local"}),
+        headers={},
+    )
+    uid, uname = svc._resolve_authenticated_user(req)
+    assert uid == "u-smauro"
+    assert uname == ""
+
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(
+        data=[{
+            "nombre_completo": "smauro@interno.centrovision.local",
+            "geclisa_pre_id": 928,
+            "geclisa_prestador_nombre": "MAURO, SUSANA",
+        }]
+    )
+    with patch.object(svc, "supabase", fake_sb):
+        pre_id, nombre = svc._resolve_tecnico_credentials(
+            usuario_id="u-smauro",
+            tecnico_pre_id=None,
+            usuario_nombre="smauro@interno.centrovision.local",
+        )
+    assert pre_id == 928
+    assert nombre == "MAURO, SUSANA"
+    assert "@" not in nombre
+
+
+def test_geclisa_listar_archivos_fixes_latin1_utf8_mojibake():
+    client = GeclisaClient()
+    mojibake_clinicos = "Clínicos".encode("utf-8").decode("latin-1")
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = [
+        {"asId": 1, "acNombre": mojibake_clinicos, "titulo": "Estudio Clínico", "preNombre": "PEÑA, JUAN"},
+        {"asId": 2, "acNombre": "Clínicos", "titulo": "OCT", "preNombre": "MAURO, SUSANA"},
+    ]
+
+    with (
+        patch.object(client, "_obtener_token", return_value="tok"),
+        patch.object(client, "_do_request", return_value=fake_resp),
+    ):
+        items = client.listar_archivos_historia_clinica(242646)
+
+    assert items[0]["acNombre"] == "Clínicos"
+    assert items[0]["titulo"] == "Estudio Clínico"
+    assert items[1]["acNombre"] == "Clínicos"
+
+
+def test_validate_fecha_iso_art_midnight_boundary():
+    from datetime import datetime, timezone, timedelta
+    # Simula 22:30 ART del 2027-01-02 (que en UTC ya es 2027-01-03 01:30)
+    fake_art_now = datetime(2027, 1, 2, 22, 30, tzinfo=timezone(timedelta(hours=-3)))
+    with patch.object(svc, "get_argentina_now", return_value=fake_art_now):
+        assert svc._validate_fecha_iso_art("2027-01-02") == "2027-01-02"
+        with pytest.raises(HTTPException) as exc:
+            svc._validate_fecha_iso_art("2027-01-03")
+        assert exc.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_enviar_hce_rejects_batch_over_19_mib():
+    oversized = b"0" * (19 * 1024 * 1024 + 1)
+    up = _make_upload("big.pdf", oversized, "application/pdf")
+    with patch.object(svc, "_resolve_tecnico_credentials", return_value=(928, "MAURO, SUSANA")):
+        with pytest.raises(HTTPException) as exc_400:
+            await svc.enviar_y_archivar_estudio_oftalmologico(
+                request=_make_request("u-smauro", "MAURO, SUSANA"),
+                files=[up],
+                dni="33516799",
+                nombre_paciente="PEÑA, JUAN SEBASTIAN",
+                telefono="",
+                geclisa_ficha_id=242646,
+                tipo_estudio="OCT",
+                ojo="AO",
+                observaciones="",
+                fecha_iso="2027-01-02",
+                origen="hce",
+                enviar_whatsapp=False,
+                aplicar_caratula=False,
+                guardar_en_geclisa=True,
+                unificar_en_pdf=False,
+                grilla_2x2=False,
+                geclisa_pac_id=None,
+                client_request_id="req-big-1",
+            )
+    assert exc_400.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_anular_hce_fails_closed_on_missing_auth_or_null_author():
+    with pytest.raises(HTTPException) as exc_401:
+        await svc.anular_estudio_oftalmologico(
+            request=_make_request(None),
+            estudio_id="est-x",
+            payload=svc.AnularEstudioPayload(motivo="error carga"),
+        )
+    assert exc_401.value.status_code == 401
+
+    est_null_author = {
+        "id": "est-null",
+        "paciente_id": "pac-1",
+        "origen": "hce",
+        "estado": "activo",
+        "geclisa_as_id": 7777,
+        "tecnico_usuario_id": None,
+    }
+    fake_sb = MagicMock()
+    fake_sb.table.return_value.select.return_value.eq.return_value.limit.return_value.execute.return_value = SimpleNamespace(
+        data=[est_null_author]
+    )
+    with patch.object(svc, "supabase", fake_sb):
+        with pytest.raises(HTTPException) as exc_403:
+            await svc.anular_estudio_oftalmologico(
+                request=_make_request("someone-id", "Alguien"),
+                estudio_id="est-null",
+                payload=svc.AnularEstudioPayload(motivo="error carga", is_admin=True),
+            )
+    assert exc_403.value.status_code == 403
+
