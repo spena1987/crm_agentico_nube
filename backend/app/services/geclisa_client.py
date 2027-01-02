@@ -2333,6 +2333,7 @@ class GeclisaClient:
                 archivo_id = res_data
                 
             # Si no devolvió ID explícito o vino bool True, buscar el archivo recién subido en la historia clínica
+            # acotando por título + fecha (+ preId si está presente). Si hay ambigüedad (>1 match), fallar cerrado.
             if not archivo_id or not as_id or isinstance(archivo_id, bool):
                 try:
                     archivos_recientes = sorted(
@@ -2340,13 +2341,38 @@ class GeclisaClient:
                         key=lambda x: int(x.get("asId") or x.get("id") or 0),
                         reverse=True
                     )
+                    target_titles = {titulo_limpio, (titulo or filename).strip()}
+                    candidates = []
                     for a in archivos_recientes:
-                        if a.get("titulo") == titulo_limpio or a.get("titulo") == (titulo or filename).strip():
-                            archivo_id = a.get("id")
-                            as_id = a.get("asId")
-                            break
-                except Exception:
-                    pass
+                        a_titulo = (a.get("titulo") or "").strip()
+                        if a_titulo not in target_titles:
+                            continue
+                        a_fecha_raw = str(a.get("fecha") or "").strip()
+                        if a_fecha_raw and fecha_parte:
+                            # Soportar formatos ISO (YYYY-MM-DD...) o DD/MM/YYYY
+                            a_fecha_norm = a_fecha_raw.split("T")[0]
+                            if "/" in a_fecha_norm:
+                                parts = a_fecha_norm.split("/")
+                                if len(parts) == 3 and len(parts[2]) == 4:
+                                    a_fecha_norm = f"{parts[2]}-{parts[1].zfill(2)}-{parts[0].zfill(2)}"
+                            if a_fecha_norm != fecha_parte:
+                                continue
+                        a_pre_id = a.get("preId") or a.get("pre_id")
+                        if pre_id and a_pre_id is not None and int(a_pre_id) != int(pre_id):
+                            continue
+                        candidates.append(a)
+                    if len(candidates) == 1:
+                        archivo_id = candidates[0].get("id")
+                        as_id = candidates[0].get("asId")
+                    elif len(candidates) > 1:
+                        logger.warning(
+                            f"[Geclisa] Fallback ambiguo al resolver asId para Ficha #{ficha_id} "
+                            f"(titulo='{titulo_limpio}', fecha='{fecha_parte}', preId={pre_id}): {len(candidates)} coincidencias."
+                        )
+                        archivo_id = None
+                        as_id = None
+                except Exception as fb_err:
+                    logger.warning(f"[Geclisa] Error en fallback de asId para Ficha #{ficha_id}: {fb_err}")
                 
             final_id = as_id or archivo_id
             log_event(
@@ -2394,9 +2420,13 @@ class GeclisaClient:
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         
         t_start = time.time()
+        last_status_code: Optional[int] = None
+        last_error: Optional[str] = None
         try:
             res = self._do_request("DELETE", url_as, headers=headers, timeout=15)
             duracion = int((time.time() - t_start) * 1000)
+            last_status_code = res.status_code
+            body_lower = (res.text or "").lower()
             if res.status_code == 200:
                 log_event(
                     nivel="INFO",
@@ -2407,8 +2437,15 @@ class GeclisaClient:
                     duracion_ms=duracion,
                     http_status=res.status_code
                 )
-                return {"success": True, "mensaje": f"Archivo #{target_as_id} eliminado de Geclisa."}
-            elif res.status_code in (400, 404) and ("no encontrado" in res.text.lower() or "no existe" in res.text.lower()):
+                return {
+                    "success": True,
+                    "status_code": res.status_code,
+                    "not_found": False,
+                    "mensaje": f"Archivo #{target_as_id} eliminado de Geclisa."
+                }
+            elif res.status_code == 404 or (
+                res.status_code == 400 and ("no encontrado" in body_lower or "no existe" in body_lower)
+            ):
                 log_event(
                     nivel="INFO",
                     modulo="GECLISA",
@@ -2418,10 +2455,17 @@ class GeclisaClient:
                     duracion_ms=duracion,
                     http_status=res.status_code
                 )
-                return {"success": True, "mensaje": f"Archivo #{target_as_id} ya estaba eliminado en Geclisa."}
+                return {
+                    "success": True,
+                    "status_code": res.status_code,
+                    "not_found": True,
+                    "mensaje": f"Archivo #{target_as_id} ya estaba eliminado en Geclisa."
+                }
             else:
-                logger.warning(f"DELETE {url_as} devolvió HTTP {res.status_code}: {res.text}")
+                last_error = f"HTTP {res.status_code}: {res.text}"
+                logger.warning(f"DELETE {url_as} devolvió {last_error}")
         except Exception as err_as:
+            last_error = str(err_as)
             logger.warning(f"Error en DELETE {url_as}: {err_as}")
             
         # Fallback a historia-clinica-archivo solo si archivo_id es un hcaId explícito distinto de target_as_id
@@ -2430,15 +2474,38 @@ class GeclisaClient:
                 url_hca = f"{self.base_url}/api/Archivo/historia-clinica-archivo/{archivo_id}"
                 res = self._do_request("DELETE", url_hca, headers=headers, timeout=15)
                 duracion = int((time.time() - t_start) * 1000)
+                last_status_code = res.status_code
                 if res.status_code == 200:
-                    return {"success": True, "mensaje": f"Archivo #{archivo_id} eliminado de Geclisa."}
+                    return {
+                        "success": True,
+                        "status_code": res.status_code,
+                        "not_found": False,
+                        "mensaje": f"Archivo #{archivo_id} eliminado de Geclisa."
+                    }
+                if res.status_code == 404:
+                    return {
+                        "success": True,
+                        "status_code": 404,
+                        "not_found": True,
+                        "mensaje": f"Archivo #{archivo_id} ya estaba eliminado en Geclisa."
+                    }
                 res.raise_for_status()
             except Exception as e:
                 duracion = int((time.time() - t_start) * 1000)
                 logger.error(f"Error eliminando archivo #{archivo_id} en Geclisa: {e}")
-                return {"success": False, "error": str(e)}
+                return {
+                    "success": False,
+                    "status_code": last_status_code,
+                    "not_found": False,
+                    "error": str(e)
+                }
 
-        return {"success": False, "error": f"Geclisa no confirmó la eliminación del archivo #{target_as_id}."}
+        return {
+            "success": False,
+            "status_code": last_status_code,
+            "not_found": False,
+            "error": last_error or f"Geclisa no confirmó la eliminación del archivo #{target_as_id}."
+        }
 
     def listar_archivos_historia_clinica(
         self,

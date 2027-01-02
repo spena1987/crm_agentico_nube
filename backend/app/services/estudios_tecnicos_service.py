@@ -11,6 +11,7 @@ import io
 import os
 import re
 import time
+import hashlib
 import asyncio
 import logging
 from datetime import datetime, date, timezone, timedelta
@@ -48,6 +49,8 @@ geclisa_client = GeclisaClient()
 _IN_FLIGHT_ESTUDIOS_LOCKS: Dict[str, asyncio.Lock] = {}
 _RECENT_ESTUDIOS_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _CACHE_MUTEX = asyncio.Lock()
+_RAM_CONSOLIDATION_SEMAPHORE = asyncio.Semaphore(2)
+_ALLOWED_ESTUDIO_ORIGENES = {"estudios_tecnicos", "hce"}
 
 
 async def _get_or_create_study_lock(key: str) -> asyncio.Lock:
@@ -173,15 +176,20 @@ def _consolidate_or_optimize_files_in_ram(
     base_filename: str
 ) -> Tuple[bytes, str, str]:
     """
-    Procesa en memoria RAM el/los archivos subidos por el técnico:
+    Procesa en memoria RAM el/los archivos subidos por el técnico o profesional:
+      - Si es un único PDF, lo retorna tal cual.
       - Si se subieron múltiples imágenes (ej. OD + OI) o `unificar_en_pdf=True` con imágenes,
         las convierte y unifica en un único archivo PDF multipágina de alta nitidez.
+      - Si se subió un lote mixto (PDF + JPG/PNG) o múltiples PDFs, fusiona todo en un único
+        PDF preservando el orden exacto recibido con `pypdf` + Pillow.
       - Si es una sola imagen JPG/PNG > 4.8 MB (límite de Meta = 5 MB), la optimiza automáticamente
         en RAM con Pillow para evitar rechazos de Meta Graph API (Error 131052).
       - Retorna (final_bytes, final_filename, final_mime_type).
     """
     if not files_data:
         raise ValueError("No se recibieron archivos para procesar.")
+
+    safe_base = re.sub(r"[^a-zA-Z0-9_\-\.]", "_", base_filename or "estudio")
 
     # Caso 1: Un único archivo PDF
     if len(files_data) == 1 and files_data[0][2] == "application/pdf":
@@ -196,12 +204,55 @@ def _consolidate_or_optimize_files_in_ram(
     if all_images and (len(files_data) > 1 or unificar_en_pdf):
         from app.services.caratula_estudios_service import build_compact_pdf_from_images
         pdf_bytes = build_compact_pdf_from_images(files_data, max_dim=2400, jpeg_quality=84)
-        safe_pdf_name = re.sub(r"[^a-zA-Z0-9_\-\.]", "_", base_filename)
-        if not safe_pdf_name.lower().endswith(".pdf"):
-            safe_pdf_name = f"{safe_pdf_name}.pdf"
+        safe_pdf_name = safe_base if safe_base.lower().endswith(".pdf") else f"{safe_base}.pdf"
         return pdf_bytes, safe_pdf_name, "application/pdf"
 
-    # Caso 3: Una sola imagen (JPG/PNG)
+    # Caso 3: Lote mixto (PDF + imágenes) o múltiples PDFs en orden exacto
+    if len(files_data) > 1:
+        from pypdf import PdfReader, PdfWriter
+        from PIL import Image, ImageOps
+
+        # Límite explícito para prevenir decompression bombs en RAM
+        Image.MAX_IMAGE_PIXELS = 40_000_000
+        writer = PdfWriter()
+        max_dim = 2400
+        jpeg_quality = 84
+
+        for fname, fbytes, fmime in files_data:
+            if fmime == "application/pdf":
+                reader = PdfReader(io.BytesIO(fbytes))
+                for page in reader.pages:
+                    writer.add_page(page)
+            elif fmime.startswith("image/"):
+                with Image.open(io.BytesIO(fbytes)) as img:
+                    img = ImageOps.exif_transpose(img)
+                    if img.mode in ("RGBA", "LA", "P"):
+                        bg = Image.new("RGB", img.size, (255, 255, 255))
+                        if img.mode == "P":
+                            img = img.convert("RGBA")
+                        alpha = img.split()[-1] if img.mode in ("RGBA", "LA") else None
+                        bg.paste(img, mask=alpha)
+                        img = bg
+                    elif img.mode != "RGB":
+                        img = img.convert("RGB")
+                    if max(img.size) > max_dim:
+                        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                    single_pdf_buf = io.BytesIO()
+                    img.save(single_pdf_buf, format="PDF", resolution=150.0, quality=jpeg_quality)
+                    single_pdf_buf.seek(0)
+                    img_reader = PdfReader(single_pdf_buf)
+                    for page in img_reader.pages:
+                        writer.add_page(page)
+            else:
+                raise ValueError(f"Formato no soportado en lote mixto: {fname} ({fmime})")
+
+        out_buf = io.BytesIO()
+        writer.write(out_buf)
+        pdf_bytes = out_buf.getvalue()
+        safe_pdf_name = safe_base if safe_base.lower().endswith(".pdf") else f"{safe_base}.pdf"
+        return pdf_bytes, safe_pdf_name, "application/pdf"
+
+    # Caso 4: Una sola imagen (JPG/PNG)
     fname, fbytes, fmime = files_data[0]
     if fmime.startswith("image/"):
         from app.services.caratula_estudios_service import optimize_single_image_for_whatsapp
@@ -217,6 +268,66 @@ def _consolidate_or_optimize_files_in_ram(
         return fbytes, safe_img_name, fmime
 
     return fbytes, fname, fmime
+
+
+def _validate_fecha_iso_art(fecha_iso: Optional[str]) -> str:
+    """
+    Valida `fecha_iso` en formato estricto YYYY-MM-DD y <= hoy (UTC-3 Argentina).
+    Si es None/vacía, devuelve hoy en Argentina (UTC-3).
+    """
+    hoy_art = get_argentina_now().date()
+    raw = (fecha_iso or "").strip()
+    if not raw:
+        return hoy_art.isoformat()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        raise HTTPException(
+            status_code=400,
+            detail="La fecha de realización debe tener formato YYYY-MM-DD."
+        )
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="La fecha de realización no es válida.")
+    if parsed > hoy_art:
+        raise HTTPException(
+            status_code=400,
+            detail=f"La fecha de realización ({raw}) no puede ser futura (máximo: {hoy_art.isoformat()})."
+        )
+    return parsed.isoformat()
+
+
+def _resolve_authenticated_user(request: Request) -> Tuple[Optional[str], str]:
+    user_state = getattr(request.state, "user", None) or {}
+    uid = user_state.get("sub") or user_state.get("id")
+    uname = (
+        user_state.get("nombre_completo")
+        or user_state.get("name")
+        or user_state.get("email")
+        or ""
+    )
+    return (str(uid).strip() if uid else None), str(uname).strip()
+
+
+def _is_user_admin_db(user_id: str) -> bool:
+    if not supabase or not user_id:
+        return False
+    try:
+        prof_q = (
+            supabase.table("usuarios_perfil")
+            .select("id, roles(codigo)")
+            .eq("id", str(user_id))
+            .limit(1)
+            .execute()
+        )
+        if not prof_q.data:
+            return False
+        rol_obj = prof_q.data[0].get("roles") or {}
+        if isinstance(rol_obj, list):
+            rol_obj = rol_obj[0] if rol_obj else {}
+        return (rol_obj.get("codigo") or "").lower() == "admin"
+    except Exception as e:
+        logger.warning(f"[Estudios] Error verificando rol admin para {user_id}: {e}")
+        return False
 
 
 def _resolve_tecnico_credentials(
@@ -1341,7 +1452,7 @@ async def enviar_y_archivar_estudio_oftalmologico(
     files: List[UploadFile] = File(..., description="Uno o más archivos de estudios (PDF, JPG, PNG)"),
     dni: str = Form(...),
     nombre_paciente: str = Form(...),
-    telefono: str = Form(...),
+    telefono: Optional[str] = Form(""),
     geclisa_ficha_id: int = Form(...),
     geclisa_pac_id: Optional[int] = Form(None),
     tipo_estudio: str = Form(...),
@@ -1358,18 +1469,45 @@ async def enviar_y_archivar_estudio_oftalmologico(
     obra_social: Optional[str] = Form(None),
     plan: Optional[str] = Form(None),
     client_request_id: Optional[str] = Form(None),
-    grilla_2x2: bool = Form(False)
+    grilla_2x2: bool = Form(False),
+    fecha_iso: Optional[str] = Form(None),
+    origen: str = Form("estudios_tecnicos")
 ):
     """
-    Flujo Maestro de Estudios Oftalmológicos:
-      1. Valida el archivo (o unifica múltiples imágenes OD+OI en un único PDF en RAM).
-      2. Verifica las credenciales del técnico (`geclisa_pre_id`).
-      3. Ejecuta EN PARALELO (`asyncio.gather`):
-         - Subida a Geclisa On-Premise (`/api/Archivo/adjuntar-archivo-historia-clinica`).
-         - Subida y envío por WhatsApp Cloud API desde la Línea 2 (Estudios Oftalmológicos).
-      4. Registra la auditoría en `public.estudios_oftalmo` con 0 bytes en Supabase Storage
-         y 0 pacientes/conversaciones creadas en la bandeja quirúrgica.
+    Flujo Maestro de Estudios Oftalmológicos (y carga directa desde HCE cuando `origen='hce'`):
+      1. Valida el archivo (unificando múltiples imágenes o lotes mixtos PDF+JPG/PNG en un único PDF en RAM).
+      2. Verifica las credenciales del profesional (`geclisa_pre_id`).
+      3. En `origen='hce'`: fuerza `enviar_whatsapp=False`, `aplicar_caratula=False`, resuelve
+         identidad/PreId estrictamente desde `request.state.user`, valida `geclisa_ficha_id` y `fecha_iso`.
+      4. Sube a Geclisa On-Premise y opcionalmente a WhatsApp Cloud API Línea 2.
+      5. Registra la auditoría en `public.estudios_oftalmo` con 0 bytes en Supabase Storage.
     """
+    origen_norm = (origen or "estudios_tecnicos").strip().lower()
+    if origen_norm not in _ALLOWED_ESTUDIO_ORIGENES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Origen no válido: '{origen}'. Valores permitidos: estudios_tecnicos, hce."
+        )
+    is_hce = origen_norm == "hce"
+
+    if is_hce:
+        # Forzar contrato HCE en servidor: sin WhatsApp, sin carátula y siempre a Geclisa
+        enviar_whatsapp = False
+        aplicar_caratula = False
+        guardar_en_geclisa = True
+        if not geclisa_ficha_id or int(geclisa_ficha_id) <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="El paciente no tiene una Ficha Geclisa vinculada (geclisa_ficha_id). Vinculalo antes de subir el estudio."
+            )
+    elif not enviar_whatsapp:
+        logger.warning(
+            f"[Estudios] Solicitud con enviar_whatsapp=False y origen='estudios_tecnicos' "
+            f"(Ficha #{geclisa_ficha_id}, tipo='{tipo_estudio}')."
+        )
+
+    fecha_efectiva_iso = _validate_fecha_iso_art(fecha_iso)
+
     dni_limpio = "".join(filter(str.isdigit, str(dni or "")))
     tel_norm = normalize_phone_number(telefono) if telefono else ""
 
@@ -1385,14 +1523,28 @@ async def enviar_y_archivar_estudio_oftalmologico(
             detail="El número de celular del paciente no es válido para enviar por WhatsApp. Verifíquelo e intente nuevamente."
         )
 
-    # Resolver técnico autenticado y su geclisa_pre_id
-    user_state = getattr(request.state, "user", None) or {}
-    eff_user_id = usuario_id or user_state.get("sub") or user_state.get("id")
-    resolved_pre_id, resolved_tecnico_nombre = _resolve_tecnico_credentials(
-        usuario_id=eff_user_id,
-        tecnico_pre_id=tecnico_pre_id,
-        usuario_nombre=usuario_nombre
-    )
+    # Resolver técnico/profesional autenticado y su geclisa_pre_id
+    auth_uid, auth_uname = _resolve_authenticated_user(request)
+    if is_hce:
+        if not auth_uid:
+            raise HTTPException(
+                status_code=401,
+                detail="Se requiere una sesión autenticada para subir estudios desde la Historia Clínica."
+            )
+        # En HCE se ignoran overrides de usuario_id / tecnico_pre_id provenientes del Form
+        eff_user_id = auth_uid
+        resolved_pre_id, resolved_tecnico_nombre = _resolve_tecnico_credentials(
+            usuario_id=auth_uid,
+            tecnico_pre_id=None,
+            usuario_nombre=auth_uname
+        )
+    else:
+        eff_user_id = usuario_id or auth_uid
+        resolved_pre_id, resolved_tecnico_nombre = _resolve_tecnico_credentials(
+            usuario_id=eff_user_id,
+            tecnico_pre_id=tecnico_pre_id,
+            usuario_nombre=usuario_nombre or auth_uname
+        )
 
     if guardar_en_geclisa and not resolved_pre_id:
         raise HTTPException(
@@ -1404,9 +1556,8 @@ async def enviar_y_archivar_estudio_oftalmologico(
         )
 
     # Leer y validar archivos en memoria RAM con tope por lote
-    ALLOWED_MIMES = {"application/pdf", "image/jpeg", "image/jpg", "image/png"}
     raw_files: List[Tuple[str, bytes, str]] = []
-    max_batch_upload_bytes = int(19.5 * 1024 * 1024)
+    max_batch_upload_bytes = (19 * 1024 * 1024) if is_hce else int(19.5 * 1024 * 1024)
     running_batch_bytes = 0
     for up in files:
         fname = up.filename or "estudio.pdf"
@@ -1430,14 +1581,25 @@ async def enviar_y_archivar_estudio_oftalmologico(
             raise HTTPException(status_code=400, detail=f"El archivo {fname} supera el límite máximo de 20 MB.")
         running_batch_bytes += len(f_bytes)
         if running_batch_bytes > max_batch_upload_bytes:
+            tope_label = "19,0 MiB" if is_hce else "19,5 MiB"
             raise HTTPException(
                 status_code=400,
-                detail="El lote subido supera el límite máximo de 19,5 MiB soportado por Geclisa. Activa la grilla 2×2 o divide el estudio en dos tandas."
+                detail=f"El lote subido supera el límite máximo de {tope_label} soportado por Geclisa. Reduce el tamaño o divide el estudio en dos tandas."
             )
         raw_files.append((fname, f_bytes, mime))
 
-    if grilla_2x2 and len(raw_files) > 1:
+    if (grilla_2x2 or is_hce) and len(raw_files) > 1:
         unificar_en_pdf = True
+
+    # Hash SHA-256 determinístico del lote en RAM para idempotencia
+    sha256_hasher = hashlib.sha256()
+    for fname_h, fbytes_h, fmime_h in raw_files:
+        sha256_hasher.update(fmime_h.encode("utf-8"))
+        sha256_hasher.update(b":")
+        sha256_hasher.update(str(len(fbytes_h)).encode("utf-8"))
+        sha256_hasher.update(b":")
+        sha256_hasher.update(fbytes_h)
+    content_hash = sha256_hasher.hexdigest()
 
     # Construir nombre estandarizado profesional para Geclisa y WhatsApp:
     # Formato: Estudio_{Tipo}_{Ojo}_{PrimerApellido}_{DNI}.{ext}
@@ -1461,9 +1623,9 @@ async def enviar_y_archivar_estudio_oftalmologico(
     await _clean_expired_study_cache()
 
     raw_bytes_total = sum(len(b) for _, b, _ in raw_files)
-    idemp_key = (client_request_id or request.headers.get("X-Idempotency-Key") or "").strip()
-    dedup_key = f"idemp_{idemp_key}" if idemp_key else f"sig_{geclisa_ficha_id}_{tipo_slug}_{ojo_slug}_{raw_bytes_total}"
-    sig_key = f"sig_{geclisa_ficha_id}_{tipo_slug}_{ojo_slug}_{raw_bytes_total}"
+    idemp_key = (client_request_id or request.headers.get("X-Idempotency-Key") or "").strip() or None
+    dedup_key = f"idemp_{origen_norm}_{idemp_key}" if idemp_key else f"sig_{origen_norm}_{geclisa_ficha_id}_{tipo_slug}_{ojo_slug}_{content_hash[:16]}"
+    sig_key = f"sig_{origen_norm}_{geclisa_ficha_id}_{tipo_slug}_{ojo_slug}_{content_hash[:16]}"
 
     now_ts = time.time()
     # 1. Verificación rápida en memoria RAM (mismo worker)
@@ -1474,87 +1636,54 @@ async def enviar_y_archivar_estudio_oftalmologico(
             cached_res["deduplicado"] = True
             return cached_res
 
-    # 2. Verificación fail-safe en Supabase (multi-worker o reinicios de backend)
-    if supabase:
-        try:
-            un_minuto_atras = (datetime.now(timezone.utc) - timedelta(seconds=75)).isoformat()
-            dup_q = supabase.table("estudios_oftalmo")\
-                .select("*")\
-                .eq("geclisa_ficha_id", int(geclisa_ficha_id))\
-                .eq("tipo", tipo_estudio.strip())\
-                .eq("ojo", ojo.strip() or "AO")\
-                .gte("created_at", un_minuto_atras)\
-                .order("created_at", desc=True)\
-                .limit(1)\
-                .execute()
-            if dup_q.data and len(dup_q.data) > 0:
-                row_existente = dup_q.data[0]
-                logger.warning(
-                    f"[Deduplicación DB] Estudio idéntico detectado en Supabase (#{row_existente.get('id')}) "
-                    f"creado hace menos de 75s para Ficha #{geclisa_ficha_id}. Retornando registro existente para evitar duplicar en Geclisa/WhatsApp."
-                )
-                return {
-                    "success": True,
-                    "estudio_id": row_existente.get("id"),
-                    "geclisa_ok": bool(row_existente.get("geclisa_as_id")),
-                    "geclisa_as_id": row_existente.get("geclisa_as_id"),
-                    "geclisa_error": None,
-                    "whatsapp_ok": row_existente.get("whatsapp_status") in ("sent", "delivered", "read"),
-                    "wamid": row_existente.get("wamid"),
-                    "whatsapp_status": row_existente.get("whatsapp_status"),
-                    "whatsapp_error": row_existente.get("whatsapp_error"),
-                    "delivery_mode": None,
-                    "estudio": row_existente,
-                    "deduplicado": True,
-                    "mensaje": "Estudio ya procesado exitosamente (duplicado interceptado por idempotencia)."
-                }
-        except Exception as dup_err:
-            logger.warning(f"[Deduplicación] Error verificando duplicados en base de datos: {dup_err}")
-
     titulo_estudio_limpio = f"{tipo_estudio.strip()} ({ojo.strip()})" if ojo and ojo != "N/A" else tipo_estudio.strip()
     titulo_geclisa = f"Estudio - {titulo_estudio_limpio}"[:45]
     titulo_completo = titulo_geclisa
 
-    if aplicar_caratula:
-        try:
-            from app.services.caratula_estudios_service import componer_estudio_hibrido
-            paciente_meta = {
-                "nombre": nombre_paciente,
-                "dni": dni_limpio,
-                "ficha_id": geclisa_ficha_id,
-                "geclisa_ficha_id": geclisa_ficha_id,
-                "obra_social": (obra_social or "").strip(),
-                "plan": (plan or "").strip()
-            }
-            now_mza = get_argentina_now()
-            estudio_meta = {
-                "tipo_estudio": tipo_estudio,
-                "ojo": ojo,
-                "tecnico_nombre": resolved_tecnico_nombre,
-                "observaciones": observaciones,
-                "fecha_str": now_mza.strftime("%d/%m/%Y"),
-                "hora_str": now_mza.strftime("%H:%M hs")
-            }
-            final_bytes, final_filename, final_mime = componer_estudio_hibrido(
-                files_data=raw_files,
-                paciente_info=paciente_meta,
-                estudio_info=estudio_meta,
-                base_filename=base_fname,
-                unificar_en_pdf=unificar_en_pdf
-            )
-        except Exception as e:
-            logger.error(f"Aviso componiendo caratula hibrida de estudio: {e}. Aplicando consolidacion plana de respaldo.")
-            final_bytes, final_filename, final_mime = _consolidate_or_optimize_files_in_ram(
+    async with _RAM_CONSOLIDATION_SEMAPHORE:
+        if aplicar_caratula:
+            try:
+                from app.services.caratula_estudios_service import componer_estudio_hibrido
+                paciente_meta = {
+                    "nombre": nombre_paciente,
+                    "dni": dni_limpio,
+                    "ficha_id": geclisa_ficha_id,
+                    "geclisa_ficha_id": geclisa_ficha_id,
+                    "obra_social": (obra_social or "").strip(),
+                    "plan": (plan or "").strip()
+                }
+                now_mza = get_argentina_now()
+                estudio_meta = {
+                    "tipo_estudio": tipo_estudio,
+                    "ojo": ojo,
+                    "tecnico_nombre": resolved_tecnico_nombre,
+                    "observaciones": observaciones,
+                    "fecha_str": now_mza.strftime("%d/%m/%Y"),
+                    "hora_str": now_mza.strftime("%H:%M hs")
+                }
+                final_bytes, final_filename, final_mime = await asyncio.to_thread(
+                    componer_estudio_hibrido,
+                    files_data=raw_files,
+                    paciente_info=paciente_meta,
+                    estudio_info=estudio_meta,
+                    base_filename=base_fname,
+                    unificar_en_pdf=unificar_en_pdf
+                )
+            except Exception as e:
+                logger.error(f"Aviso componiendo caratula hibrida de estudio: {e}. Aplicando consolidacion plana de respaldo.")
+                final_bytes, final_filename, final_mime = await asyncio.to_thread(
+                    _consolidate_or_optimize_files_in_ram,
+                    files_data=raw_files,
+                    unificar_en_pdf=unificar_en_pdf,
+                    base_filename=base_fname
+                )
+        else:
+            final_bytes, final_filename, final_mime = await asyncio.to_thread(
+                _consolidate_or_optimize_files_in_ram,
                 files_data=raw_files,
                 unificar_en_pdf=unificar_en_pdf,
                 base_filename=base_fname
             )
-    else:
-        final_bytes, final_filename, final_mime = _consolidate_or_optimize_files_in_ram(
-            files_data=raw_files,
-            unificar_en_pdf=unificar_en_pdf,
-            base_filename=base_fname
-        )
 
     # Liberar inmediatamente los buffers de entrada para contener el pico de RAM
     raw_files.clear()
@@ -1565,16 +1694,16 @@ async def enviar_y_archivar_estudio_oftalmologico(
         raise HTTPException(
             status_code=400,
             detail=(
-                f"El archivo final ({len(final_bytes) / (1024 * 1024):.1f} MiB) supera el techo seguro de 19 MiB para Geclisa (tope 20 MiB). "
-                "Activa la opción 'Agrupar 4 tomas por página (Grilla 2×2)' o divide el estudio en dos envíos."
+                f"El archivo final ({len(final_bytes) / (1024 * 1024):.1f} MiB) supera el techo seguro de 19,0 MiB para Geclisa (tope 20 MiB). "
+                "Reduce el tamaño o divide el estudio en dos envíos."
             )
         )
 
     obs_geclisa = (observaciones or "").strip()
     if obs_geclisa:
-        obs_geclisa = f"{obs_geclisa} | Cargado vía CRM por {resolved_tecnico_nombre}"
+        obs_geclisa = f"{obs_geclisa} | Cargado vía {'HCE' if is_hce else 'CRM'} por {resolved_tecnico_nombre}"
     else:
-        obs_geclisa = f"Estudio digital cargado vía CRM por {resolved_tecnico_nombre}"
+        obs_geclisa = f"Estudio digital cargado vía {'HCE' if is_hce else 'CRM'} por {resolved_tecnico_nombre}"
 
     study_lock = await _get_or_create_study_lock(dedup_key)
     async with study_lock:
@@ -1585,6 +1714,59 @@ async def enviar_y_archivar_estudio_oftalmologico(
                 cached_res = dict(_RECENT_ESTUDIOS_CACHE[k][1])
                 cached_res["deduplicado"] = True
                 return cached_res
+
+        # 2. Verificación fail-safe en Supabase DENTRO del lock (excluyendo anulados)
+        if supabase:
+            try:
+                dup_q = None
+                if idemp_key:
+                    dup_q = (
+                        supabase.table("estudios_oftalmo")
+                        .select("*")
+                        .eq("geclisa_ficha_id", int(geclisa_ficha_id))
+                        .eq("origen", origen_norm)
+                        .eq("client_request_id", idemp_key)
+                        .neq("estado", "anulado")
+                        .limit(1)
+                        .execute()
+                    )
+                else:
+                    ventana_atras = (datetime.now(timezone.utc) - timedelta(seconds=75)).isoformat()
+                    dup_q = (
+                        supabase.table("estudios_oftalmo")
+                        .select("*")
+                        .eq("geclisa_ficha_id", int(geclisa_ficha_id))
+                        .eq("origen", origen_norm)
+                        .eq("content_hash", content_hash)
+                        .neq("estado", "anulado")
+                        .gte("created_at", ventana_atras)
+                        .order("created_at", desc=True)
+                        .limit(1)
+                        .execute()
+                    )
+                if dup_q and dup_q.data and len(dup_q.data) > 0:
+                    row_existente = dup_q.data[0]
+                    logger.warning(
+                        f"[Deduplicación DB] Estudio idéntico detectado en Supabase (#{row_existente.get('id')}) "
+                        f"para Ficha #{geclisa_ficha_id}. Retornando registro existente."
+                    )
+                    return {
+                        "success": True,
+                        "estudio_id": row_existente.get("id"),
+                        "geclisa_ok": bool(row_existente.get("geclisa_as_id")),
+                        "geclisa_as_id": row_existente.get("geclisa_as_id"),
+                        "geclisa_error": None,
+                        "whatsapp_ok": row_existente.get("whatsapp_status") in ("sent", "delivered", "read"),
+                        "wamid": row_existente.get("wamid"),
+                        "whatsapp_status": row_existente.get("whatsapp_status"),
+                        "whatsapp_error": row_existente.get("whatsapp_error"),
+                        "delivery_mode": None,
+                        "estudio": row_existente,
+                        "deduplicado": True,
+                        "mensaje": "Estudio ya procesado exitosamente (duplicado interceptado por idempotencia)."
+                    }
+            except Exception as dup_err:
+                logger.warning(f"[Deduplicación] Error verificando duplicados en base de datos: {dup_err}")
 
         # Tareas asíncronas en paralelo (Geclisa + Meta Cloud API Línea 2)
         async def _task_geclisa() -> Dict[str, Any]:
@@ -1599,6 +1781,7 @@ async def enviar_y_archivar_estudio_oftalmologico(
                 observaciones=obs_geclisa[:100],
                 pre_id=int(resolved_pre_id),
                 clase_id=1,
+                fecha_iso=fecha_efectiva_iso,
                 content_type=final_mime
             )
 
@@ -1641,17 +1824,6 @@ async def enviar_y_archivar_estudio_oftalmologico(
                     or geclisa_res.get("geclisa_as_id")
                     or geclisa_res.get("hca_id")
                 )
-                # Si Geclisa no devolvió el AS_ID en el body del POST, intentar resolver el último archivo de la ficha
-                if not geclisa_as_id:
-                    try:
-                        archivos = await asyncio.to_thread(
-                            geclisa_client.listar_archivos_historia_clinica,
-                            int(geclisa_ficha_id)
-                        )
-                        if archivos and len(archivos) > 0:
-                            geclisa_as_id = archivos[0].get("asId") or archivos[0].get("as_id") or archivos[0].get("id")
-                    except Exception:
-                        pass
             else:
                 geclisa_err = geclisa_res.get("error") or "Error al guardar el archivo en Geclisa."
 
@@ -1694,12 +1866,11 @@ async def enviar_y_archivar_estudio_oftalmologico(
 
             # Persistir registro en public.estudios_oftalmo (0 bytes en Supabase Storage)
             ahora_iso = datetime.now(timezone.utc).isoformat()
-            now_mza_save = get_argentina_now()
             db_row: Dict[str, Any] = {
                 "paciente_id": existing_paciente_id,
                 "tipo": tipo_estudio.strip(),
                 "ojo": ojo.strip() or "AO",
-                "fecha": now_mza_save.date().isoformat(),
+                "fecha": fecha_efectiva_iso,
                 "notas": observaciones or "",
                 "observaciones": observaciones or "",
                 "archivo_url": f"/api/geclisa/archivos/{geclisa_as_id}/ver" if geclisa_as_id else None,
@@ -1723,7 +1894,10 @@ async def enviar_y_archivar_estudio_oftalmologico(
                 "whatsapp_sent_at": ahora_iso if wa_ok and wamid else None,
                 "tecnico_usuario_id": eff_user_id if eff_user_id else None,
                 "tecnico_nombre": resolved_tecnico_nombre,
-                "tecnico_pre_id": int(resolved_pre_id) if resolved_pre_id else None
+                "tecnico_pre_id": int(resolved_pre_id) if resolved_pre_id else None,
+                "origen": origen_norm,
+                "client_request_id": idemp_key,
+                "content_hash": content_hash
             }
 
             saved_record = db_row
@@ -1732,8 +1906,40 @@ async def enviar_y_archivar_estudio_oftalmologico(
                     ins = supabase.table("estudios_oftalmo").insert(db_row).execute()
                     if ins.data and len(ins.data) > 0:
                         saved_record = ins.data[0]
+                    elif is_hce:
+                        raise RuntimeError("Supabase no retornó el registro insertado en estudios_oftalmo.")
                 except Exception as db_e:
                     logger.error(f"[Estudios] Error insertando en estudios_oftalmo: {db_e}")
+                    if is_hce:
+                        rollback_ok = False
+                        if geclisa_as_id:
+                            try:
+                                rb = await asyncio.to_thread(
+                                    geclisa_client.eliminar_archivo_historia_clinica,
+                                    archivo_id=int(geclisa_as_id),
+                                    as_id=int(geclisa_as_id)
+                                )
+                                rollback_ok = bool(rb.get("success"))
+                            except Exception as rb_err:
+                                logger.critical(
+                                    f"[Estudios HCE] Falló rollback compensatorio en Geclisa asId={geclisa_as_id}: {rb_err}"
+                                )
+                        log_event(
+                            nivel="CRITICAL",
+                            modulo="ESTUDIOS_HCE",
+                            accion="ERROR_PERSISTENCIA_ESTUDIO_HCE",
+                            mensaje=f"Falló insert en estudios_oftalmo tras subida a Geclisa asId={geclisa_as_id} (rollback_ok={rollback_ok})",
+                            detalles={"ficha_id": geclisa_ficha_id, "geclisa_as_id": geclisa_as_id, "rollback_ok": rollback_ok, "error": str(db_e)}
+                        )
+                        raise HTTPException(
+                            status_code=500,
+                            detail={
+                                "mensaje": "No se pudo guardar el estudio en el CRM luego de subirlo a Geclisa.",
+                                "geclisa_as_id": geclisa_as_id,
+                                "rollback_ok": rollback_ok,
+                                "error": str(db_e)
+                            }
+                        )
 
             geclisa_label = "OMITIDO" if geclisa_status == "skipped" else ("OK" if geclisa_ok else "ERROR")
             log_event(
@@ -1757,6 +1963,8 @@ async def enviar_y_archivar_estudio_oftalmologico(
                     "whatsapp_error": wa_err
                 }
             )
+        except HTTPException:
+            raise
         except Exception as post_e:
             logger.error(f"[Estudios] Error no crítico post-envío: {post_e}", exc_info=True)
             if saved_record is None:
@@ -2052,6 +2260,11 @@ async def editar_estudio_oftalmologico(
     row = est_q.data[0]
     if row.get("estado") == "anulado":
         raise HTTPException(status_code=400, detail="No se puede editar un estudio que ha sido anulado.")
+    if row.get("origen") == "hce":
+        raise HTTPException(
+            status_code=403,
+            detail="La edición de metadatos para estudios subidos desde la Historia Clínica no está habilitada en esta etapa."
+        )
 
     # RBAC Opción A: Validar autor o admin
     if not payload.is_admin:
@@ -2163,17 +2376,25 @@ async def editar_estudio_oftalmologico(
 
 @estudios_router.post("/api/estudios-tecnicos/{estudio_id}/anular")
 async def anular_estudio_oftalmologico(
+    request: Request,
     estudio_id: str,
     payload: AnularEstudioPayload
 ):
     """
-    Anula un estudio oftalmológico (Soft-delete con auditoría forense en el CRM).
-    Permite opcionalmente purgar el archivo adjunto en Geclisa para evitar errores médicos en consulta,
-    y enviar una notificación oficial de anulación al paciente vía WhatsApp Línea 2.
-    Aplica RBAC Opción A: Técnico autor o Administrador.
+    Anula un estudio oftalmológico (Soft-delete transaccional con auditoría forense en el CRM).
+    En `origen='hce'`:
+      - Deriva identidad estrictamente desde `request.state.user` (ignora `payload.is_admin`/`payload.usuario_id`).
+      - Fuerza `eliminar_de_geclisa=True` y `notificar_whatsapp=False`.
+      - Exige autoría exacta sobre `tecnico_usuario_id`.
+      - Falla cerrado (HTTP 502) si Geclisa devuelve un error distinto de 404/no_encontrado.
+      - Desactiva atómicamente análisis IA vigentes (`is_current=false`) vía RPC.
     """
     if not supabase:
         raise HTTPException(status_code=500, detail="Base de datos no disponible.")
+
+    auth_uid, auth_uname = _resolve_authenticated_user(request)
+    if not auth_uid:
+        raise HTTPException(status_code=401, detail="Se requiere una sesión autenticada para anular estudios.")
 
     motivo_limpio = (payload.motivo or "").strip()
     if len(motivo_limpio) < 3:
@@ -2187,20 +2408,35 @@ async def anular_estudio_oftalmologico(
     if row.get("estado") == "anulado":
         raise HTTPException(status_code=400, detail="El estudio ya se encuentra en estado anulado.")
 
-    # RBAC Opción A: Autor o Admin
-    if not payload.is_admin:
-        row_user_id = row.get("usuario_id")
-        if row_user_id and payload.usuario_id and str(row_user_id).strip() != str(payload.usuario_id).strip():
+    is_hce = (row.get("origen") or "estudios_tecnicos") == "hce"
+    row_author_id = row.get("tecnico_usuario_id")
+    is_author = bool(row_author_id) and str(row_author_id).strip() == str(auth_uid).strip()
+
+    # RBAC estricto desde sesión JWT (nunca desde body)
+    if is_hce:
+        if not is_author:
+            raise HTTPException(
+                status_code=403,
+                detail="Solo el profesional que cargó este estudio puede eliminarlo."
+            )
+    else:
+        if not is_author and not _is_user_admin_db(auth_uid):
             raise HTTPException(
                 status_code=403,
                 detail="Solo el técnico que generó el estudio o un Administrador pueden anularlo."
             )
 
-    # 1. Purga segura en Geclisa si se solicitó y existe el archivo
+    _, resolved_actor_name = _resolve_tecnico_credentials(auth_uid, None, auth_uname or payload.usuario_nombre)
+    actor_name = resolved_actor_name or auth_uname or "Profesional"
+
+    eff_eliminar_geclisa = True if is_hce else bool(payload.eliminar_de_geclisa)
+    eff_notificar_wa = False if is_hce else bool(payload.notificar_whatsapp)
+
+    # 1. Purga segura en Geclisa si corresponde y existe el archivo
     as_id = row.get("geclisa_as_id") or row.get("geclisa_archivo_id")
     geclisa_purgado = False
     geclisa_error = None
-    if payload.eliminar_de_geclisa and as_id:
+    if eff_eliminar_geclisa and as_id:
         try:
             del_res = await asyncio.to_thread(
                 geclisa_client.eliminar_archivo_historia_clinica,
@@ -2212,15 +2448,27 @@ async def anular_estudio_oftalmologico(
             else:
                 geclisa_error = del_res.get("error") or "Geclisa no confirmó la eliminación."
                 logger.warning(f"[Anular Estudio] Geclisa no eliminó archivo #{as_id}: {geclisa_error}")
+                if is_hce:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"No se pudo eliminar el archivo #{as_id} en Geclisa: {geclisa_error}. El estudio no fue anulado en la HCE."
+                    )
+        except HTTPException:
+            raise
         except Exception as geclisa_exc:
             geclisa_error = str(geclisa_exc)
             logger.error(f"[Anular Estudio] Error eliminando archivo #{as_id} en Geclisa: {geclisa_exc}")
+            if is_hce:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Error de comunicación al eliminar el archivo #{as_id} en Geclisa: {geclisa_error}. El estudio no fue anulado en la HCE."
+                )
 
-    # 2. Notificación WhatsApp opcional de rectificación/anulación al paciente
+    # 2. Notificación WhatsApp opcional de rectificación/anulación al paciente (nunca en HCE)
     wa_notificado = False
     wa_error = None
     dest_phone = row.get("telefono_destino")
-    if payload.notificar_whatsapp and dest_phone:
+    if eff_notificar_wa and dest_phone:
         try:
             phone_id, token = get_whatsapp_estudios_credentials()
             if not phone_id or not token:
@@ -2243,29 +2491,52 @@ async def anular_estudio_oftalmologico(
             wa_error = str(wa_exc)
             logger.warning(f"[Anular Estudio] No se pudo enviar mensaje de WhatsApp al anular: {wa_exc}")
 
-    # 3. Soft-delete con trazabilidad forense en el CRM
-    now_iso = datetime.now(timezone.utc).isoformat()
-    upd_data = {
-        "estado": "anulado",
-        "motivo_anulacion": motivo_limpio,
-        "anulado_at": now_iso,
-        "anulado_por_nombre": payload.usuario_nombre or "Técnico",
-        "anulado_por_usuario_id": payload.usuario_id if payload.usuario_id else row.get("anulado_por_usuario_id"),
-        "eliminado_geclisa": geclisa_purgado
-    }
-    up_res = supabase.table("estudios_oftalmo").update(upd_data).eq("id", estudio_id).execute()
-    actualizado = up_res.data[0] if up_res.data else {**row, **upd_data}
+    # 3. Soft-delete transaccional + desactivación de análisis IA vigentes vía RPC
+    archived_analyses_count = 0
+    try:
+        rpc_res = supabase.rpc(
+            "anular_estudio_hce_y_archivar_ia",
+            {
+                "p_estudio_id": str(estudio_id),
+                "p_motivo": motivo_limpio,
+                "p_user_id": str(auth_uid),
+                "p_user_nombre": actor_name,
+                "p_geclisa_purgado": bool(geclisa_purgado),
+            },
+        ).execute()
+        rpc_payload = rpc_res.data if isinstance(rpc_res.data, dict) else {}
+        actualizado = rpc_payload.get("estudio") or {**row, "estado": "anulado", "motivo_anulacion": motivo_limpio}
+        archived_analyses_count = int(rpc_payload.get("archived_analyses_count") or 0)
+    except Exception as rpc_err:
+        logger.critical(
+            f"[Anular Estudio] Falló RPC transaccional para estudio={estudio_id}, geclisa_as_id={as_id}, "
+            f"geclisa_purgado={geclisa_purgado}: {rpc_err}"
+        )
+        log_event(
+            nivel="CRITICAL",
+            modulo="ESTUDIOS",
+            accion="ERROR_RPC_ANULAR_ESTUDIO",
+            mensaje=f"Falló persistencia transaccional al anular estudio {estudio_id} (geclisa_purgado={geclisa_purgado})",
+            detalles={"estudio_id": estudio_id, "geclisa_as_id": as_id, "geclisa_purgado": geclisa_purgado, "error": str(rpc_err)},
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="El archivo se eliminó en Geclisa pero falló la actualización transaccional en el CRM. Contactá a soporte para conciliar."
+            if geclisa_purgado else f"Error al anular el estudio en la base de datos: {rpc_err}"
+        )
 
     log_event(
         nivel="INFO",
         modulo="ESTUDIOS",
         accion="ESTUDIO_ANULADO",
-        mensaje=f"Estudio {estudio_id} anulado por {payload.usuario_nombre or 'Técnico'}. Motivo: {motivo_limpio}",
+        mensaje=f"Estudio {estudio_id} anulado por {actor_name}. Motivo: {motivo_limpio}",
         detalles={
             "estudio_id": estudio_id,
+            "origen": row.get("origen") or "estudios_tecnicos",
             "motivo": motivo_limpio,
             "geclisa_purgado": geclisa_purgado,
             "geclisa_error": geclisa_error,
+            "archived_analyses_count": archived_analyses_count,
             "whatsapp_notificado": wa_notificado,
             "whatsapp_error": wa_error
         }
@@ -2276,6 +2547,7 @@ async def anular_estudio_oftalmologico(
         "mensaje": "Estudio anulado exitosamente.",
         "geclisa_purgado": geclisa_purgado,
         "geclisa_error": geclisa_error,
+        "archived_analyses_count": archived_analyses_count,
         "whatsapp_notificado": wa_notificado,
         "whatsapp_error": wa_error,
         "estudio": actualizado
@@ -2299,7 +2571,13 @@ def listar_historial_estudios_enviados(
         raise HTTPException(status_code=500, detail="Base de datos no disponible.")
 
     try:
-        query = supabase.table("estudios_oftalmo").select("*").not_.is_("geclisa_ficha_id", "null").order("created_at", desc=True)
+        query = (
+            supabase.table("estudios_oftalmo")
+            .select("*")
+            .eq("origen", "estudios_tecnicos")
+            .not_.is_("geclisa_ficha_id", "null")
+            .order("created_at", desc=True)
+        )
         if dni and dni.strip():
             dni_clean = "".join(filter(str.isdigit, dni))
             if dni_clean:
@@ -2321,8 +2599,15 @@ def listar_historial_estudios_enviados(
         res = query.limit(limit).execute()
         items = res.data or []
 
-        hoy_str = date.today().isoformat()
-        hoy_q = supabase.table("estudios_oftalmo").select("id, geclisa_as_id, whatsapp_status, estado").eq("fecha", hoy_str).not_.is_("geclisa_ficha_id", "null").execute()
+        hoy_str = get_argentina_now().date().isoformat()
+        hoy_q = (
+            supabase.table("estudios_oftalmo")
+            .select("id, geclisa_as_id, whatsapp_status, estado")
+            .eq("origen", "estudios_tecnicos")
+            .eq("fecha", hoy_str)
+            .not_.is_("geclisa_ficha_id", "null")
+            .execute()
+        )
         hoy_items = hoy_q.data or []
 
         metricas = {

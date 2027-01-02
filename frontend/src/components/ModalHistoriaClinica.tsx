@@ -120,9 +120,11 @@ export default function ModalHistoriaClinica({
   paciente
 }: ModalHistoriaClinicaProps) {
   const { user } = useAuth()
-  const { can, loading: permissionsLoading } = usePermissions()
+  const { can, profile, loading: permissionsLoading } = usePermissions()
   const canEditFiliacion = !permissionsLoading && can('pacientes', 'editar')
   const pacienteDirtyRef = useRef<boolean>(false)
+  const currentUserId = profile?.id || user?.id || null
+  const currentUserPreId = profile?.geclisa_pre_id ?? null
   const currentUserName = user?.user_metadata?.nombre_completo || user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'Médico en Sesión'
   const [activeTab, setActiveTab] = useState<TabTipo>(initialTab || 'evolucion')
 
@@ -1864,6 +1866,11 @@ export default function ModalHistoriaClinica({
                 <TabEstudios
                   pacienteId={paciente.id}
                   pacienteNombre={paciente.nombre}
+                  pacienteDni={pacienteData?.dni || paciente.dni || ''}
+                  geclisaFichaId={pacienteData?.geclisa_ficha_id ?? paciente.geclisa_ficha_id ?? null}
+                  geclisaPacId={(pacienteData as any)?.geclisa_pac_id ?? null}
+                  currentUserId={currentUserId}
+                  currentUserPreId={currentUserPreId}
                   consultaId={consultaActiva?.id || null}
                   canApplyDraft={Boolean(consultaActiva && !isConsultaBloqueadaDefinitiva(consultaActiva))}
                   applyDisabledReason={
@@ -1873,7 +1880,7 @@ export default function ModalHistoriaClinica({
                       ? 'La consulta activa está firmada/cerrada. Creá una nueva consulta para aplicar el borrador.'
                       : undefined
                   }
-                  estudios={estudios}
+                  estudios={estudios.filter(e => e.estado !== 'anulado')}
                   archivosGeclisa={archivosGeclisa}
                   cargandoGeclisa={cargandoArchivosGeclisa}
                   errorGeclisa={errorArchivosGeclisa}
@@ -1885,6 +1892,16 @@ export default function ModalHistoriaClinica({
                   analysesByAsId={analysesByAsId}
                   onRefreshAnalyses={() => void cargarAnalisisPaciente(paciente.id)}
                   onOpenPdf={archivo => setVisorArchivo(archivo)}
+                  onEstudioUploaded={nuevo => {
+                    setEstudios(prev => [nuevo, ...prev.filter(e => e.id !== nuevo.id)])
+                  }}
+                  onEstudioAnulado={(estudioId, geclisaAsId) => {
+                    setEstudios(prev => prev.filter(e => e.id !== estudioId))
+                    if (geclisaAsId) {
+                      setArchivosGeclisa(prev => prev.filter(a => Number(a.as_id) !== Number(geclisaAsId)))
+                    }
+                    void cargarAnalisisPaciente(paciente.id)
+                  }}
                   onAddEstudio={handleAddEstudio}
                   onDeleteEstudio={handleDeleteEstudio}
                   onApplyDraftToConsulta={

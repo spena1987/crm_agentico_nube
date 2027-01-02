@@ -1103,18 +1103,20 @@ async def recolectar_quirofano_d30(
     return resumen
 
 
-def _contar_envios_24h(tabla: str, col_fecha: str) -> int:
+def _contar_envios_24h(tabla: str, col_fecha: str, extra_eq: Optional[Dict[str, Any]] = None) -> int:
     if not supabase:
         return 0
     hace_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     try:
-        res = (
+        q = (
             supabase.table(tabla)
             .select("id", count="exact")
             .gte(col_fecha, hace_24h)
-            .limit(1)
-            .execute()
         )
+        if extra_eq:
+            for k, v in extra_eq.items():
+                q = q.eq(k, v)
+        res = q.limit(1).execute()
         if getattr(res, "count", None) is not None:
             return int(res.count)
         return len(res.data or [])
@@ -1127,7 +1129,7 @@ def _calcular_cupo_disponible(cfg: Dict[str, Any], tier: Optional[str]) -> int:
     reserva_estudios = int(cfg.get("reserva_diaria_estudios") or 100)
     tier_limit = TIER_DAILY_LIMITS.get(str(tier or "").upper(), 1000)
 
-    estudios_24h = _contar_envios_24h("estudios_oftalmo", "whatsapp_sent_at")
+    estudios_24h = _contar_envios_24h("estudios_oftalmo", "whatsapp_sent_at", extra_eq={"origen": "estudios_tecnicos"})
     encuestas_24h = _contar_envios_24h("encuestas_envios", "sent_at")
 
     margen_tier = max(0, tier_limit - estudios_24h - reserva_estudios - encuestas_24h)
@@ -1629,7 +1631,7 @@ async def get_encuestas_config_admin(
         "quality_rating": None,
         "messaging_limit_tier": None,
         "display_phone_number": None,
-        "estudios_24h": _contar_envios_24h("estudios_oftalmo", "whatsapp_sent_at"),
+        "estudios_24h": _contar_envios_24h("estudios_oftalmo", "whatsapp_sent_at", extra_eq={"origen": "estudios_tecnicos"}),
         "encuestas_24h": _contar_envios_24h("encuestas_envios", "sent_at"),
     }
     est_phone_id, est_token = get_whatsapp_estudios_credentials()

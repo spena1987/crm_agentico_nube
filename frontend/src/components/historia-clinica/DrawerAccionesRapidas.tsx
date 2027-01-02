@@ -373,12 +373,16 @@ export default function DrawerAccionesRapidas({
               Estudios Informados del Paciente
             </span>
 
-            {estudios.length === 0 ? (
-              <div className="text-center py-8 text-xs text-[#728a99] italic">
-                No hay estudios cargados para este paciente.
-              </div>
-            ) : (
-              estudios.map(est => (
+            {(() => {
+              const estudiosActivos = estudios.filter(e => e.estado !== 'anulado')
+              if (estudiosActivos.length === 0) {
+                return (
+                  <div className="text-center py-8 text-xs text-[#728a99] italic">
+                    No hay estudios cargados para este paciente.
+                  </div>
+                )
+              }
+              return estudiosActivos.map(est => (
                 <div key={est.id} className="p-2.5 rounded-lg border border-[#dde6ec] bg-white space-y-1.5 shadow-xs">
                   <div className="flex items-center justify-between">
                     <span className="font-extrabold text-xs text-[#16323f]">
@@ -415,7 +419,7 @@ export default function DrawerAccionesRapidas({
                   )}
                 </div>
               ))
-            )}
+            })()}
           </div>
         )}
       </div>

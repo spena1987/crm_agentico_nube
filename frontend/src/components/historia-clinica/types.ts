@@ -328,6 +328,11 @@ export interface EstudioOftalmo {
   archivo_nombre?: string
   geclisa_as_id?: number | null
   geclisa_archivo_id?: number | null
+  origen?: 'estudios_tecnicos' | 'hce'
+  estado?: string
+  tecnico_usuario_id?: string | null
+  tecnico_nombre?: string | null
+  mime_type?: string | null
   k_med?: string
   paquimetria?: string
   created_at?: string

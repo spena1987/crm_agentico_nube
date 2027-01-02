@@ -230,9 +230,10 @@ def obtener_resumen_gerencial(dias: int = 30, fecha_inicio: Optional[str] = None
         cirugias_canceladas = sum(1 for t in turnos_qx if t.get("estado") == "cancelado")
         tasa_efectividad_qx = round((cirugias_operadas / (cirugias_operadas + cirugias_canceladas) * 100), 1) if (cirugias_operadas + cirugias_canceladas) > 0 else 100.0
 
-        # 4. Estudios Oftalmológicos
+        # 4. Estudios Oftalmológicos (allow-list: excluir estudios subidos desde HCE)
         est_res = supabase.table("estudios_oftalmo")\
             .select("id, whatsapp_status, created_at, geclisa_as_id")\
+            .eq("origen", "estudios_tecnicos")\
             .gte("created_at", iso_inicio)\
             .lte("created_at", iso_fin)\
             .execute()
@@ -607,7 +608,8 @@ def obtener_productividad_usuarios(dias: int = 30, fecha_inicio: Optional[str] =
             select_cols="id, tecnico_nombre, tecnico_usuario_id, whatsapp_status, created_at",
             iso_inicio=iso_inicio,
             iso_fin=iso_fin,
-            date_col="created_at"
+            date_col="created_at",
+            extra_eq={"origen": "estudios_tecnicos"}
         )
 
         for st in estudios:
@@ -884,6 +886,7 @@ def obtener_metricas_modulo(modulo: str, dias: int = 30, fecha_inicio: Optional[
             # Desglose de estados de envío WhatsApp y demanda diagnóstica
             est_res = supabase.table("estudios_oftalmo")\
                 .select("id, tecnico_nombre, whatsapp_status, tipo, created_at, geclisa_as_id")\
+                .eq("origen", "estudios_tecnicos")\
                 .gte("created_at", iso_inicio)\
                 .lte("created_at", iso_fin)\
                 .execute()
